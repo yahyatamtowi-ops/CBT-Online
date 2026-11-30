@@ -219,15 +219,15 @@ export function PreFlightCheck({
   return (
     <div className="min-h-screen bg-slate-50/90 dark:bg-slate-950/95 text-slate-900 dark:text-slate-100 flex flex-col batik-shell">
       <header className="border-b border-slate-200/90 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto max-w-4xl px-4 py-3.5 sm:px-6 space-y-2.5">
+          <div className="flex items-center gap-3 min-w-0">
             <SchoolLogo
               src={db.school.logoUrl}
               schoolName={db.school.schoolName}
               size="sm"
             />
-            <div>
-              <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+            <div className="min-w-0">
+              <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 leading-snug">
                 {db.school.schoolName}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
@@ -236,7 +236,10 @@ export function PreFlightCheck({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div
+            data-testid="preflight-header-actions"
+            className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
+          >
             {onBackToDashboard && (
               <button
                 type="button"
@@ -244,7 +247,7 @@ export function PreFlightCheck({
                   stopCameraStream();
                   onBackToDashboard();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>Dashboard Progres</span>
@@ -256,11 +259,19 @@ export function PreFlightCheck({
                 stopCameraStream();
                 onLogout();
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>Keluar</span>
             </button>
+            {existingAttempt && Object.keys(existingAttempt.answers || {}).length > 0 && (
+              <span className="ml-auto inline-flex items-center gap-1.5 rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {Object.keys(existingAttempt.answers || {}).length} jawaban tersimpan
+                </span>
+              </span>
+            )}
           </div>
         </div>
       </header>

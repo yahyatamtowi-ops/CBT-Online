@@ -215,18 +215,22 @@ export function CloudWorkspaceSyncCard() {
         db,
         sheetMeta
           ? { id: sheetMeta.spreadsheetId, name: sheetMeta.title }
-          : undefined
+          : undefined,
+        { syncSubcollections: true, allowQuotaRetry: true }
       );
       setNotice({
         type: 'ok',
-        text: `Data CBT berhasil disimpan ke Firebase Firestore (${result.syncedStudents} siswa [maks. 999], ${result.syncedTeachers} guru, ${result.syncedPackages} paket ujian · ${result.batchCount} batch) & dipublikasikan ke mode berbagi lintas perangkat.`,
+        text: `Data CBT berhasil disimpan ke Firebase Firestore (${result.syncedStudents} siswa diperbarui, ${result.syncedTeachers} guru, ${result.syncedPackages} paket ujian · ${result.batchCount} batch) & dipublikasikan ke mode berbagi lintas perangkat.`,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal menyimpan ke Firestore.';
+      const isQuota =
+        msg.toLowerCase().includes('resource-exhausted') ||
+        msg.toLowerCase().includes('quota');
       setNotice({
         type: 'err',
-        text: msg.includes('Quota exceeded')
-          ? 'Kuota harian Firestore telah tercapai dan akan direset keesokan hari.'
+        text: isQuota
+          ? 'Batas kuota tulis harian gratis Firebase Firestore hari ini telah tercapai (otomatis reset keesokan hari). Penyimpanan lokal, sinkronisasi real-time, dan Google Sheets tetap berjalan normal.'
           : `Gagal menyimpan ke Firestore: ${msg}`,
       });
     } finally {
@@ -510,13 +514,21 @@ export function CloudWorkspaceSyncCard() {
                   Sinkron otomatis lintas perangkat tanpa sign-in ulang. Masuk Google untuk cadangkan dari perangkat ini.
                 </p>
                 {firestoreAutoSync.connected && (
-                  <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 mt-1">
-                    {firestoreAutoSync.mode === 'admin'
-                      ? 'Auto-Sync Aktif (Baca & Tulis)'
-                      : 'Terhubung Otomatis ke Cloud Sekolah'}
+                  <p
+                    className={`text-[11px] font-semibold mt-1 ${
+                      firestoreAutoSync.status === 'quota_exceeded'
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {firestoreAutoSync.status === 'quota_exceeded'
+                      ? 'Kuota tulis harian Firestore tercapai (dijeda otomatis hingga besok · Sheets & lokal tetap aktif)'
+                      : firestoreAutoSync.mode === 'admin'
+                        ? 'Auto-Sync Hemat Kuota Aktif'
+                        : 'Terhubung Otomatis ke Cloud Sekolah'}
                     {firestoreAutoSync.status === 'syncing'
                       ? ' · Menyinkronkan...'
-                      : firestoreAutoSync.lastSyncedAt
+                      : firestoreAutoSync.status !== 'quota_exceeded' && firestoreAutoSync.lastSyncedAt
                         ? ` · ${firestoreAutoSync.lastSyncedAt}`
                         : ''}
                   </p>

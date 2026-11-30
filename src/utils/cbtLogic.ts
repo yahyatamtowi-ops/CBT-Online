@@ -866,7 +866,7 @@ export function computeItemAnalysis(
     let wrongCount = 0;
 
     for (const attempt of finishedAttempts) {
-      const ans = attempt.answers[q.id];
+      const ans = attempt.answers?.[q.id];
       if (isQuestionAnswered(q, ans)) {
         answeredCount += 1;
       }
@@ -1009,6 +1009,7 @@ export function validateStudentLogin(params: {
   token: string;
   students: StudentRecord[];
   packages: ExamPackage[];
+  questions?: Question[];
   schedule: SessionScheduleConfig;
   now?: Date;
 }): StudentLoginValidationResult {
@@ -1047,9 +1048,25 @@ export function validateStudentLogin(params: {
     };
   }
 
-  const examPackage = params.packages.find(
+  const matchingPackages = params.packages.filter(
     (p) => p.token.toUpperCase() === cleanToken && p.isPublished
   );
+  const questionCountByPkg = new Map<string, number>();
+  if (Array.isArray(params.questions)) {
+    for (const q of params.questions) {
+      questionCountByPkg.set(q.packageId, (questionCountByPkg.get(q.packageId) || 0) + 1);
+    }
+  }
+  const classMatches = matchingPackages.filter(
+    (p) => p.targetClasses.length === 0 || p.targetClasses.includes(student.className)
+  );
+  const pickBestPackage = (candidates: ExamPackage[]): ExamPackage | undefined => {
+    if (candidates.length === 0) return undefined;
+    if (!Array.isArray(params.questions)) return candidates[0];
+    const withQuestions = candidates.filter((p) => (questionCountByPkg.get(p.id) || 0) > 0);
+    return withQuestions[0] || candidates[0];
+  };
+  const examPackage = pickBestPackage(classMatches) || pickBestPackage(matchingPackages);
   const scheduleCheck = isWithinScheduleWindow(params.schedule, params.now);
 
   if (!examPackage) {
@@ -1084,12 +1101,12 @@ export function getRemainingMinSubmitSeconds(
   minSubmitMinutes: number,
   nowMs: number = Date.now()
 ): number {
-  if (minSubmitMinutes <= 0) return 0;
-  const elapsedSec = Math.max(
-    0,
-    Math.floor((nowMs - new Date(startedAtIso).getTime()) / 1000)
-  );
-  const requiredSec = minSubmitMinutes * 60;
+  const safeMinSubmit = Number(minSubmitMinutes);
+  if (!Number.isFinite(safeMinSubmit) || safeMinSubmit <= 0) return 0;
+  const requiredSec = Math.ceil(safeMinSubmit * 60);
+  const startedMs = Date.parse(startedAtIso);
+  if (!Number.isFinite(startedMs)) return requiredSec;
+  const elapsedSec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
   return Math.max(0, requiredSec - elapsedSec);
 }
 
@@ -1099,12 +1116,158 @@ export function getRemainingExamSeconds(
   extraMinutes: number,
   nowMs: number = Date.now()
 ): number {
-  const totalSec = (durationMinutes + extraMinutes) * 60;
-  const elapsedSec = Math.max(
-    0,
-    Math.floor((nowMs - new Date(startedAtIso).getTime()) / 1000)
-  );
+  const parsedDuration = Number(durationMinutes);
+  const safeDuration =
+    Number.isFinite(parsedDuration) && parsedDuration >= 1
+      ? Math.min(600, Math.round(parsedDuration))
+      : 60;
+  const parsedExtra = Number(extraMinutes);
+  const safeExtra =
+    Number.isFinite(parsedExtra) && parsedExtra > 0 ? parsedExtra : 0;
+  const totalSec = Math.max(60, Math.ceil((safeDuration + safeExtra) * 60));
+  const startedMs = Date.parse(startedAtIso);
+  if (!Number.isFinite(startedMs)) {
+    return totalSec;
+  }
+  const elapsedSec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
   return Math.max(0, totalSec - elapsedSec);
+}
+
+/**
+ * Sanitizes an ExamPackage loaded from storage, import, or remote sync so malformed
+ * durationMinutes (0, fractional < 1 like 0.08, NaN, string) can never cause an immediate timeout submission.
+ */
+export function sanitizeExamPackage(pkg: ExamPackage): ExamPackage {
+  const parsedDuration = Number(pkg.durationMinutes);
+  const safeDuration =
+    Number.isFinite(parsedDuration) && parsedDuration >= 1
+      ? Math.min(600, Math.round(parsedDuration))
+      : 60;
+  const parsedMinSubmit = Number(pkg.minSubmitMinutes);
+  const safeMinSubmit =
+    Number.isFinite(parsedMinSubmit) && parsedMinSubmit >= 0
+      ? Math.min(safeDuration, Math.round(parsedMinSubmit))
+      : 0;
+  const parsedKkm = Number(pkg.kkm);
+  const safeKkm =
+    Number.isFinite(parsedKkm) && parsedKkm >= 0
+      ? Math.min(100, Math.round(parsedKkm))
+      : 75;
+  const safeClasses = Array.isArray(pkg.targetClasses)
+    ? pkg.targetClasses
+        .map((c) => String(c ?? '').trim())
+        .filter((c) => c.length > 0)
+    : [];
+
+  return {
+    ...pkg,
+    durationMinutes: safeDuration,
+    minSubmitMinutes: safeMinSubmit,
+    kkm: safeKkm,
+    token: String(pkg.token ?? '').trim().toUpperCase(),
+    targetClasses: safeClasses,
+  };
+}
+
+/**
+ * Checks whether an existing `in_progress` attempt has zero saved answers AND a stale/corrupt
+ * `startedAt` timestamp that would otherwise cause an immediate frame-1 auto-submission on entry.
+ */
+export function shouldRefreshExpiredZeroAnswerAttempt(
+  attempt: Pick<ExamAttempt, 'status' | 'startedAt' | 'extraMinutes' | 'answers'>,
+  durationMinutes: number,
+  nowMs: number = Date.now()
+): boolean {
+  if (normalizeAttemptStatus(attempt.status) !== 'in_progress') return false;
+  const answersObj =
+    attempt.answers && typeof attempt.answers === 'object' && !Array.isArray(attempt.answers)
+      ? attempt.answers
+      : {};
+  const hasAnyAnswer = Object.values(answersObj).some((val) => hasNonEmptyAnswerValue(val));
+  if (hasAnyAnswer) return false;
+
+  const startedMs = Date.parse(attempt.startedAt);
+  if (!Number.isFinite(startedMs)) return true;
+
+  const remaining = getRemainingExamSeconds(
+    attempt.startedAt,
+    durationMinutes,
+    attempt.extraMinutes,
+    nowMs
+  );
+  return remaining <= 0;
+}
+
+/**
+ * Strict eligibility guard for automatic timeout submission in ExamWorkspace.
+ * Prevents false instant submissions from malformed sub-minute durations (< 1 min), invalid timestamps, or 0ms mount races.
+ */
+export function canAutoSubmitExamOnTimeout(params: {
+  attempt: Pick<ExamAttempt, 'status' | 'startedAt' | 'extraMinutes'>;
+  durationMinutes: number;
+  nowMs?: number;
+  minElapsedMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const minElapsedMs = params.minElapsedMs ?? 2000;
+  if (normalizeAttemptStatus(params.attempt.status) !== 'in_progress') {
+    return false;
+  }
+  const parsedDuration = Number(params.durationMinutes);
+  if (!Number.isFinite(parsedDuration) || parsedDuration < 1) {
+    return false;
+  }
+  const startedMs = Date.parse(params.attempt.startedAt);
+  if (!Number.isFinite(startedMs)) {
+    return false;
+  }
+  if (nowMs - startedMs < minElapsedMs) {
+    return false;
+  }
+  const remaining = getRemainingExamSeconds(
+    params.attempt.startedAt,
+    parsedDuration,
+    params.attempt.extraMinutes,
+    nowMs
+  );
+  return remaining <= 0;
+}
+
+/**
+ * Detects mathematically impossible premature-timeout or 0-answer instant submissions
+ * caused by previously corrupted sub-minute durations (e.g., durationMinutes < 1).
+ * Legitimate student submissions (with answers or >= 45s timeout) are always preserved.
+ */
+export function isCorruptedPrematureTimeoutAttempt(
+  attempt: Pick<
+    ExamAttempt,
+    'id' | 'status' | 'startedAt' | 'submittedAt' | 'answers' | 'autoSubmittedByTimeout'
+  >
+): boolean {
+  if (typeof attempt.id === 'string' && attempt.id.startsWith('att-e2e-')) {
+    return true;
+  }
+  if (normalizeAttemptStatus(attempt.status) !== 'completed') {
+    return false;
+  }
+  const startedMs = Date.parse(attempt.startedAt || '');
+  const submittedMs = Date.parse(attempt.submittedAt || '');
+  if (!Number.isFinite(startedMs) || !Number.isFinite(submittedMs)) {
+    return false;
+  }
+  const elapsedMs = submittedMs - startedMs;
+  if (elapsedMs < 0 || elapsedMs >= 45_000) {
+    return false;
+  }
+  if (attempt.autoSubmittedByTimeout === true) {
+    return true;
+  }
+  const answersObj =
+    attempt.answers && typeof attempt.answers === 'object' && !Array.isArray(attempt.answers)
+      ? attempt.answers
+      : {};
+  const hasAnyAnswer = Object.values(answersObj).some((val) => hasNonEmptyAnswerValue(val));
+  return !hasAnyAnswer && elapsedMs <= 15_000;
 }
 
 export function evaluateViolationEscalation(
@@ -1979,10 +2142,10 @@ export function evaluateCameraBehavior(
       nextMissingFaceFrames: 0,
       nextVerticalFrames: 0,
       shouldFlagViolation: true,
-      violationType: 'Deteksi Kamera: Wajah Keluar Jangkauan Kamera',
+      violationType: 'Deteksi Kamera: Bingkai Wajah Tidak Terdeteksi (Wajah Keluar Jangkauan Kamera)',
       violationDetail: cameraOccluded
-        ? 'Kamera pengawas tampak tertutup atau terlalu gelap sehingga wajah peserta tidak terlihat.'
-        : 'Wajah peserta keluar dari jangkauan kamera pengawas.',
+        ? 'Kamera pengawas tampak tertutup atau terlalu gelap sehingga bingkai wajah peserta tidak terlihat.'
+        : 'Bingkai fokus wajah tidak terdeteksi karena wajah peserta keluar dari jangkauan kamera pengawas.',
     };
   }
 
@@ -2015,6 +2178,54 @@ export function evaluateCameraBehavior(
     nextVerticalFrames,
     shouldFlagViolation: false,
   };
+}
+
+export interface FallbackFaceCandidateInput {
+  /** Number of skin pixels inside the peak 5x5 grid neighborhood */
+  clusterSkin: number;
+  /** Peak 3x3 cell skin pixel density */
+  bestScore: number;
+  /** Bounding box pixel width & height of skin cluster on the analysis canvas */
+  boxWidth: number;
+  boxHeight: number;
+  /** Standard deviation of luminance inside the detected face bounding box (eyes/brows/mouth create contrast; flat walls do not) */
+  boxLumaStd: number;
+  /** Optional calibrated baseline face cluster pixel count */
+  baselineFaceArea?: number | null;
+}
+
+/**
+ * Validates whether a fallback CV skin cluster represents a genuine human face inside camera range
+ * rather than a warm-toned background wall, wood desk, or curtain after the student leaves the frame.
+ */
+export function evaluateFallbackFaceCandidate(
+  input: FallbackFaceCandidateInput
+): boolean {
+  if (input.clusterSkin < 75 || input.bestScore < 36) return false;
+  if (input.boxWidth < 8 || input.boxHeight < 10) return false;
+
+  const boxArea = Math.max(1, input.boxWidth * input.boxHeight);
+  const fillRatio = input.clusterSkin / boxArea;
+  const aspectRatio = input.boxWidth / input.boxHeight;
+
+  // Reject razor-thin strips, flat background slabs (fillRatio > 0.94 with low contrast), or sparse noise
+  if (aspectRatio < 0.35 || aspectRatio > 2.4) return false;
+  if (fillRatio < 0.16) return false;
+
+  // Real faces have internal luminance contrast (eyes, eyebrows, nose shadow, lips); flat warm walls do not
+  if (input.boxLumaStd < 9.5) return false;
+  if (fillRatio > 0.92 && input.boxLumaStd < 15) return false;
+
+  // Once calibrated, reject collapsed residual clusters (< 26% of frontal face mass)
+  if (
+    typeof input.baselineFaceArea === 'number' &&
+    input.baselineFaceArea > 0 &&
+    input.clusterSkin / input.baselineFaceArea < 0.26
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 export function applySelectiveDelete<
@@ -2704,7 +2915,7 @@ export function computeStudentExamProgress(params: {
     let answeredCount = 0;
     if (attempt) {
       for (const q of pkgQuestions) {
-        if (isQuestionAnswered(q, attempt.answers[q.id])) {
+        if (isQuestionAnswered(q, attempt.answers?.[q.id])) {
           answeredCount += 1;
         }
       }
@@ -2737,6 +2948,9 @@ export function computeStudentExamProgress(params: {
   items.sort((a, b) => {
     const rankDiff = statusRank[a.status] - statusRank[b.status];
     if (rankDiff !== 0) return rankDiff;
+    const aHasQ = a.totalQuestions > 0 ? 0 : 1;
+    const bHasQ = b.totalQuestions > 0 ? 0 : 1;
+    if (aHasQ !== bHasQ) return aHasQ - bHasQ;
     return a.examPackage.title.localeCompare(b.examPackage.title, 'id');
   });
 
@@ -2905,24 +3119,205 @@ export function computeUnlockExtraMinutes(
 }
 
 /**
- * Merges local and remote exam attempts safely during background sync so concurrent multi-device
- * updates never clobber a newer teacher unlock or a newer student violation lock.
+ * Guarantees every ExamAttempt has valid array/object collections so UI components
+ * (e.g. ExamWorkspace) never crash on partial attempts hydrated from spreadsheets, SSE, or legacy storage.
  */
+export function normalizeExamAttempt(attempt: ExamAttempt): ExamAttempt {
+  const safeAnswers =
+    attempt.answers && typeof attempt.answers === 'object' && !Array.isArray(attempt.answers)
+      ? attempt.answers
+      : {};
+  const safeOptionOrders =
+    attempt.optionOrders &&
+    typeof attempt.optionOrders === 'object' &&
+    !Array.isArray(attempt.optionOrders)
+      ? attempt.optionOrders
+      : {};
+  const safeQuestionOrder = Array.isArray(attempt.questionOrder)
+    ? attempt.questionOrder.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+  const safeFlagged = Array.isArray(attempt.flaggedQuestionIds)
+    ? attempt.flaggedQuestionIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+
+  const safeStartedAt = (() => {
+    if (typeof attempt.startedAt === 'string' && Number.isFinite(Date.parse(attempt.startedAt))) {
+      return attempt.startedAt;
+    }
+    if (typeof attempt.updatedAt === 'string' && Number.isFinite(Date.parse(attempt.updatedAt))) {
+      return attempt.updatedAt;
+    }
+    if (typeof attempt.submittedAt === 'string' && Number.isFinite(Date.parse(attempt.submittedAt))) {
+      return attempt.submittedAt;
+    }
+    return new Date().toISOString();
+  })();
+
+  return {
+    ...attempt,
+    startedAt: safeStartedAt,
+    autoSubmittedByTimeout: attempt.autoSubmittedByTimeout === true ? true : undefined,
+    questionOrder: safeQuestionOrder,
+    optionOrders: safeOptionOrders,
+    answers: safeAnswers,
+    flaggedQuestionIds: safeFlagged,
+    currentQuestionIndex:
+      typeof attempt.currentQuestionIndex === 'number' && Number.isFinite(attempt.currentQuestionIndex)
+        ? Math.max(0, Math.floor(attempt.currentQuestionIndex))
+        : 0,
+    extraMinutes:
+      typeof attempt.extraMinutes === 'number' && Number.isFinite(attempt.extraMinutes)
+        ? Math.max(0, attempt.extraMinutes)
+        : 0,
+    violationCount:
+      typeof attempt.violationCount === 'number' && Number.isFinite(attempt.violationCount)
+        ? Math.max(0, Math.floor(attempt.violationCount))
+        : 0,
+  };
+}
+
+function hasNonEmptyAnswerValue(value: StudentAnswerValue | undefined): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return true;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    return Object.values(value).some((v) => typeof v === 'string' && v.trim().length > 0);
+  }
+  return false;
+}
+
+/**
+ * Union-merges student answers from a winning attempt and a fallback attempt so that
+ * a newer remote status update (e.g., proctor unlock, toilet permission update, or background sync
+ * with stale/empty answers) NEVER erases answers already filled in by the student.
+ */
+export function mergeAttemptAnswers(
+  winnerAnswers: Record<string, StudentAnswerValue> | undefined,
+  fallbackAnswers: Record<string, StudentAnswerValue> | undefined
+): Record<string, StudentAnswerValue> {
+  const merged: Record<string, StudentAnswerValue> = {};
+  if (fallbackAnswers && typeof fallbackAnswers === 'object' && !Array.isArray(fallbackAnswers)) {
+    for (const [qId, val] of Object.entries(fallbackAnswers)) {
+      if (hasNonEmptyAnswerValue(val)) {
+        merged[qId] = val;
+      }
+    }
+  }
+  if (winnerAnswers && typeof winnerAnswers === 'object' && !Array.isArray(winnerAnswers)) {
+    for (const [qId, val] of Object.entries(winnerAnswers)) {
+      if (hasNonEmptyAnswerValue(val) || !(qId in merged)) {
+        merged[qId] = val;
+      }
+    }
+  }
+  return merged;
+}
+
+/**
+ * Merges local and remote exam attempts safely during background sync so concurrent multi-device
+ * updates never clobber a newer teacher unlock, a newer student violation lock, or saved student answers.
+ */
+export function getAttemptCompositeKey(
+  attempt: Pick<ExamAttempt, 'packageId' | 'studentNisn' | 'studentId'>
+): string {
+  return `${attempt.packageId}::${(attempt.studentNisn || '').trim() || attempt.studentId}`;
+}
+
+export function isAttemptSupersededByReset(
+  attempt: ExamAttempt,
+  resetRecords?: Record<string, string>
+): boolean {
+  if (!resetRecords) return false;
+  const key = getAttemptCompositeKey(attempt);
+  const resetIso = resetRecords[key];
+  if (!resetIso) return false;
+  const resetMs = Date.parse(resetIso);
+  if (!Number.isFinite(resetMs)) return false;
+  const attemptTs = getAttemptTimestampMs(attempt);
+  return attemptTs <= resetMs;
+}
+
+export function mergeAttemptResetMaps(
+  localMap?: Record<string, string>,
+  remoteMap?: Record<string, string>
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  const apply = (source?: Record<string, string>) => {
+    if (!source || typeof source !== 'object') return;
+    for (const [key, iso] of Object.entries(source)) {
+      if (!key || typeof iso !== 'string') continue;
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) continue;
+      const existingMs = merged[key] ? Date.parse(merged[key]) : 0;
+      if (!Number.isFinite(existingMs) || ms > existingMs) {
+        merged[key] = iso;
+      }
+    }
+  };
+  apply(localMap);
+  apply(remoteMap);
+  return merged;
+}
+
 export function mergeExamAttempts(
   localAttempts: ExamAttempt[],
   remoteAttempts: ExamAttempt[],
-  maxViolationTolerance = 3
+  maxViolationTolerance = 3,
+  resetRecords?: Record<string, string>
 ): ExamAttempt[] {
-  const keyOf = (a: ExamAttempt) =>
-    `${a.packageId}::${a.studentNisn.trim() || a.studentId}`;
+  const keyOf = (a: ExamAttempt) => getAttemptCompositeKey(a);
+
+  const preserveLayout = (winner: ExamAttempt, fallback: ExamAttempt): ExamAttempt => {
+    const normWinner = normalizeExamAttempt(winner);
+    const normFallback = normalizeExamAttempt(fallback);
+    const mergedAnswers = mergeAttemptAnswers(normWinner.answers, normFallback.answers);
+    const mergedFlags = Array.from(
+      new Set([...normFallback.flaggedQuestionIds, ...normWinner.flaggedQuestionIds])
+    );
+    const preservedIndex =
+      normWinner.currentQuestionIndex > 0
+        ? normWinner.currentQuestionIndex
+        : normFallback.currentQuestionIndex;
+    return {
+      ...normWinner,
+      answers: mergedAnswers,
+      currentQuestionIndex: preservedIndex,
+      questionOrder:
+        normWinner.questionOrder.length > 0
+          ? normWinner.questionOrder
+          : normFallback.questionOrder,
+      optionOrders:
+        Object.keys(normWinner.optionOrders).length > 0
+          ? normWinner.optionOrders
+          : normFallback.optionOrders,
+      flaggedQuestionIds: mergedFlags,
+    };
+  };
 
   const mergedMap = new Map<string, ExamAttempt>();
 
   for (const remote of remoteAttempts) {
-    mergedMap.set(keyOf(remote), remote);
+    if (!remote) continue;
+    const normRemote = normalizeExamAttempt(remote);
+    if (
+      isAttemptSupersededByReset(normRemote, resetRecords) ||
+      isCorruptedPrematureTimeoutAttempt(normRemote)
+    ) {
+      continue;
+    }
+    mergedMap.set(keyOf(normRemote), normRemote);
   }
 
-  for (const local of localAttempts) {
+  for (const rawLocal of localAttempts) {
+    if (!rawLocal) continue;
+    const local = normalizeExamAttempt(rawLocal);
+    if (
+      isAttemptSupersededByReset(local, resetRecords) ||
+      isCorruptedPrematureTimeoutAttempt(local)
+    ) {
+      continue;
+    }
     const key = keyOf(local);
     const remote = mergedMap.get(key);
     if (!remote) {
@@ -2939,25 +3334,30 @@ export function mergeExamAttempts(
 
     // If one side has a newer explicit teacher unlock timestamp than the other side's latest timestamp, keep the unlock
     if (localUnlockedTs > 0 && localUnlockedTs >= remoteTs && !localLocked) {
-      mergedMap.set(key, local);
+      mergedMap.set(key, preserveLayout(local, remote));
       continue;
     }
     if (remoteUnlockedTs > 0 && remoteUnlockedTs >= localTs && !remoteLocked) {
-      mergedMap.set(key, remote);
+      mergedMap.set(key, preserveLayout(remote, local));
       continue;
     }
 
     // Otherwise prefer whichever record has the newer timestamp; tie-break by richer progress / locked status
     if (localTs > remoteTs) {
-      mergedMap.set(key, local);
+      mergedMap.set(key, preserveLayout(local, remote));
     } else if (remoteTs > localTs) {
-      mergedMap.set(key, remote);
+      mergedMap.set(key, preserveLayout(remote, local));
     } else if (localLocked !== remoteLocked) {
-      mergedMap.set(key, remoteLocked ? remote : local);
+      mergedMap.set(key, remoteLocked ? preserveLayout(remote, local) : preserveLayout(local, remote));
     } else {
       const localAnswered = Object.keys(local.answers || {}).length;
       const remoteAnswered = Object.keys(remote.answers || {}).length;
-      mergedMap.set(key, localAnswered > remoteAnswered ? local : remote);
+      mergedMap.set(
+        key,
+        localAnswered > remoteAnswered
+          ? preserveLayout(local, remote)
+          : preserveLayout(remote, local)
+      );
     }
   }
 
@@ -3065,6 +3465,8 @@ export function validateProctorLogin(params: {
 
 /**
  * Resolves the exam packages supervised by a Proctor based on assignedPackageIds and assignedClasses.
+ * When assignedClasses are configured, ONLY packages targeting at least one of those supervised classes
+ * are returned (case-insensitive, trimmed).
  */
 export function getProctorScopedPackages(
   packages: ExamPackage[],
@@ -3072,14 +3474,19 @@ export function getProctorScopedPackages(
   assignedClasses: string[] = []
 ): ExamPackage[] {
   const pkgSet = new Set(assignedPackageIds.filter(Boolean));
-  const clsSet = new Set(assignedClasses.filter(Boolean));
+  const clsSet = new Set(
+    assignedClasses.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
 
   return packages.filter((pkg) => {
     const matchesPkg = pkgSet.size === 0 || pkgSet.has(pkg.id);
+    const pkgClasses = (pkg.targetClasses || [])
+      .map((c) => c.trim().toUpperCase())
+      .filter(Boolean);
     const matchesClass =
-      clsSet.size === 0 ||
-      pkg.targetClasses.length === 0 ||
-      pkg.targetClasses.some((c) => clsSet.has(c));
+      clsSet.size === 0
+        ? true
+        : pkgClasses.length > 0 && pkgClasses.some((c) => clsSet.has(c));
     return matchesPkg && matchesClass;
   });
 }
@@ -3091,12 +3498,12 @@ export function getProctorEffectiveClassesForPackage(
   pkg: ExamPackage,
   assignedClasses: string[] = []
 ): string[] {
-  const cleanAssigned = assignedClasses.filter(Boolean);
-  if (cleanAssigned.length === 0) return pkg.targetClasses;
-  if (pkg.targetClasses.length === 0) return cleanAssigned;
-  const assignedSet = new Set(cleanAssigned);
-  const intersected = pkg.targetClasses.filter((c) => assignedSet.has(c));
-  return intersected.length > 0 ? intersected : pkg.targetClasses;
+  const cleanAssigned = assignedClasses.map((c) => c.trim()).filter(Boolean);
+  if (cleanAssigned.length === 0) return pkg.targetClasses || [];
+  const assignedSet = new Set(cleanAssigned.map((c) => c.toUpperCase()));
+  return (pkg.targetClasses || []).filter((c) =>
+    assignedSet.has(c.trim().toUpperCase())
+  );
 }
 
 /**

@@ -4,14 +4,20 @@ import type {
   ToiletPermissionRequest,
   ViolationLog,
 } from '../types/cbt';
-import { isAttemptViolationLocked, mergeExamAttempts } from './cbtLogic';
+import {
+  getAttemptCompositeKey,
+  isAttemptSupersededByReset,
+  isAttemptViolationLocked,
+  mergeExamAttempts,
+} from './cbtLogic';
 
 export type LiveExamEventKind =
   | 'violation_recorded'
   | 'toilet_request'
   | 'toilet_updated'
   | 'attempt_updated'
-  | 'attempt_reset';
+  | 'attempt_reset'
+  | 'attempts_cleared';
 
 export interface LiveExamEvent {
   eventId: string;
@@ -22,6 +28,8 @@ export interface LiveExamEvent {
   toiletRequest?: ToiletPermissionRequest;
   attempt?: ExamAttempt;
   deletedAttemptId?: string;
+  deletedAttemptKey?: string;
+  clearedAt?: string;
 }
 
 export interface LiveSnapshotPayload {
@@ -29,6 +37,8 @@ export interface LiveSnapshotPayload {
   toiletRequests: ToiletPermissionRequest[];
   attempts: ExamAttempt[];
   deletedAttemptIds: string[];
+  deletedAttemptKeys?: Record<string, string>;
+  clearedAt?: string | null;
 }
 
 const LIVE_CHANNEL_NAME = 'cerdasexam_live_events_v1';
@@ -118,26 +128,66 @@ export function mergeLiveToiletRequests(
     .slice(0, maxItems);
 }
 
+function getAttemptLatestTimestampMs(a: ExamAttempt): number {
+  const candidates = [a.updatedAt, a.unlockedAt, a.submittedAt, a.startedAt];
+  let best = 0;
+  for (const iso of candidates) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > best) best = ms;
+  }
+  return best;
+}
+
 /**
  * Pure merge helper: merges incoming live ExamAttempt deltas into local attempts,
- * respecting unlocks, violation locks, and optional resets.
+ * respecting unlocks, violation locks, composite-key resets, and admin bulk clears.
  */
 export function mergeLiveAttempts(
   local: ExamAttempt[],
   incoming: ExamAttempt[],
   maxViolationTolerance: number,
-  deletedAttemptIds: string[] = []
+  deletedAttemptIds: string[] = [],
+  deletedAttemptKeys?: Record<string, string>,
+  clearedAt?: string | null
 ): ExamAttempt[] {
   let next = local;
-  if (deletedAttemptIds.length > 0) {
+  const clearedMs = clearedAt ? Date.parse(clearedAt) : NaN;
+
+  if (
+    deletedAttemptIds.length > 0 ||
+    (deletedAttemptKeys && Object.keys(deletedAttemptKeys).length > 0) ||
+    Number.isFinite(clearedMs)
+  ) {
     const delSet = new Set(deletedAttemptIds);
-    const filtered = next.filter((a) => !delSet.has(a.id));
+    const filtered = next.filter((a) => {
+      if (delSet.has(a.id)) return false;
+      if (deletedAttemptKeys && isAttemptSupersededByReset(a, deletedAttemptKeys)) {
+        return false;
+      }
+      if (Number.isFinite(clearedMs) && getAttemptLatestTimestampMs(a) <= clearedMs) {
+        return false;
+      }
+      return true;
+    });
     if (filtered.length !== next.length) {
       next = filtered;
     }
   }
-  if (incoming.length === 0) return next;
-  return mergeExamAttempts(next, incoming, maxViolationTolerance);
+
+  const validIncoming = incoming.filter((a) => {
+    if (!a) return false;
+    if (deletedAttemptKeys && isAttemptSupersededByReset(a, deletedAttemptKeys)) {
+      return false;
+    }
+    if (Number.isFinite(clearedMs) && getAttemptLatestTimestampMs(a) <= clearedMs) {
+      return false;
+    }
+    return true;
+  });
+
+  if (validIncoming.length === 0) return next;
+  return mergeExamAttempts(next, validIncoming, maxViolationTolerance, deletedAttemptKeys);
 }
 
 /**
@@ -157,17 +207,42 @@ export function applyLiveEventToSlices(
   toiletRequests: ToiletPermissionRequest[];
   attempts: ExamAttempt[];
 } {
+  if (event.kind === 'attempts_cleared') {
+    const clearIso = event.clearedAt || event.sentAt;
+    const nextAttempts = mergeLiveAttempts(
+      current.attempts,
+      [],
+      maxViolationTolerance,
+      [],
+      undefined,
+      clearIso
+    );
+    return {
+      changed: nextAttempts !== current.attempts,
+      violations: current.violations,
+      toiletRequests: current.toiletRequests,
+      attempts: nextAttempts,
+    };
+  }
+
   const nextViolations = event.violation
     ? mergeLiveViolations(current.violations, [event.violation])
     : current.violations;
   const nextToilets = event.toiletRequest
     ? mergeLiveToiletRequests(current.toiletRequests, [event.toiletRequest])
     : current.toiletRequests;
+  const resetKeys =
+    event.kind === 'attempt_reset' && event.deletedAttemptKey
+      ? { [event.deletedAttemptKey]: event.sentAt }
+      : event.kind === 'attempt_reset' && event.attempt
+        ? { [getAttemptCompositeKey(event.attempt)]: event.sentAt }
+        : undefined;
   const nextAttempts = mergeLiveAttempts(
     current.attempts,
     event.attempt ? [event.attempt] : [],
     maxViolationTolerance,
-    event.deletedAttemptId ? [event.deletedAttemptId] : []
+    event.deletedAttemptId ? [event.deletedAttemptId] : [],
+    resetKeys
   );
 
   const changed =

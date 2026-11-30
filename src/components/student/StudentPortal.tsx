@@ -40,10 +40,9 @@ export function StudentPortal() {
   );
 
   useEffect(() => {
-    if (session?.packageId && !selectedPackageId) {
-      setSelectedPackageId(session.packageId);
-    }
-  }, [selectedPackageId, session?.packageId]);
+    setSelectedPackageId(session?.packageId);
+    setView('dashboard');
+  }, [session?.userId, session?.packageId]);
 
   useEffect(() => {
     if (view === 'workspace' && student && examPackage && !existingAttempt) {
@@ -52,7 +51,7 @@ export function StudentPortal() {
   }, [examPackage, existingAttempt, startOrResumeAttempt, student, view]);
 
   // Auto-transition from active workspace to result view once submitted or locked,
-  // and back to preflight if teacher unlocks a locked attempt!
+  // back to preflight if teacher unlocks a locked attempt, and back to dashboard if reset!
   useEffect(() => {
     if (
       view === 'workspace' &&
@@ -66,6 +65,8 @@ export function StudentPortal() {
       effectiveStatus === 'in_progress'
     ) {
       setView('preflight');
+    } else if (view === 'result' && !existingAttempt) {
+      setView('dashboard');
     }
   }, [effectiveStatus, existingAttempt, view]);
 
@@ -149,8 +150,20 @@ export function StudentPortal() {
         existingAttempt={existingAttempt}
         questionCount={pkgQuestions.length}
         onStartExam={() => {
-          startOrResumeAttempt(student.id, examPackage.id);
-          setView('workspace');
+          const started = startOrResumeAttempt(student.id, examPackage.id);
+          if (!started) {
+            setView('dashboard');
+            return;
+          }
+          const startedStatus = resolveEffectiveAttemptStatus(
+            started,
+            db.security.maxViolationTolerance
+          );
+          if (startedStatus === 'completed' || startedStatus === 'locked') {
+            setView('result');
+          } else {
+            setView('workspace');
+          }
         }}
         onBackToDashboard={() => setView('dashboard')}
         onLogout={logout}
@@ -159,11 +172,25 @@ export function StudentPortal() {
   }
 
   if (!existingAttempt) {
-    return null;
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-center space-y-4">
+        <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+          Menyiapkan lembar soal ujian...
+        </p>
+        <button
+          type="button"
+          onClick={() => setView('dashboard')}
+          className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+        >
+          Kembali ke Dashboard Progres
+        </button>
+      </div>
+    );
   }
 
   return (
     <ExamWorkspace
+      key={existingAttempt.id}
       attempt={existingAttempt}
       examPackage={examPackage}
       questions={pkgQuestions}

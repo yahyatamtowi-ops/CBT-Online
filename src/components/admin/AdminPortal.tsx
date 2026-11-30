@@ -1,6 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useState } from 'react';
 import {
-  BellRing,
   CalendarClock,
   ClipboardList,
   LayoutDashboard,
@@ -9,17 +8,11 @@ import {
   Users,
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
-import { filterActiveToiletRequests } from '../../utils/cbtLogic';
-import { filterScopedLockedAttempts } from '../../utils/realtimeSync';
 import { SchoolLogo } from '../LandingPortal';
 import { ScrollToTopButton } from '../ScrollToTopButton';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { DraggableFloatingMenu } from '../DraggableFloatingMenu';
-import {
-  LiveProctorToastHub,
-  LockedExamNotifications,
-} from '../LiveProctorToastHub';
-import { ToiletPermissionNotifications } from '../ToiletPermissionNotifications';
+import { StaffNotificationBar } from '../LiveProctorToastHub';
 import { AdminDashboard } from './AdminDashboard';
 import { AuditBackupPanel } from './AuditBackupPanel';
 import { GlobalSecuritySettings } from './GlobalSecuritySettings';
@@ -34,28 +27,6 @@ export function AdminPortal() {
   const [auditSubMenu, setAuditSubMenu] = useState<
     'cloud' | 'spreadsheet' | 'backup' | 'violations' | 'audit'
   >('cloud');
-
-  const liveLockedCount = useMemo(
-    () =>
-      filterScopedLockedAttempts({
-        attempts: db.attempts || [],
-        maxViolationTolerance: db.security.maxViolationTolerance,
-        role: 'admin',
-      }).length,
-    [db.attempts, db.security.maxViolationTolerance]
-  );
-
-  const pendingToiletCount = useMemo(
-    () =>
-      filterActiveToiletRequests({
-        requests: db.toiletRequests || [],
-        role: 'admin',
-      }).filter((r) => r.status === 'pending').length,
-    [db.toiletRequests]
-  );
-
-  const liveAlertTotal =
-    liveLockedCount + pendingToiletCount + (db.violations?.length || 0);
 
   const openViolationsTab = () => {
     setAuditSubMenu('violations');
@@ -194,35 +165,12 @@ export function AdminPortal() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              data-testid="admin-live-alert-bell-btn"
-              onClick={openViolationsTab}
-              aria-label={
-                liveAlertTotal > 0
-                  ? `Buka Notifikasi Pelanggaran (${liveAlertTotal} catatan aktif)`
-                  : 'Buka Notifikasi Pelanggaran'
-              }
-              className={`relative inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                liveLockedCount > 0 || pendingToiletCount > 0
-                  ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50'
-                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
-              }`}
-            >
-              <BellRing
-                className={`h-3.5 w-3.5 ${
-                  liveLockedCount > 0 || pendingToiletCount > 0
-                    ? 'text-rose-600 dark:text-rose-400'
-                    : ''
-                }`}
-              />
-              <span className="hidden sm:inline">Notifikasi</span>
-              {liveAlertTotal > 0 && (
-                <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white font-mono tabular-nums leading-none">
-                  {liveAlertTotal > 99 ? '99+' : liveAlertTotal}
-                </span>
-              )}
-            </button>
+            <StaffNotificationBar
+              role="admin"
+              buttonTestId="admin-live-alert-bell-btn"
+              onOpenViolations={openViolationsTab}
+              onOpenMonitoring={() => setActiveTab('dashboard')}
+            />
 
             <FullscreenToggleButton variant="header" />
             <button
@@ -236,18 +184,7 @@ export function AdminPortal() {
           </div>
         </header>
 
-        <LiveProctorToastHub
-          role="admin"
-          onOpenViolations={openViolationsTab}
-          onOpenMonitoring={() => setActiveTab('dashboard')}
-        />
-
         <main className="flex-1 p-3 pb-16 sm:p-6 sm:pb-16 lg:p-8 lg:pb-10 max-w-7xl w-full mx-auto">
-          <LockedExamNotifications
-            role="admin"
-            onOpenMonitoring={() => setActiveTab('dashboard')}
-          />
-          <ToiletPermissionNotifications role="admin" />
           {activeTab === 'dashboard' && (
             <AdminDashboard onNavigate={(t) => setActiveTab(t)} />
           )}

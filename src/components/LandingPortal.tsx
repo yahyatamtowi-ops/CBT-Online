@@ -6,7 +6,6 @@ import {
   Clock,
   GraduationCap,
   KeyRound,
-  Lock,
   Megaphone,
   ShieldCheck,
   UserCheck,
@@ -128,16 +127,6 @@ export function LandingPortal() {
     }
   };
 
-  const activeSecurityFeatures = [
-    db.security.requireFullscreen && 'Layar Penuh',
-    db.security.requireCameraMonitoring && 'Kamera & Audio Pengawas',
-    db.security.detectTabSwitchAndSplitScreen && 'Deteksi Pindah Tab',
-    db.security.detectNotificationBarAndScreenshot !== false &&
-      'Deteksi Screenshot & Bilah Notifikasi',
-    db.security.blockRightClickAndCopyPaste && 'Blokir Copy-Paste',
-    db.security.enableDynamicWatermark && 'Watermark Dinamis',
-  ].filter(Boolean) as string[];
-
   const proctorEnabled = db.proctorConfig?.enabled !== false;
 
   return (
@@ -234,8 +223,8 @@ export function LandingPortal() {
             )}
           </div>
 
-          {/* Right Column: Bilah Portal Siswa + Keamanan Ujian Aktif Below */}
-          <div className="lg:col-span-5 space-y-4">
+          {/* Right Column: Bilah Portal Siswa */}
+          <div className="lg:col-span-5">
             <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm p-5 sm:p-7 shadow-sm">
               <div className="flex items-center gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
                 <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-400 shrink-0">
@@ -413,22 +402,6 @@ export function LandingPortal() {
                   Masuk Portal Siswa
                 </button>
               </form>
-            </div>
-
-            {/* Active Security Summary Moved Directly Below Student Login Card */}
-            <div
-              data-testid="active-security-note"
-              className="flex items-start gap-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/75 backdrop-blur-xs px-4 py-3 text-xs text-slate-600 dark:text-slate-400"
-            >
-              <Lock className="h-4 w-4 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
-              <p className="leading-relaxed">
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  Keamanan Ujian Aktif:{' '}
-                </span>
-                {activeSecurityFeatures.length > 0
-                  ? `${activeSecurityFeatures.join(' · ')} (toleransi maksimal ${db.security.maxViolationTolerance}x peringatan).`
-                  : 'Mode ujian fleksibel.'}
-              </p>
             </div>
           </div>
         </section>

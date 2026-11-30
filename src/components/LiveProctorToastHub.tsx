@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BellRing,
+  CheckCheck,
   CheckCircle2,
+  Clock,
   DoorOpen,
   Lock,
   ShieldAlert,
@@ -24,7 +27,6 @@ import {
   classifyViolation,
   evaluateIncomingCriticalAlerts,
   formatViolationClock,
-  type CriticalViolationAlert,
 } from '../utils/violationAnalytics';
 
 function playStaffChime(kind: 'violation' | 'toilet' | 'critical') {
@@ -110,34 +112,55 @@ function dispatchBrowserNotification(
   }
 }
 
-export interface LiveProctorToastHubProps {
+function formatElapsedDuration(requestedAt: string, nowMs: number): string {
+  const start = Date.parse(requestedAt);
+  if (!Number.isFinite(start)) return '00:00';
+  const totalSec = Math.max(0, Math.floor((nowMs - start) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export interface StaffNotificationBarProps {
   role: Extract<Role, 'admin' | 'teacher' | 'proctor'>;
+  buttonTestId: string;
   allowedPackageIds?: string[];
   allowedClasses?: string[];
+  unreadViolationIds?: Set<string>;
   soundEnabled?: boolean;
   desktopPushEnabled?: boolean;
+  onMarkAllRead?: () => void;
   onOpenViolations?: () => void;
   onOpenMonitoring?: (packageId?: string) => void;
 }
 
+type NotificationFilter = 'all' | 'locked' | 'toilet' | 'violations';
+
 /**
- * Shared real-time floating notification hub mounted in Super Admin, Teacher, and Proctor portals.
- * Automatically surfaces newly arriving:
- * 1. Locked student exams due to violations (with inline "Buka Kunci" button)
- * 2. Student toilet leave requests (with inline "Konfirmasi Izin" button)
- * 3. Critical violation bursts (>=2 high-severity flags in 30s) & individual violations
- * without requiring any page refresh.
+ * Click-to-open real-time Notification Center mounted in Super Admin, Teacher, and Proctor headers.
+ * - While closed (default), ZERO notification data, banners, or floating popups are shown on the page.
+ * - Badge counts update automatically in real time via SSE/BroadcastChannel without requiring refresh.
+ * - Clicking the Notifikasi button reveals all active locked exams, toilet permission requests,
+ *   and recent violations with inline actions (Buka Kunci & Konfirmasi Izin).
  */
-export function LiveProctorToastHub({
+export function StaffNotificationBar({
   role,
+  buttonTestId,
   allowedPackageIds,
   allowedClasses,
+  unreadViolationIds,
   soundEnabled = true,
   desktopPushEnabled = true,
+  onMarkAllRead,
   onOpenViolations,
   onOpenMonitoring,
-}: LiveProctorToastHubProps) {
+}: StaffNotificationBarProps) {
   const { db, confirmToiletLeave, unlockOrResetAttempt } = useCBT();
+  const [isOpen, setIsOpen] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<NotificationFilter>('all');
+  const [unlockingId, setUnlockingId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const containerRef = useRef<HTMLDivElement | null>(null);
 
   const scopedViolations = useMemo(
     () =>
@@ -179,585 +202,525 @@ export function LiveProctorToastHub({
     [db.toiletRequests, role, allowedPackageIds, allowedClasses]
   );
 
-  const [liveViolationToast, setLiveViolationToast] =
-    useState<ViolationLog | null>(null);
-  const [liveCriticalAlert, setLiveCriticalAlert] =
-    useState<CriticalViolationAlert | null>(null);
-  const [liveLockedToast, setLiveLockedToast] = useState<ExamAttempt | null>(null);
-  const [liveToiletToast, setLiveToiletToast] =
-    useState<ToiletPermissionRequest | null>(null);
-  const [unlockingId, setUnlockingId] = useState<string | null>(null);
+  const pendingToiletCount = useMemo(
+    () => activeToiletRequests.filter((r) => r.status === 'pending').length,
+    [activeToiletRequests]
+  );
 
-  // Track IDs known at initial mount so only newly arriving live events pop toasts
+  const unreadViolationsCount = useMemo(() => {
+    if (unreadViolationIds) return unreadViolationIds.size;
+    return scopedViolations.length;
+  }, [scopedViolations.length, unreadViolationIds]);
+
+  const totalBadgeCount =
+    scopedLockedAttempts.length + pendingToiletCount + unreadViolationsCount;
+
+  const hasUrgentAction = scopedLockedAttempts.length > 0 || pendingToiletCount > 0;
+
+  // Track known IDs so newly arriving real-time events trigger optional audio/push alerts
+  // WITHOUT ever injecting floating toasts or inline cards onto the page.
   const knownViolationIdsRef = useRef<Set<string> | null>(null);
   const knownLockedKeysRef = useRef<Set<string> | null>(null);
   const knownToiletIdsRef = useRef<Set<string> | null>(null);
 
-  const violationTimerRef = useRef<number | null>(null);
-  const criticalTimerRef = useRef<number | null>(null);
-  const lockedTimerRef = useRef<number | null>(null);
-  const toiletTimerRef = useRef<number | null>(null);
-
-  // 1. Detect newly arriving violations & critical 30s bursts
   useEffect(() => {
     if (knownViolationIdsRef.current === null) {
       knownViolationIdsRef.current = new Set(scopedViolations.map((v) => v.id));
       return;
     }
-
     const newlyArrived = scopedViolations.filter(
       (v) => !knownViolationIdsRef.current!.has(v.id)
     );
     if (newlyArrived.length === 0) return;
-
-    for (const v of newlyArrived) {
-      knownViolationIdsRef.current.add(v.id);
-    }
+    for (const v of newlyArrived) knownViolationIdsRef.current.add(v.id);
 
     const criticalAlerts = evaluateIncomingCriticalAlerts({
       allTeacherViolations: scopedViolations,
       newlyArrivedViolations: newlyArrived,
     });
-
     if (criticalAlerts.length > 0) {
-      const topCritical = criticalAlerts[0];
-      setLiveCriticalAlert(topCritical);
-      setLiveViolationToast(null);
-
+      const top = criticalAlerts[0];
+      if (soundEnabled) playStaffChime('critical');
       if (desktopPushEnabled) {
-        const tags = topCritical.categories.map((c) => c.englishTag).join(', ');
+        const tags = top.categories.map((c) => c.englishTag).join(', ');
         dispatchBrowserNotification(
-          `CRITICAL VIOLATION — ${topCritical.studentName} (${topCritical.className})`,
-          `${topCritical.countInWindow}x pelanggaran berat dalam ${topCritical.windowSeconds} detik (${tags}) pada ${topCritical.packageTitle} pukul ${topCritical.clockTime}.`,
-          `${role}-critical-${topCritical.studentNisn}-${topCritical.packageId}`,
-          onOpenViolations
+          `CRITICAL VIOLATION — ${top.studentName} (${top.className})`,
+          `${top.countInWindow}x pelanggaran berat dalam ${top.windowSeconds} detik (${tags}).`,
+          `${role}-critical-${top.studentNisn}-${top.packageId}`,
+          () => setIsOpen(true)
         );
       }
-
-      if (soundEnabled) {
-        playStaffChime('critical');
-      }
-
-      if (criticalTimerRef.current) window.clearTimeout(criticalTimerRef.current);
-      criticalTimerRef.current = window.setTimeout(() => {
-        setLiveCriticalAlert(null);
-      }, 15_000);
       return;
     }
+    if (soundEnabled) playStaffChime('violation');
+  }, [scopedViolations, soundEnabled, desktopPushEnabled, role]);
 
-    const newest = newlyArrived[0];
-    setLiveViolationToast(newest);
-
-    if (soundEnabled) {
-      playStaffChime('violation');
-    }
-
-    if (violationTimerRef.current) window.clearTimeout(violationTimerRef.current);
-    violationTimerRef.current = window.setTimeout(() => {
-      setLiveViolationToast(null);
-    }, 10_000);
-  }, [scopedViolations, soundEnabled, desktopPushEnabled, role, onOpenViolations]);
-
-  // 2. Detect newly locked student attempts (transitioned to locked due to violations)
   useEffect(() => {
-    // Key includes updatedAt/submittedAt so if a student is unlocked and later locked again, it alerts again
     const makeLockKey = (a: ExamAttempt) =>
       `${a.id}:${a.submittedAt || a.updatedAt || a.violationCount}`;
-
     if (knownLockedKeysRef.current === null) {
       knownLockedKeysRef.current = new Set(scopedLockedAttempts.map(makeLockKey));
       return;
     }
-
     const newlyLocked = scopedLockedAttempts.filter(
       (a) => !knownLockedKeysRef.current!.has(makeLockKey(a))
     );
-    if (newlyLocked.length === 0) {
-      // Auto-dismiss toast if that attempt was unlocked elsewhere
-      if (
-        liveLockedToast &&
-        !scopedLockedAttempts.some((a) => a.id === liveLockedToast.id)
-      ) {
-        setLiveLockedToast(null);
-      }
-      return;
-    }
-
-    for (const a of newlyLocked) {
-      knownLockedKeysRef.current.add(makeLockKey(a));
-    }
-
-    const newestLocked = newlyLocked[0];
-    setLiveLockedToast(newestLocked);
-
-    if (soundEnabled) {
-      playStaffChime('critical');
-    }
-
+    if (newlyLocked.length === 0) return;
+    for (const a of newlyLocked) knownLockedKeysRef.current.add(makeLockKey(a));
+    const newest = newlyLocked[0];
+    if (soundEnabled) playStaffChime('critical');
     if (desktopPushEnabled) {
-      const pkg = db.packages.find((p) => p.id === newestLocked.packageId);
+      const pkgTitle =
+        db.packages.find((p) => p.id === newest.packageId)?.title || 'Paket Ujian';
       dispatchBrowserNotification(
-        `UJIAN TERKUNCI — ${newestLocked.studentName} (${newestLocked.className})`,
-        `Ujian "${pkg?.title || 'CBT'}" terkunci otomatis akibat ${newestLocked.violationCount}x pelanggaran. Klik untuk membuka kunci.`,
-        `${role}-locked-${newestLocked.id}`,
-        () => onOpenMonitoring?.(newestLocked.packageId)
+        `UJIAN TERKUNCI — ${newest.studentName} (${newest.className})`,
+        `Ujian "${pkgTitle}" terkunci otomatis (${newest.violationCount}x pelanggaran).`,
+        `${role}-locked-${newest.id}`,
+        () => setIsOpen(true)
       );
     }
+  }, [scopedLockedAttempts, soundEnabled, desktopPushEnabled, db.packages, role]);
 
-    if (lockedTimerRef.current) window.clearTimeout(lockedTimerRef.current);
-    lockedTimerRef.current = window.setTimeout(() => {
-      setLiveLockedToast(null);
-    }, 30_000);
-  }, [
-    scopedLockedAttempts,
-    liveLockedToast,
-    soundEnabled,
-    desktopPushEnabled,
-    db.packages,
-    role,
-    onOpenMonitoring,
-  ]);
-
-  // 3. Detect newly arriving pending toilet permission requests
   useEffect(() => {
     const pendingReqs = activeToiletRequests.filter((r) => r.status === 'pending');
-
     if (knownToiletIdsRef.current === null) {
       knownToiletIdsRef.current = new Set(pendingReqs.map((r) => r.id));
       return;
     }
-
     const newlyArrived = pendingReqs.filter(
       (r) => !knownToiletIdsRef.current!.has(r.id)
     );
-    if (newlyArrived.length === 0) {
-      if (
-        liveToiletToast &&
-        !pendingReqs.some((r) => r.id === liveToiletToast.id)
-      ) {
-        setLiveToiletToast(null);
-      }
-      return;
-    }
-
-    for (const r of newlyArrived) {
-      knownToiletIdsRef.current.add(r.id);
-    }
-
-    const newestReq = newlyArrived[0];
-    setLiveToiletToast(newestReq);
-
-    if (soundEnabled) {
-      playStaffChime('toilet');
-    }
-
+    if (newlyArrived.length === 0) return;
+    for (const r of newlyArrived) knownToiletIdsRef.current.add(r.id);
+    const newest = newlyArrived[0];
+    if (soundEnabled) playStaffChime('toilet');
     if (desktopPushEnabled) {
       dispatchBrowserNotification(
-        `IZIN SISWA — ${newestReq.studentName} (${newestReq.className})`,
-        `${newestReq.reason} pada ${newestReq.packageTitle}. Segera konfirmasi izin pada portal.`,
-        `${role}-toilet-${newestReq.id}`
+        `IZIN SISWA — ${newest.studentName} (${newest.className})`,
+        `${newest.reason} pada ${newest.packageTitle}.`,
+        `${role}-toilet-${newest.id}`,
+        () => setIsOpen(true)
       );
     }
+  }, [activeToiletRequests, soundEnabled, desktopPushEnabled, role]);
 
-    if (toiletTimerRef.current) window.clearTimeout(toiletTimerRef.current);
-    toiletTimerRef.current = window.setTimeout(() => {
-      setLiveToiletToast(null);
-    }, 30_000);
-  }, [activeToiletRequests, liveToiletToast, soundEnabled, desktopPushEnabled, role]);
-
+  // Tick elapsed duration for active toilet requests only while drawer is open
   useEffect(() => {
-    return () => {
-      if (violationTimerRef.current) window.clearTimeout(violationTimerRef.current);
-      if (criticalTimerRef.current) window.clearTimeout(criticalTimerRef.current);
-      if (lockedTimerRef.current) window.clearTimeout(lockedTimerRef.current);
-      if (toiletTimerRef.current) window.clearTimeout(toiletTimerRef.current);
+    if (!isOpen || activeToiletRequests.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isOpen, activeToiletRequests.length]);
+
+  // Close drawer on outside click or Escape key
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setIsOpen(false);
+      }
     };
-  }, []);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen]);
 
-  const hasAnyToast = Boolean(
-    liveLockedToast || liveToiletToast || liveCriticalAlert || liveViolationToast
+  const recentViolations = useMemo(
+    () => scopedViolations.slice(0, 15),
+    [scopedViolations]
   );
-  if (!hasAnyToast) return null;
 
-  const toastCategory = liveViolationToast
-    ? classifyViolation(liveViolationToast.type, liveViolationToast.detail)
-    : null;
-  const toastClock = liveViolationToast
-    ? formatViolationClock(liveViolationToast.timestamp)
-    : null;
-
-  const lockedPkgTitle = liveLockedToast
-    ? db.packages.find((p) => p.id === liveLockedToast.packageId)?.title ||
-      'Paket Ujian'
-    : '';
-
-  const criticalTestId =
-    role === 'proctor'
-      ? 'proctor-critical-violation-banner'
-      : 'critical-violation-alert-banner';
-  const violationTestId =
-    role === 'proctor'
-      ? 'proctor-realtime-violation-toast'
-      : 'realtime-violation-toast';
+  const showLockedSection =
+    (activeFilter === 'all' || activeFilter === 'locked') &&
+    scopedLockedAttempts.length > 0;
+  const showToiletSection =
+    (activeFilter === 'all' || activeFilter === 'toilet') &&
+    activeToiletRequests.length > 0;
+  const showViolationsSection =
+    (activeFilter === 'all' || activeFilter === 'violations') &&
+    recentViolations.length > 0;
+  const hasVisibleItems =
+    showLockedSection || showToiletSection || showViolationsSection;
 
   return (
-    <div
-      data-testid="live-proctor-toast-stack"
-      className="fixed bottom-24 right-3 sm:right-4 lg:bottom-6 lg:right-6 z-50 flex flex-col gap-2 w-[calc(100vw-1.5rem)] sm:w-[calc(100vw-2rem)] max-w-sm max-h-[72vh] overflow-y-auto pointer-events-none"
-    >
-      {/* 1. Locked Student Exam Alert (Highest Action Priority) */}
-      {liveLockedToast && (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        data-testid={buttonTestId}
+        aria-expanded={isOpen}
+        aria-haspopup="dialog"
+        onClick={() => setIsOpen((prev) => !prev)}
+        aria-label={
+          totalBadgeCount > 0
+            ? `Buka Notifikasi (${totalBadgeCount} notifikasi aktif)`
+            : 'Buka Notifikasi'
+        }
+        className={`relative inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+          isOpen
+            ? 'border-indigo-400 dark:border-indigo-600 bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300'
+            : hasUrgentAction || totalBadgeCount > 0
+              ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50'
+              : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
+        }`}
+      >
+        <BellRing
+          className={`h-3.5 w-3.5 ${
+            hasUrgentAction
+              ? 'text-rose-600 dark:text-rose-400 animate-pulse'
+              : totalBadgeCount > 0
+                ? 'text-rose-600 dark:text-rose-400'
+                : ''
+          }`}
+        />
+        <span className="hidden sm:inline">Notifikasi</span>
+        {totalBadgeCount > 0 && (
+          <span
+            data-testid={`${role}-notification-badge`}
+            className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white font-mono tabular-nums leading-none"
+          >
+            {totalBadgeCount > 99 ? '99+' : totalBadgeCount}
+          </span>
+        )}
+      </button>
+
+      {/* Notification Data is ONLY rendered when the user explicitly clicks the Notifikasi button */}
+      {isOpen && (
         <div
-          role="alert"
-          aria-live="assertive"
-          data-testid="locked-exam-alert-toast"
-          className="pointer-events-auto rounded-xl border-2 border-rose-600 bg-rose-700 text-white shadow-2xl p-3 sm:p-3.5"
+          role="dialog"
+          aria-label="Pusat Notifikasi Real-Time"
+          data-testid="staff-notification-drawer"
+          className="fixed sm:absolute right-2 sm:right-0 top-14 sm:top-full sm:mt-2 z-50 w-[calc(100vw-1rem)] sm:w-[420px] max-h-[80vh] flex flex-col rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden"
         >
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/15">
-              <Lock className="h-5 w-5 text-white animate-pulse" />
+          {/* Drawer Header */}
+          <div className="shrink-0 flex items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/70 px-4 py-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <BellRing className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <div className="min-w-0">
+                <h2 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                  Pusat Notifikasi Real-Time
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {scopedLockedAttempts.length} terkunci · {pendingToiletCount} izin menunggu · {scopedViolations.length} pelanggaran
+                </p>
+              </div>
             </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-extrabold uppercase tracking-wider text-rose-100">
-                  UJIAN TERKUNCI PELANGGARAN
-                </span>
+            <div className="flex items-center gap-1 shrink-0">
+              {onMarkAllRead && unreadViolationsCount > 0 && (
                 <button
                   type="button"
-                  aria-label="Tutup notifikasi ujian terkunci"
-                  onClick={() => setLiveLockedToast(null)}
-                  className="rounded p-0.5 text-rose-100 hover:bg-white/15 hover:text-white"
+                  onClick={onMarkAllRead}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                  title="Tandai semua pelanggaran telah dibaca"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <CheckCheck className="h-3 w-3" />
+                  <span>Dibaca</span>
                 </button>
-              </div>
-              <div className="mt-1 text-sm font-bold leading-snug">
-                {liveLockedToast.studentName} ({liveLockedToast.className})
-              </div>
-              <div className="mt-0.5 text-xs text-rose-50">
-                {lockedPkgTitle} · Terkunci otomatis ({liveLockedToast.violationCount}x pelanggaran).
-              </div>
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              )}
+              <button
+                type="button"
+                aria-label="Tutup panel notifikasi"
+                data-testid="close-notification-drawer-btn"
+                onClick={() => setIsOpen(false)}
+                className="rounded-lg p-1 text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Filter Tabs */}
+          <div className="shrink-0 grid grid-cols-4 gap-1 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3 py-2 text-[11px] font-semibold">
+            {(
+              [
+                { id: 'all', label: 'Semua', count: scopedLockedAttempts.length + activeToiletRequests.length + scopedViolations.length },
+                { id: 'locked', label: 'Terkunci', count: scopedLockedAttempts.length },
+                { id: 'toilet', label: 'Izin', count: activeToiletRequests.length },
+                { id: 'violations', label: 'Pelanggaran', count: scopedViolations.length },
+              ] as Array<{ id: NotificationFilter; label: string; count: number }>
+            ).map((tab) => {
+              const active = activeFilter === tab.id;
+              return (
                 <button
+                  key={tab.id}
                   type="button"
-                  data-testid="toast-unlock-attempt-btn"
-                  disabled={unlockingId === liveLockedToast.id}
-                  onClick={async () => {
-                    const id = liveLockedToast.id;
-                    setUnlockingId(id);
-                    try {
-                      await unlockOrResetAttempt(id, 'unlock');
-                      setLiveLockedToast(null);
-                    } finally {
-                      setUnlockingId(null);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+                  onClick={() => setActiveFilter(tab.id)}
+                  className={`rounded-lg px-2 py-1.5 text-center transition-colors ${
+                    active
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
                 >
-                  <Unlock className="h-3.5 w-3.5" />
-                  <span>
-                    {unlockingId === liveLockedToast.id ? 'Membuka...' : 'Buka Kunci'}
-                  </span>
+                  <span>{tab.label}</span>
+                  {tab.count > 0 && (
+                    <span className="ml-1 font-mono text-[10px] opacity-90">
+                      ({tab.count})
+                    </span>
+                  )}
                 </button>
-                {onOpenMonitoring && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenMonitoring(liveLockedToast.packageId);
-                      setLiveLockedToast(null);
-                    }}
-                    className="rounded-md border border-white/40 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+              );
+            })}
+          </div>
+
+          {/* Scrollable Body */}
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            {!hasVisibleItems ? (
+              <div className="px-6 py-10 text-center space-y-2">
+                <BellRing className="h-7 w-7 mx-auto text-slate-300 dark:text-slate-600" />
+                <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Tidak ada notifikasi pada kategori ini.
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Notifikasi pelanggaran, izin toilet, dan ujian terkunci akan masuk otomatis tanpa perlu menyegarkan halaman.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* 1. Locked Student Exams */}
+                {showLockedSection && (
+                  <section
+                    aria-label="Ujian Siswa Terkunci"
+                    data-testid="drawer-locked-section"
+                    className="p-3 space-y-2 bg-rose-50/40 dark:bg-rose-950/15"
                   >
-                    Lihat Monitoring
-                  </button>
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400">
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Ujian Terkunci Pelanggaran ({scopedLockedAttempts.length})</span>
+                    </div>
+                    <div className="space-y-2">
+                      {scopedLockedAttempts.map((att) => {
+                        const pkgTitle =
+                          db.packages.find((p) => p.id === att.packageId)?.title ||
+                          'Paket Ujian';
+                        return (
+                          <div
+                            key={att.id}
+                            data-testid={`drawer-locked-card-${att.id}`}
+                            className="rounded-lg border border-rose-200 dark:border-rose-800/80 bg-white dark:bg-slate-900 p-2.5 text-xs space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                                  {att.studentName}{' '}
+                                  <span className="font-mono font-normal text-slate-500">
+                                    ({att.className})
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                                  {pkgTitle} ·{' '}
+                                  <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
+                                    {att.violationCount}x pelanggaran
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid="drawer-unlock-attempt-btn"
+                                disabled={unlockingId === att.id}
+                                onClick={async () => {
+                                  setUnlockingId(att.id);
+                                  try {
+                                    await unlockOrResetAttempt(att.id, 'unlock');
+                                  } finally {
+                                    setUnlockingId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                              >
+                                <Unlock className="h-3 w-3" />
+                                <span>
+                                  {unlockingId === att.id ? 'Membuka...' : 'Buka Kunci'}
+                                </span>
+                              </button>
+                              {onOpenMonitoring && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onOpenMonitoring(att.packageId);
+                                    setIsOpen(false);
+                                  }}
+                                  className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+                                >
+                                  Live Monitoring
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
                 )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
-      {/* 2. Incoming Student Toilet Leave Request Alert */}
-      {liveToiletToast && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          data-testid="toilet-request-alert-toast"
-          className="pointer-events-auto rounded-xl border-2 border-amber-400 dark:border-amber-600 bg-white dark:bg-slate-900 shadow-2xl ring-1 ring-amber-500/20 p-3 sm:p-3.5"
-        >
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300">
-              <DoorOpen className="h-5 w-5" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wide text-amber-700 dark:text-amber-400">
-                  Permintaan Izin Siswa Baru
-                </span>
-                <button
-                  type="button"
-                  aria-label="Tutup notifikasi izin siswa"
-                  onClick={() => setLiveToiletToast(null)}
-                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-600"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                {liveToiletToast.studentName} ({liveToiletToast.className})
-              </div>
-              <div className="mt-0.5 text-xs text-slate-600 dark:text-slate-300 truncate">
-                {liveToiletToast.reason} · {liveToiletToast.packageTitle}
-              </div>
-              <div className="mt-2.5 flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="toast-confirm-toilet-btn"
-                  onClick={() => {
-                    confirmToiletLeave(liveToiletToast.id);
-                    setLiveToiletToast(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>Konfirmasi Izin</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 3. Escalated CRITICAL VIOLATION Banner (>=2 high-severity flags in 30s) */}
-      {liveCriticalAlert && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          data-testid={criticalTestId}
-          className="pointer-events-auto rounded-xl border-2 border-red-600 bg-red-600 text-white shadow-2xl p-3 sm:p-3.5"
-        >
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/15">
-              <Siren className="h-5 w-5 text-white animate-pulse" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-extrabold uppercase tracking-wider text-red-100">
-                  CRITICAL VIOLATION · {liveCriticalAlert.clockTime}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Tutup peringatan kritis"
-                  onClick={() => setLiveCriticalAlert(null)}
-                  className="rounded p-0.5 text-red-100 hover:bg-white/15 hover:text-white"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="mt-1 text-sm font-bold leading-snug">
-                {liveCriticalAlert.studentName} ({liveCriticalAlert.className})
-              </div>
-              <div className="mt-0.5 text-xs text-red-50">
-                {liveCriticalAlert.countInWindow}x pelanggaran berat dalam{' '}
-                {liveCriticalAlert.windowSeconds} detik:{' '}
-                <span className="font-semibold">
-                  {liveCriticalAlert.categories
-                    .map((c) => c.englishTag)
-                    .join(', ')}
-                </span>
-              </div>
-              {onOpenViolations && (
-                <div className="mt-2.5 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenViolations();
-                      setLiveCriticalAlert(null);
-                    }}
-                    className="rounded-md bg-white px-2.5 py-1 text-[11px] font-bold text-red-700 hover:bg-red-50"
+                {/* 2. Toilet Permission Requests */}
+                {showToiletSection && (
+                  <section
+                    aria-label="Permintaan Izin Siswa"
+                    data-testid="drawer-toilet-section"
+                    className="p-3 space-y-2 bg-amber-50/40 dark:bg-amber-950/15"
                   >
-                    Tindak Lanjuti Sekarang
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-400">
+                      <DoorOpen className="h-3.5 w-3.5" />
+                      <span>Permintaan Izin Siswa ({activeToiletRequests.length})</span>
+                    </div>
+                    <div className="space-y-2">
+                      {activeToiletRequests.map((req: ToiletPermissionRequest) => {
+                        const isPending = req.status === 'pending';
+                        return (
+                          <div
+                            key={req.id}
+                            data-testid={`drawer-toilet-card-${req.id}`}
+                            className="rounded-lg border border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-900 p-2.5 text-xs space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                                  {req.studentName}{' '}
+                                  <span className="font-mono font-normal text-slate-500">
+                                    ({req.className})
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                                  {req.reason} · {req.packageTitle}
+                                </div>
+                                <div className="mt-0.5 inline-flex items-center gap-1 font-mono text-[10px] text-slate-500 tabular-nums">
+                                  <Clock className="h-3 w-3" />
+                                  <span>Durasi: {formatElapsedDuration(req.requestedAt, nowMs)}</span>
+                                </div>
+                              </div>
+                              {isPending ? (
+                                <button
+                                  type="button"
+                                  data-testid="drawer-confirm-toilet-btn"
+                                  onClick={() => confirmToiletLeave(req.id)}
+                                  className="shrink-0 inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>Konfirmasi Izin</span>
+                                </button>
+                              ) : (
+                                <span
+                                  data-testid="drawer-toilet-confirmed-badge"
+                                  className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                                >
+                                  <CheckCircle2 className="h-3 w-3" />
+                                  <span>Dikonfirmasi</span>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
 
-      {/* 4. Standard Real-Time Single Violation Toast */}
-      {!liveCriticalAlert && liveViolationToast && toastCategory && toastClock && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          data-testid={violationTestId}
-          className="pointer-events-auto rounded-xl border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-900 shadow-xl ring-1 ring-rose-500/20 p-3 sm:p-3.5"
-        >
-          <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rose-100 dark:bg-rose-950 text-rose-600 dark:text-rose-400">
-              <ShieldAlert className="h-5 w-5" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
-                  Pelanggaran Baru · {toastClock.time}
-                </span>
-                <button
-                  type="button"
-                  aria-label="Tutup notifikasi pelanggaran"
-                  onClick={() => setLiveViolationToast(null)}
-                  className="rounded p-0.5 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-600"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <div className="mt-1 text-xs font-bold text-slate-900 dark:text-slate-100">
-                {toastCategory.label} ({toastCategory.englishTag})
-              </div>
-              <div className="mt-0.5 text-xs text-slate-600 dark:text-slate-300 truncate">
-                {liveViolationToast.studentName} · {liveViolationToast.className}
-              </div>
-              {onOpenViolations && (
-                <div className="mt-2.5 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenViolations();
-                      setLiveViolationToast(null);
-                    }}
-                    className="rounded-md bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                {/* 3. Recent Violations */}
+                {showViolationsSection && (
+                  <section
+                    aria-label="Notifikasi Pelanggaran Terbaru"
+                    data-testid="drawer-violations-section"
+                    className="p-3 space-y-2"
                   >
-                    Lihat Log
-                  </button>
-                </div>
-              )}
-            </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                        <ShieldAlert className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+                        <span>Pelanggaran Terbaru ({scopedViolations.length})</span>
+                      </span>
+                      {onOpenViolations && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenViolations();
+                            setIsOpen(false);
+                          }}
+                          className="text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                        >
+                          Lihat Semua
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      {recentViolations.map((v: ViolationLog) => {
+                        const cat = classifyViolation(v.type, v.detail);
+                        const clk = formatViolationClock(v.timestamp);
+                        const isUnread = unreadViolationIds
+                          ? unreadViolationIds.has(v.id)
+                          : false;
+                        return (
+                          <div
+                            key={v.id}
+                            data-testid={`drawer-violation-item-${v.id}`}
+                            className={`rounded-lg border p-2.5 text-xs ${
+                              cat.severity === 'high'
+                                ? 'border-rose-200 dark:border-rose-900/70 bg-rose-50/50 dark:bg-rose-950/20'
+                                : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                {cat.severity === 'high' ? (
+                                  <Siren className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                                ) : (
+                                  <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                )}
+                                <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                                  {v.studentName} ({v.className})
+                                </span>
+                                {isUnread && (
+                                  <span className="h-1.5 w-1.5 rounded-full bg-rose-600 shrink-0" />
+                                )}
+                              </div>
+                              <span className="font-mono text-[10px] text-slate-500 shrink-0 tabular-nums">
+                                {clk.time}
+                              </span>
+                            </div>
+                            <div className="mt-1 text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+                              {cat.label}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400 line-clamp-2">
+                              {v.detail}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
           </div>
+
+          {/* Footer Action */}
+          {onOpenViolations && (
+            <div className="shrink-0 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Pembaruan real-time aktif
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenViolations();
+                  setIsOpen(false);
+                }}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-700"
+              >
+                Buka Log Pelanggaran
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
-  );
-}
-
-/**
- * Compact inline alert banner shown automatically at the top of Admin, Teacher, and Proctor portals
- * whenever one or more student exams are currently locked due to violations.
- */
-export function LockedExamNotifications({
-  role,
-  allowedPackageIds,
-  allowedClasses,
-  onOpenMonitoring,
-}: {
-  role: Extract<Role, 'admin' | 'teacher' | 'proctor'>;
-  allowedPackageIds?: string[];
-  allowedClasses?: string[];
-  onOpenMonitoring?: (packageId?: string) => void;
-}) {
-  const { db, unlockOrResetAttempt } = useCBT();
-  const [unlockingId, setUnlockingId] = useState<string | null>(null);
-
-  const lockedAttempts = useMemo(
-    () =>
-      filterScopedLockedAttempts({
-        attempts: db.attempts || [],
-        maxViolationTolerance: db.security.maxViolationTolerance,
-        role,
-        allowedPackageIds,
-        allowedClasses,
-      }),
-    [
-      db.attempts,
-      db.security.maxViolationTolerance,
-      role,
-      allowedPackageIds,
-      allowedClasses,
-    ]
-  );
-
-  if (lockedAttempts.length === 0) return null;
-
-  return (
-    <section
-      aria-label="Notifikasi Ujian Siswa Terkunci"
-      data-testid="locked-exam-notifications"
-      className="mb-4 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50/90 dark:bg-rose-950/35 p-3 sm:p-4 space-y-2.5"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300">
-            <Lock className="h-4 w-4" />
-          </span>
-          <div>
-            <h2 className="text-xs font-bold text-rose-950 dark:text-rose-100">
-              Ujian Siswa Terkunci Pelanggaran ({lockedAttempts.length})
-            </h2>
-            <p className="text-[11px] text-rose-800 dark:text-rose-300">
-              Peserta berikut otomatis terkunci karena melewati batas pelanggaran. Klik Buka Kunci agar siswa dapat melanjutkan.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-        {lockedAttempts.slice(0, 6).map((att) => {
-          const pkgTitle =
-            db.packages.find((p) => p.id === att.packageId)?.title || 'Paket Ujian';
-          return (
-            <div
-              key={att.id}
-              data-testid={`locked-attempt-card-${att.id}`}
-              className="flex items-center justify-between gap-2.5 rounded-lg border border-rose-200 dark:border-rose-800/80 bg-white dark:bg-slate-900 px-3 py-2.5 text-xs"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                    {att.studentName}
-                  </span>
-                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    ({att.className})
-                  </span>
-                </div>
-                <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400 truncate">
-                  {pkgTitle} ·{' '}
-                  <span className="font-mono font-semibold text-rose-600 dark:text-rose-400">
-                    {att.violationCount}x pelanggaran
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  data-testid="banner-unlock-attempt-btn"
-                  disabled={unlockingId === att.id}
-                  onClick={async () => {
-                    setUnlockingId(att.id);
-                    try {
-                      await unlockOrResetAttempt(att.id, 'unlock');
-                    } finally {
-                      setUnlockingId(null);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-60 whitespace-nowrap"
-                >
-                  <Unlock className="h-3.5 w-3.5" />
-                  <span>{unlockingId === att.id ? 'Membuka...' : 'Buka Kunci'}</span>
-                </button>
-                {onOpenMonitoring && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenMonitoring(att.packageId)}
-                    className="hidden sm:inline-flex items-center rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
-                  >
-                    Detail
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </section>
   );
 }

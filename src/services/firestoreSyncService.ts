@@ -17,6 +17,7 @@ import {
   firestoreDb,
   firestorePersistenceReady,
   handleFirestoreError,
+  isFirestoreQuotaError,
   OperationType,
 } from '../lib/firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -167,6 +168,87 @@ export function buildPackageMutableFields(p: ExamPackage) {
   };
 }
 
+export interface SaveCbtSnapshotOptions {
+  /**
+   * When false (used for automatic background sync), only writes the parent snapshot metadata doc
+   * and public school portal bridge (~2 writes max, 0 if unchanged), instead of rewriting hundreds
+   * of student subcollection documents on every small change.
+   * Manual "Simpan Cloud" passes true to sync changed student/teacher/package subcollection docs.
+   */
+  syncSubcollections?: boolean;
+  /**
+   * When true, clears the session quota circuit breaker before attempting an explicit user-triggered save.
+   */
+  allowQuotaRetry?: boolean;
+}
+
+const QUOTA_PAUSE_STORAGE_KEY = 'cerdasexam_fs_quota_paused_v1';
+let firestoreWriteQuotaPausedMemory = false;
+
+export function isFirestoreWriteQuotaPaused(): boolean {
+  if (firestoreWriteQuotaPausedMemory) return true;
+  if (typeof sessionStorage === 'undefined') return false;
+  try {
+    return sessionStorage.getItem(QUOTA_PAUSE_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markFirestoreWriteQuotaExceeded(): void {
+  firestoreWriteQuotaPausedMemory = true;
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(QUOTA_PAUSE_STORAGE_KEY, '1');
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function clearFirestoreWriteQuotaPause(): void {
+  firestoreWriteQuotaPausedMemory = false;
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(QUOTA_PAUSE_STORAGE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+interface SnapshotSyncFingerprints {
+  metaHash: string | null;
+  studentHashes: Map<string, string>;
+  teacherHashes: Map<string, string>;
+  packageHashes: Map<string, string>;
+}
+
+const syncedFingerprintsBySnapshot = new Map<string, SnapshotSyncFingerprints>();
+
+function getSnapshotFingerprints(snapshotId: string): SnapshotSyncFingerprints {
+  let entry = syncedFingerprintsBySnapshot.get(snapshotId);
+  if (!entry) {
+    entry = {
+      metaHash: null,
+      studentHashes: new Map(),
+      teacherHashes: new Map(),
+      packageHashes: new Map(),
+    };
+    syncedFingerprintsBySnapshot.set(snapshotId, entry);
+  }
+  return entry;
+}
+
+/**
+ * Pure fingerprint builder for the Firestore metadata document.
+ * Changes only when school identity, theme, classes, spreadsheet URL, or high-level counts change.
+ */
+export function computeFirestoreMetadataFingerprint(
+  cbtDb: CBTDatabase,
+  linkedSheet?: { id: string; name: string }
+): string {
+  return JSON.stringify(buildSnapshotMutableFields(cbtDb, linkedSheet));
+}
+
 interface QueuedBatchOp {
   mode: 'set' | 'update';
   ref: DocumentReference;
@@ -237,23 +319,58 @@ async function publishPublicSchoolPortalBridge(
 async function performSaveCbtSnapshotToFirestore(
   user: User,
   cbtDb: CBTDatabase,
-  linkedSheet?: { id: string; name: string }
+  linkedSheet?: { id: string; name: string },
+  options: SaveCbtSnapshotOptions = {}
 ): Promise<{
   snapshotId: string;
   syncedStudents: number;
   syncedTeachers: number;
   syncedPackages: number;
   batchCount: number;
+  skipped?: boolean;
 }> {
+  const syncSubcollections = options.syncSubcollections === true;
+  if (options.allowQuotaRetry) {
+    clearFirestoreWriteQuotaPause();
+  } else if (isFirestoreWriteQuotaPaused()) {
+    return {
+      snapshotId: getUserSnapshotId(user.uid),
+      syncedStudents: 0,
+      syncedTeachers: 0,
+      syncedPackages: 0,
+      batchCount: 0,
+      skipped: true,
+    };
+  }
+
   await firestorePersistenceReady;
   const snapshotId = getUserSnapshotId(user.uid);
   const snapshotPath = `cbt_snapshots/${snapshotId}`;
   const snapshotRef = doc(firestoreDb, 'cbt_snapshots', snapshotId);
 
+  const mutableSnapshot = buildSnapshotMutableFields(cbtDb, linkedSheet);
+  const nextMetaHash = JSON.stringify(mutableSnapshot);
+  const fingerprints = getSnapshotFingerprints(snapshotId);
+
+  // Skip no-op metadata auto-syncs cleanly (0 Firestore reads/writes)
+  if (!syncSubcollections && fingerprints.metaHash === nextMetaHash) {
+    return {
+      snapshotId,
+      syncedStudents: 0,
+      syncedTeachers: 0,
+      syncedPackages: 0,
+      batchCount: 0,
+      skipped: true,
+    };
+  }
+
   let snapshotExists = false;
   try {
     snapshotExists = await readDocExistsServerFirst(snapshotRef);
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreWriteQuotaExceeded();
+    }
     handleFirestoreError(error, OperationType.GET, snapshotPath);
   }
 
@@ -261,7 +378,7 @@ async function performSaveCbtSnapshotToFirestore(
   let existingTeacherIds = new Set<string>();
   let existingPackageIds = new Set<string>();
 
-  if (snapshotExists) {
+  if (snapshotExists && syncSubcollections) {
     try {
       [existingStudentIds, existingTeacherIds, existingPackageIds] = await Promise.all([
         fetchExistingSubcollectionIds(snapshotId, 'students', user.uid),
@@ -269,11 +386,13 @@ async function performSaveCbtSnapshotToFirestore(
         fetchExistingSubcollectionIds(snapshotId, 'packages', user.uid),
       ]);
     } catch (error) {
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreWriteQuotaExceeded();
+      }
       handleFirestoreError(error, OperationType.LIST, snapshotPath);
     }
   }
 
-  const mutableSnapshot = buildSnapshotMutableFields(cbtDb, linkedSheet);
   const ops: QueuedBatchOp[] = [];
 
   // Operation #1 MUST be the parent snapshot so subcollection creates in Batch #1
@@ -301,100 +420,128 @@ async function performSaveCbtSnapshotToFirestore(
     });
   }
 
-  // Support up to 999 students, 150 teachers, and 150 packages via chunked Firestore batches
-  const seenStudentIds = new Set<string>();
-  const studentsSlice = (cbtDb.students || []).slice(0, MAX_FIRESTORE_STUDENTS);
-  for (const stu of studentsSlice) {
-    const stuDocId = sanitizeFirestoreId(stu.id, `stu_${stu.nisn}`);
-    if (seenStudentIds.has(stuDocId)) continue;
-    seenStudentIds.add(stuDocId);
-    const stuRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'students', stuDocId);
-    const mutableStudent = buildStudentMutableFields(stu);
-    if (existingStudentIds.has(stuDocId)) {
-      ops.push({
-        mode: 'update',
-        ref: stuRef,
-        data: {
-          ...mutableStudent,
-          updatedAt: serverTimestamp(),
-        },
-      });
-    } else {
-      ops.push({
-        mode: 'set',
-        ref: stuRef,
-        data: {
-          ownerUid: user.uid,
-          snapshotId,
-          ...mutableStudent,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-      });
-    }
-  }
+  const nextStudentHashes = new Map<string, string>(fingerprints.studentHashes);
+  const nextTeacherHashes = new Map<string, string>(fingerprints.teacherHashes);
+  const nextPackageHashes = new Map<string, string>(fingerprints.packageHashes);
 
-  const seenTeacherIds = new Set<string>();
-  const teachersSlice = (cbtDb.teachers || []).slice(0, MAX_FIRESTORE_TEACHERS);
-  for (const t of teachersSlice) {
-    const tDocId = sanitizeFirestoreId(t.id, `tch_${t.username}`);
-    if (seenTeacherIds.has(tDocId)) continue;
-    seenTeacherIds.add(tDocId);
-    const tRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'teachers', tDocId);
-    const mutableTeacher = buildTeacherMutableFields(t);
-    if (existingTeacherIds.has(tDocId)) {
-      ops.push({
-        mode: 'update',
-        ref: tRef,
-        data: {
-          ...mutableTeacher,
-          updatedAt: serverTimestamp(),
-        },
-      });
-    } else {
-      ops.push({
-        mode: 'set',
-        ref: tRef,
-        data: {
-          ownerUid: user.uid,
-          snapshotId,
-          ...mutableTeacher,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-      });
-    }
-  }
+  let syncedStudentsCount = 0;
+  let syncedTeachersCount = 0;
+  let syncedPackagesCount = 0;
 
-  const seenPackageIds = new Set<string>();
-  const packagesSlice = (cbtDb.packages || []).slice(0, MAX_FIRESTORE_PACKAGES);
-  for (const p of packagesSlice) {
-    const pDocId = sanitizeFirestoreId(p.id, `pkg_${p.token}`);
-    if (seenPackageIds.has(pDocId)) continue;
-    seenPackageIds.add(pDocId);
-    const pRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'packages', pDocId);
-    const mutablePackage = buildPackageMutableFields(p);
-    if (existingPackageIds.has(pDocId)) {
-      ops.push({
-        mode: 'update',
-        ref: pRef,
-        data: {
-          ...mutablePackage,
-          updatedAt: serverTimestamp(),
-        },
-      });
-    } else {
-      ops.push({
-        mode: 'set',
-        ref: pRef,
-        data: {
-          ownerUid: user.uid,
-          snapshotId,
-          ...mutablePackage,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-      });
+  if (syncSubcollections) {
+    // Support up to 999 students, 150 teachers, and 150 packages via diff-only chunked Firestore batches
+    const seenStudentIds = new Set<string>();
+    const studentsSlice = (cbtDb.students || []).slice(0, MAX_FIRESTORE_STUDENTS);
+    for (const stu of studentsSlice) {
+      const stuDocId = sanitizeFirestoreId(stu.id, `stu_${stu.nisn}`);
+      if (seenStudentIds.has(stuDocId)) continue;
+      seenStudentIds.add(stuDocId);
+      const mutableStudent = buildStudentMutableFields(stu);
+      const stuHash = JSON.stringify(mutableStudent);
+      if (existingStudentIds.has(stuDocId) && fingerprints.studentHashes.get(stuDocId) === stuHash) {
+        continue;
+      }
+      nextStudentHashes.set(stuDocId, stuHash);
+      syncedStudentsCount += 1;
+      const stuRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'students', stuDocId);
+      if (existingStudentIds.has(stuDocId)) {
+        ops.push({
+          mode: 'update',
+          ref: stuRef,
+          data: {
+            ...mutableStudent,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      } else {
+        ops.push({
+          mode: 'set',
+          ref: stuRef,
+          data: {
+            ownerUid: user.uid,
+            snapshotId,
+            ...mutableStudent,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    const seenTeacherIds = new Set<string>();
+    const teachersSlice = (cbtDb.teachers || []).slice(0, MAX_FIRESTORE_TEACHERS);
+    for (const t of teachersSlice) {
+      const tDocId = sanitizeFirestoreId(t.id, `tch_${t.username}`);
+      if (seenTeacherIds.has(tDocId)) continue;
+      seenTeacherIds.add(tDocId);
+      const mutableTeacher = buildTeacherMutableFields(t);
+      const tHash = JSON.stringify(mutableTeacher);
+      if (existingTeacherIds.has(tDocId) && fingerprints.teacherHashes.get(tDocId) === tHash) {
+        continue;
+      }
+      nextTeacherHashes.set(tDocId, tHash);
+      syncedTeachersCount += 1;
+      const tRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'teachers', tDocId);
+      if (existingTeacherIds.has(tDocId)) {
+        ops.push({
+          mode: 'update',
+          ref: tRef,
+          data: {
+            ...mutableTeacher,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      } else {
+        ops.push({
+          mode: 'set',
+          ref: tRef,
+          data: {
+            ownerUid: user.uid,
+            snapshotId,
+            ...mutableTeacher,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+
+    const seenPackageIds = new Set<string>();
+    const packagesSlice = (cbtDb.packages || []).slice(0, MAX_FIRESTORE_PACKAGES);
+    for (const p of packagesSlice) {
+      const pDocId = sanitizeFirestoreId(p.id, `pkg_${p.token}`);
+      if (seenPackageIds.has(pDocId)) continue;
+      seenPackageIds.add(pDocId);
+      const mutablePackage = buildPackageMutableFields(p);
+      const pHash = JSON.stringify(mutablePackage);
+      if (existingPackageIds.has(pDocId) && fingerprints.packageHashes.get(pDocId) === pHash) {
+        continue;
+      }
+      nextPackageHashes.set(pDocId, pHash);
+      syncedPackagesCount += 1;
+      const pRef = doc(firestoreDb, 'cbt_snapshots', snapshotId, 'packages', pDocId);
+      if (existingPackageIds.has(pDocId)) {
+        ops.push({
+          mode: 'update',
+          ref: pRef,
+          data: {
+            ...mutablePackage,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      } else {
+        ops.push({
+          mode: 'set',
+          ref: pRef,
+          data: {
+            ownerUid: user.uid,
+            snapshotId,
+            ...mutablePackage,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
     }
   }
 
@@ -413,7 +560,18 @@ async function performSaveCbtSnapshotToFirestore(
       await batch.commit();
     }
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreWriteQuotaExceeded();
+    }
     handleFirestoreError(error, OperationType.WRITE, snapshotPath);
+  }
+
+  // Record successfully synced fingerprints
+  fingerprints.metaHash = nextMetaHash;
+  if (syncSubcollections) {
+    fingerprints.studentHashes = nextStudentHashes;
+    fingerprints.teacherHashes = nextTeacherHashes;
+    fingerprints.packageHashes = nextPackageHashes;
   }
 
   // Publish non-PII school bridge so shared devices auto-connect without Google Sign-In
@@ -421,9 +579,9 @@ async function performSaveCbtSnapshotToFirestore(
 
   return {
     snapshotId,
-    syncedStudents: seenStudentIds.size,
-    syncedTeachers: seenTeacherIds.size,
-    syncedPackages: seenPackageIds.size,
+    syncedStudents: syncSubcollections ? syncedStudentsCount : 0,
+    syncedTeachers: syncSubcollections ? syncedTeachersCount : 0,
+    syncedPackages: syncSubcollections ? syncedPackagesCount : 0,
     batchCount: batches.length,
   };
 }
@@ -431,17 +589,19 @@ async function performSaveCbtSnapshotToFirestore(
 export async function saveCbtSnapshotToFirestore(
   user: User,
   cbtDb: CBTDatabase,
-  linkedSheet?: { id: string; name: string }
+  linkedSheet?: { id: string; name: string },
+  options?: SaveCbtSnapshotOptions
 ): Promise<{
   snapshotId: string;
   syncedStudents: number;
   syncedTeachers: number;
   syncedPackages: number;
   batchCount: number;
+  skipped?: boolean;
 }> {
   const run = saveQueueTail
     .catch(() => undefined)
-    .then(() => performSaveCbtSnapshotToFirestore(user, cbtDb, linkedSheet));
+    .then(() => performSaveCbtSnapshotToFirestore(user, cbtDb, linkedSheet, options));
   saveQueueTail = run;
   return run;
 }

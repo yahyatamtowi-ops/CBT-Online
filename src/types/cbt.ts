@@ -225,6 +225,7 @@ export interface ExamAttempt {
   flaggedQuestionIds: string[];
   violationCount: number;
   lockReason?: string;
+  autoSubmittedByTimeout?: boolean;
   unlockedAt?: string;
   updatedAt?: string;
   score?: number;
@@ -286,6 +287,8 @@ export interface CBTDatabase {
   packages: ExamPackage[];
   questions: Question[];
   attempts: ExamAttempt[];
+  /** Tracks latest reset ISO timestamp per `${packageId}::${studentNisn || studentId}` so reset attempts are never resurrected by sync */
+  attemptResetMap?: Record<string, string>;
   violations: ViolationLog[];
   toiletRequests: ToiletPermissionRequest[];
   auditLogs: AuditLogEntry[];

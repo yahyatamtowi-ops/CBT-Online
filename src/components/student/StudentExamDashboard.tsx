@@ -115,22 +115,27 @@ export function StudentExamDashboard({
 
   return (
     <div className="min-h-screen bg-slate-50/90 dark:bg-slate-950/95 text-slate-900 dark:text-slate-100 flex flex-col batik-shell">
-      {/* Clean Single-Row Top Bar */}
+      {/* Two-Tier Top Bar: Logo & School Name on top, Action Buttons directly below */}
       <header className="border-b border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-6 px-4 py-3.5 sm:px-6">
-          <div className="flex items-center gap-3 min-w-0">
-            <SchoolLogo
-              src={db.school.logoUrl}
-              schoolName={db.school.schoolName}
-              size="sm"
-            />
-            <span className="truncate text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
-              {db.school.schoolName}
-            </span>
-          </div>
+        <div className="mx-auto max-w-5xl px-4 py-3 sm:px-6 space-y-2.5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <SchoolLogo
+                src={db.school.logoUrl}
+                schoolName={db.school.schoolName}
+                size="sm"
+              />
+              <div className="min-w-0">
+                <div className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-snug">
+                  {db.school.schoolName}
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Portal Peserta Ujian CBT · {db.school.academicYear}
+                </div>
+              </div>
+            </div>
 
-          <div className="flex items-center gap-4 shrink-0">
-            <div className="hidden sm:block text-right text-xs">
+            <div className="hidden sm:block text-right text-xs shrink-0">
               <div className="font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                 {student.name}
               </div>
@@ -138,11 +143,16 @@ export function StudentExamDashboard({
                 {student.nisn} · Kelas {student.className}
               </div>
             </div>
+          </div>
 
+          <div
+            data-testid="student-header-actions"
+            className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
+          >
             <button
               type="button"
               onClick={onLogout}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors hover:bg-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Keluar</span>

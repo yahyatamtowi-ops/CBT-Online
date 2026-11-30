@@ -43,12 +43,20 @@ import {
   distributeQuestionWeights,
   evaluateViolationEscalation,
   findStudentPackageAttempt,
+  getAttemptCompositeKey,
+  isAttemptSupersededByReset,
   isAttemptViolationLocked,
+  isCorruptedPrematureTimeoutAttempt,
+  mergeAttemptAnswers,
+  mergeAttemptResetMaps,
   mergeExamAttempts,
+  normalizeExamAttempt,
   parseBulkClassNames,
   resolveEffectiveAttemptStatus,
+  sanitizeExamPackage,
   seededShuffle,
   shouldApplyRemotePull,
+  shouldRefreshExpiredZeroAnswerAttempt,
   validateAppsScriptUrl,
   validateProctorLogin,
   validateStudentLogin,
@@ -70,13 +78,15 @@ import {
 } from '../utils/realtimeSync';
 import type { ParsedExamScheduleRow } from '../utils/examScheduleImport';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { firebaseAuth } from '../lib/firebase';
+import { firebaseAuth, isFirestoreQuotaError } from '../lib/firebase';
 import {
   mergeSpreadsheetSyncWithDefaults,
   resolveAutoSyncDefaults,
   type ServerAutoSyncStatus,
 } from '../config/autoSyncConfig';
 import {
+  computeFirestoreMetadataFingerprint,
+  isFirestoreWriteQuotaPaused,
   loadStudentsFromFirestoreSnapshot,
   saveCbtSnapshotToFirestore,
   subscribeToPublicSchoolPortal,
@@ -91,6 +101,115 @@ import type {
 const DB_STORAGE_KEY = 'cerdasexam_cbt_db_v2';
 const SESSION_STORAGE_KEY = 'cerdasexam_cbt_session_v2';
 const UNPUSHED_STORAGE_KEY = 'cerdasexam_cbt_unpushed_v2';
+const ANSWERS_BACKUP_STORAGE_KEY = 'cerdasexam_attempt_answers_v1';
+
+type AnswerBackupStore = Record<
+  string,
+  {
+    answers: Record<string, StudentAnswerValue>;
+    currentQuestionIndex?: number;
+    updatedAt: string;
+  }
+>;
+
+function readAnswerBackupStore(): AnswerBackupStore {
+  try {
+    const raw = localStorage.getItem(ANSWERS_BACKUP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as AnswerBackupStore)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function getAttemptBackupKeys(attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>): string[] {
+  const keys: string[] = [];
+  if (attempt.id) keys.push(`id:${attempt.id}`);
+  const studentKey = (attempt.studentNisn || '').trim() || attempt.studentId;
+  if (attempt.packageId && studentKey) {
+    keys.push(`pair:${attempt.packageId}::${studentKey}`);
+  }
+  return keys;
+}
+
+function backupAttemptAnswers(attempt: ExamAttempt): void {
+  try {
+    const store = readAnswerBackupStore();
+    const existing = readBackedUpAttemptData(attempt);
+    const mergedAnswers = mergeAttemptAnswers(attempt.answers, existing.answers);
+    const entry = {
+      answers: mergedAnswers,
+      currentQuestionIndex:
+        attempt.currentQuestionIndex > 0
+          ? attempt.currentQuestionIndex
+          : existing.currentQuestionIndex ?? 0,
+      updatedAt: attempt.updatedAt || new Date().toISOString(),
+    };
+    for (const key of getAttemptBackupKeys(attempt)) {
+      store[key] = entry;
+    }
+    // Keep store bounded to latest 100 entries
+    const entries = Object.entries(store);
+    if (entries.length > 120) {
+      entries.sort(
+        (a, b) => (Date.parse(b[1]?.updatedAt || '') || 0) - (Date.parse(a[1]?.updatedAt || '') || 0)
+      );
+      const trimmed: AnswerBackupStore = {};
+      for (const [k, v] of entries.slice(0, 100)) {
+        trimmed[k] = v;
+      }
+      localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(trimmed));
+      return;
+    }
+    localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readBackedUpAttemptData(
+  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>
+): { answers: Record<string, StudentAnswerValue>; currentQuestionIndex?: number } {
+  const store = readAnswerBackupStore();
+  let answers: Record<string, StudentAnswerValue> = {};
+  let currentQuestionIndex: number | undefined;
+  for (const key of getAttemptBackupKeys(attempt)) {
+    const entry = store[key];
+    if (entry && entry.answers) {
+      answers = mergeAttemptAnswers(entry.answers, answers);
+      if (
+        typeof entry.currentQuestionIndex === 'number' &&
+        entry.currentQuestionIndex > (currentQuestionIndex ?? 0)
+      ) {
+        currentQuestionIndex = entry.currentQuestionIndex;
+      }
+    }
+  }
+  return { answers, currentQuestionIndex };
+}
+
+function clearBackedUpAttemptAnswers(
+  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>
+): void {
+  try {
+    const store = readAnswerBackupStore();
+    let changed = false;
+    for (const key of getAttemptBackupKeys(attempt)) {
+      if (key in store) {
+        delete store[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(store));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readUnpushedFlag(): boolean {
   try {
@@ -193,7 +312,7 @@ interface CBTContextValue {
   firestoreAutoSync: {
     connected: boolean;
     mode: 'admin' | 'shared' | 'offline';
-    status: 'idle' | 'syncing' | 'synced' | 'error';
+    status: 'idle' | 'syncing' | 'synced' | 'error' | 'quota_exceeded';
     lastSyncedAt: string | null;
     email: string | null;
     portalSummary: CloudSnapshotSummary | null;
@@ -257,7 +376,11 @@ interface CBTContextValue {
   requestToiletLeave: (attemptId: string, reason?: string) => ToiletPermissionRequest | null;
   confirmToiletLeave: (requestId: string) => boolean;
   returnFromToiletLeave: (requestId: string) => boolean;
-  submitStudentExam: (attemptId: string, lockReason?: string) => ExamAttempt | null;
+  submitStudentExam: (
+    attemptId: string,
+    lockReason?: string,
+    options?: { autoSubmittedByTimeout?: boolean }
+  ) => ExamAttempt | null;
 }
 
 const CBTContext = createContext<CBTContextValue | null>(null);
@@ -289,16 +412,42 @@ function normalizeDB(parsed: Partial<CBTDatabase>): CBTDatabase {
     teachers: Array.isArray(parsed.teachers) ? parsed.teachers : [],
     proctors: Array.isArray(parsed.proctors) ? parsed.proctors : [],
     students: Array.isArray(parsed.students) ? parsed.students : [],
-    packages: Array.isArray(parsed.packages) ? parsed.packages : [],
+    packages: Array.isArray(parsed.packages)
+      ? parsed.packages.map((p) => sanitizeExamPackage(p))
+      : [],
     questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+    attemptResetMap: mergeAttemptResetMaps(parsed.attemptResetMap),
     attempts: Array.isArray(parsed.attempts)
-      ? parsed.attempts.map((a) => ({
-          ...a,
-          status: resolveEffectiveAttemptStatus(
-            a,
-            parsed.security?.maxViolationTolerance ?? seed.security.maxViolationTolerance
-          ),
-        }))
+      ? parsed.attempts
+          .map((a) => {
+            const normalizedAttempt = normalizeExamAttempt(a);
+            const backup = readBackedUpAttemptData(normalizedAttempt);
+            const mergedAnswers = mergeAttemptAnswers(
+              normalizedAttempt.answers,
+              backup.answers
+            );
+            const mergedIndex =
+              normalizedAttempt.currentQuestionIndex > 0
+                ? normalizedAttempt.currentQuestionIndex
+                : backup.currentQuestionIndex ?? 0;
+            const hydratedAttempt: ExamAttempt = {
+              ...normalizedAttempt,
+              answers: mergedAnswers,
+              currentQuestionIndex: mergedIndex,
+            };
+            return {
+              ...hydratedAttempt,
+              status: resolveEffectiveAttemptStatus(
+                hydratedAttempt,
+                parsed.security?.maxViolationTolerance ?? seed.security.maxViolationTolerance
+              ),
+            };
+          })
+          .filter(
+            (a) =>
+              !isAttemptSupersededByReset(a, parsed.attemptResetMap) &&
+              !isCorruptedPrematureTimeoutAttempt(a)
+          )
       : [],
     violations: Array.isArray(parsed.violations) ? parsed.violations : [],
     toiletRequests: Array.isArray(parsed.toiletRequests) ? parsed.toiletRequests : [],
@@ -388,7 +537,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
   const [firestoreAutoSync, setFirestoreAutoSync] = useState<{
     connected: boolean;
     mode: 'admin' | 'shared' | 'offline';
-    status: 'idle' | 'syncing' | 'synced' | 'error';
+    status: 'idle' | 'syncing' | 'synced' | 'error' | 'quota_exceeded';
     lastSyncedAt: string | null;
     email: string | null;
     portalSummary: CloudSnapshotSummary | null;
@@ -536,28 +685,44 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               event,
               prev.security.maxViolationTolerance
             );
-            if (!merged.changed) return prev;
+            const nextResetMap =
+              event.kind === 'attempt_reset' && event.deletedAttemptKey
+                ? mergeAttemptResetMaps(prev.attemptResetMap, {
+                    [event.deletedAttemptKey]: event.sentAt,
+                  })
+                : prev.attemptResetMap;
+            if (!merged.changed && nextResetMap === prev.attemptResetMap) return prev;
             return {
               ...prev,
               violations: merged.violations,
               toiletRequests: merged.toiletRequests,
               attempts: merged.attempts,
+              attemptResetMap: nextResetMap,
             };
           },
           { triggerAutoSync: false }
         );
       },
       onSnapshot: (snapshot) => {
+        const hasResetKeys = Boolean(
+          snapshot.deletedAttemptKeys && Object.keys(snapshot.deletedAttemptKeys).length > 0
+        );
         if (
           snapshot.violations.length === 0 &&
           snapshot.toiletRequests.length === 0 &&
           snapshot.attempts.length === 0 &&
-          snapshot.deletedAttemptIds.length === 0
+          snapshot.deletedAttemptIds.length === 0 &&
+          !hasResetKeys &&
+          !snapshot.clearedAt
         ) {
           return;
         }
         commitDb(
           (prev) => {
+            const mergedResetMap = mergeAttemptResetMaps(
+              prev.attemptResetMap,
+              snapshot.deletedAttemptKeys
+            );
             const nextViolations = mergeLiveViolations(
               prev.violations,
               snapshot.violations
@@ -570,7 +735,9 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               prev.attempts,
               snapshot.attempts,
               prev.security.maxViolationTolerance,
-              snapshot.deletedAttemptIds
+              snapshot.deletedAttemptIds,
+              mergedResetMap,
+              snapshot.clearedAt
             );
             if (
               nextViolations === prev.violations &&
@@ -584,6 +751,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               violations: nextViolations,
               toiletRequests: nextToilets,
               attempts: nextAttempts,
+              attemptResetMap: mergedResetMap,
             };
           },
           { triggerAutoSync: false }
@@ -835,6 +1003,16 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       if (existingActive) return existingActive;
 
       const pkg = latest.packages.find((p) => p.id === attempt.packageId);
+      const nowIso = new Date().toISOString();
+      const backup = readBackedUpAttemptData(attempt);
+      const preservedAnswers = mergeAttemptAnswers(attempt.answers, backup.answers);
+      const updatedAttempt: ExamAttempt = {
+        ...normalizeExamAttempt(attempt),
+        answers: preservedAnswers,
+        updatedAt: nowIso,
+      };
+      backupAttemptAnswers(updatedAttempt);
+
       const req: ToiletPermissionRequest = {
         id: `tlt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         attemptId: attempt.id,
@@ -846,11 +1024,20 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         packageTitle: pkg?.title || 'Paket Ujian',
         reason: reason.trim() || 'Izin ke Toilet',
         status: 'pending',
-        requestedAt: new Date().toISOString(),
+        requestedAt: nowIso,
       };
 
       commitDb((prev) => ({
         ...prev,
+        attempts: prev.attempts.map((a) =>
+          a.id === attempt.id
+            ? {
+                ...normalizeExamAttempt(a),
+                answers: mergeAttemptAnswers(a.answers, preservedAnswers),
+                updatedAt: nowIso,
+              }
+            : a
+        ),
         toiletRequests: [req, ...prev.toiletRequests].slice(0, 150),
         auditLogs: [
           makeAudit(
@@ -869,6 +1056,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       publishLiveExamEvent({
         kind: 'toilet_request',
         toiletRequest: req,
+        attempt: updatedAttempt,
       });
 
       return req;
@@ -930,26 +1118,50 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         returnedAt: now,
       };
 
-      commitDb((prev) => ({
-        ...prev,
-        toiletRequests: prev.toiletRequests.map((r) =>
-          r.id === requestId ? updatedReq : r
-        ),
-        auditLogs: [
-          makeAudit(
-            'student',
-            target.studentName,
-            'Kembali Melanjutkan Ujian',
-            'exam',
-            `${target.studentName} (${target.className}) kembali dari izin toilet. Deteksi pelanggaran aktif kembali.`
+      let preservedAttempt: ExamAttempt | undefined;
+
+      commitDb((prev) => {
+        const nextAttempts = prev.attempts.map((a) => {
+          if (a.id !== target.attemptId) return a;
+          const norm = normalizeExamAttempt(a);
+          const backup = readBackedUpAttemptData(norm);
+          const merged: ExamAttempt = {
+            ...norm,
+            answers: mergeAttemptAnswers(norm.answers, backup.answers),
+            currentQuestionIndex:
+              norm.currentQuestionIndex > 0
+                ? norm.currentQuestionIndex
+                : backup.currentQuestionIndex ?? 0,
+            updatedAt: now,
+          };
+          preservedAttempt = merged;
+          backupAttemptAnswers(merged);
+          return merged;
+        });
+
+        return {
+          ...prev,
+          attempts: nextAttempts,
+          toiletRequests: prev.toiletRequests.map((r) =>
+            r.id === requestId ? updatedReq : r
           ),
-          ...prev.auditLogs,
-        ].slice(0, 200),
-      }));
+          auditLogs: [
+            makeAudit(
+              'student',
+              target.studentName,
+              'Kembali Melanjutkan Ujian',
+              'exam',
+              `${target.studentName} (${target.className}) kembali dari izin toilet. Deteksi pelanggaran aktif kembali.`
+            ),
+            ...prev.auditLogs,
+          ].slice(0, 200),
+        };
+      });
 
       publishLiveExamEvent({
         kind: 'toilet_updated',
         toiletRequest: updatedReq,
+        ...(preservedAttempt ? { attempt: preservedAttempt } : {}),
       });
       return true;
     },
@@ -963,6 +1175,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ...payload,
         students: latest.students,
         packages: latest.packages,
+        questions: latest.questions,
         schedule: latest.schedule,
       });
       if (!validation.ok || !validation.student || !validation.examPackage) {
@@ -1158,6 +1371,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
   const forceFinishAllExams = useCallback(() => {
     let affectedCount = 0;
+    const finishedAttempts: ExamAttempt[] = [];
     commitDb((prev) => {
       const now = new Date().toISOString();
       const updatedAttempts = prev.attempts.map((att) => {
@@ -1166,16 +1380,19 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         const pkg = prev.packages.find((p) => p.id === att.packageId);
         const qs = prev.questions.filter((q) => q.packageId === att.packageId);
         const summary = calculateExamScore(qs, att.answers, pkg?.kkm ?? 75);
-        return {
+        const completed: ExamAttempt = {
           ...att,
           status: 'completed' as const,
           submittedAt: now,
+          updatedAt: now,
           score: summary.score,
           correctCount: summary.correctCount,
           totalQuestions: summary.totalQuestions,
           passed: summary.passed,
           essayGrades: summary.essayGrades,
         };
+        finishedAttempts.push(completed);
+        return completed;
       });
 
       return {
@@ -1198,6 +1415,12 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ].slice(0, 200),
       };
     });
+    for (const att of finishedAttempts) {
+      publishLiveExamEvent({
+        kind: 'attempt_updated',
+        attempt: att,
+      });
+    }
     return affectedCount;
   }, [commitDb, session]);
 
@@ -1729,18 +1952,38 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
   const resetAllData = useCallback(() => {
     const fresh = createInitialSeedDatabase();
+    try {
+      localStorage.removeItem(ANSWERS_BACKUP_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
     commitDb(() => fresh);
+    publishLiveExamEvent({
+      kind: 'attempts_cleared',
+      clearedAt: new Date().toISOString(),
+    });
   }, [commitDb]);
 
   const deleteSelectedData = useCallback(
     (options: SelectiveDeleteOptions) => {
       let deletedCategories: string[] = [];
+      const clearedAtIso = new Date().toISOString();
       commitDb((prev) => {
         const res = applySelectiveDelete(prev, options);
         deletedCategories = res.deletedCategories;
         if (deletedCategories.length === 0) return prev;
+        let nextResetMap = prev.attemptResetMap;
+        if (options.attempts) {
+          const mapPatch: Record<string, string> = {};
+          for (const att of prev.attempts) {
+            clearBackedUpAttemptAnswers(att);
+            mapPatch[getAttemptCompositeKey(att)] = clearedAtIso;
+          }
+          nextResetMap = mergeAttemptResetMaps(prev.attemptResetMap, mapPatch);
+        }
         return {
           ...res.nextDb,
+          attemptResetMap: nextResetMap,
           auditLogs: options.auditLogs
             ? []
             : [
@@ -1755,6 +1998,17 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               ].slice(0, 200),
         };
       });
+      if (options.attempts) {
+        try {
+          localStorage.removeItem(ANSWERS_BACKUP_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+        publishLiveExamEvent({
+          kind: 'attempts_cleared',
+          clearedAt: clearedAtIso,
+        });
+      }
       return { deletedCategories };
     },
     [commitDb, session]
@@ -2526,32 +2780,42 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         const syncedAt = data.updatedAt || new Date().toISOString();
         const normalized = normalizeDB(data.database);
         commitDb(
-          (prev) => ({
-            ...normalized,
-            attempts: isManual
-              ? normalized.attempts
-              : mergeExamAttempts(
-                  prev.attempts,
-                  normalized.attempts,
-                  normalized.security.maxViolationTolerance
-                ),
-            violations: isManual
-              ? normalized.violations
-              : mergeLiveViolations(prev.violations, normalized.violations),
-            toiletRequests: isManual
-              ? normalized.toiletRequests
-              : mergeLiveToiletRequests(
-                  prev.toiletRequests,
-                  normalized.toiletRequests
-                ),
-            spreadsheetSync: {
-              ...normalized.spreadsheetSync,
-              ...cfg,
-              webAppUrl: target.webAppUrl || normalized.spreadsheetSync.webAppUrl,
-              lastSyncedAt: syncedAt,
-              lastSyncDirection: 'pull',
-            },
-          }),
+          (prev) => {
+            const mergedResetMap = mergeAttemptResetMaps(
+              prev.attemptResetMap,
+              normalized.attemptResetMap
+            );
+            return {
+              ...normalized,
+              attemptResetMap: mergedResetMap,
+              attempts: isManual
+                ? normalized.attempts.filter(
+                    (a) => !isAttemptSupersededByReset(a, mergedResetMap)
+                  )
+                : mergeExamAttempts(
+                    prev.attempts,
+                    normalized.attempts,
+                    normalized.security.maxViolationTolerance,
+                    mergedResetMap
+                  ),
+              violations: isManual
+                ? normalized.violations
+                : mergeLiveViolations(prev.violations, normalized.violations),
+              toiletRequests: isManual
+                ? normalized.toiletRequests
+                : mergeLiveToiletRequests(
+                    prev.toiletRequests,
+                    normalized.toiletRequests
+                  ),
+              spreadsheetSync: {
+                ...normalized.spreadsheetSync,
+                ...cfg,
+                webAppUrl: target.webAppUrl || normalized.spreadsheetSync.webAppUrl,
+                lastSyncedAt: syncedAt,
+                lastSyncDirection: 'pull',
+              },
+            };
+          },
           { triggerAutoSync: false }
         );
         hasUnpushedChangesRef.current = false;
@@ -2989,38 +3253,71 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     };
   }, [commitDb, pullDatabaseFromSpreadsheet]);
 
-  // Automatic Debounced Push to Firebase Firestore whenever local database mutates while signed in
+  const firestoreMetaFingerprint = computeFirestoreMetadataFingerprint(db);
+  const lastAutoPushedMetaRef = useRef<string>(firestoreMetaFingerprint);
+
+  // Automatic Debounced Lightweight Metadata Push to Firebase Firestore only when school/master metadata changes
+  // (Never re-writes 498 student subcollection docs on high-frequency exam answers/violations/navigation)
   useEffect(() => {
     if (mutationVersion === 0) return;
+    if (firestoreMetaFingerprint === lastAutoPushedMetaRef.current) return;
+    if (isFirestoreWriteQuotaPaused()) {
+      setFirestoreAutoSync((prev) =>
+        prev.status === 'quota_exceeded' ? prev : { ...prev, status: 'quota_exceeded' }
+      );
+      return;
+    }
     const user = firebaseUserRef.current;
     if (!user || !user.emailVerified || firestorePushInFlightRef.current) return;
 
     const timer = window.setTimeout(() => {
       const activeUser = firebaseUserRef.current;
-      if (!activeUser || !activeUser.emailVerified || firestorePushInFlightRef.current) return;
+      if (
+        !activeUser ||
+        !activeUser.emailVerified ||
+        firestorePushInFlightRef.current ||
+        isFirestoreWriteQuotaPaused()
+      ) {
+        return;
+      }
       firestorePushInFlightRef.current = true;
       setFirestoreAutoSync((prev) => ({ ...prev, status: 'syncing' }));
-      void saveCbtSnapshotToFirestore(activeUser, dbRef.current)
-        .then(() => {
+      void saveCbtSnapshotToFirestore(activeUser, dbRef.current, undefined, {
+        syncSubcollections: false,
+      })
+        .then((res) => {
+          lastAutoPushedMetaRef.current = firestoreMetaFingerprint;
+          if (!res.skipped) {
+            setFirestoreAutoSync((prev) => ({
+              ...prev,
+              connected: true,
+              mode: 'admin',
+              status: 'synced',
+              lastSyncedAt: new Date().toLocaleString('id-ID'),
+              email: activeUser.email || activeUser.displayName || null,
+            }));
+          } else {
+            setFirestoreAutoSync((prev) => ({
+              ...prev,
+              status: isFirestoreWriteQuotaPaused() ? 'quota_exceeded' : 'synced',
+            }));
+          }
+        })
+        .catch((err) => {
           setFirestoreAutoSync((prev) => ({
             ...prev,
-            connected: true,
-            mode: 'admin',
-            status: 'synced',
-            lastSyncedAt: new Date().toLocaleString('id-ID'),
-            email: activeUser.email || activeUser.displayName || null,
+            status: isFirestoreQuotaError(err) || isFirestoreWriteQuotaPaused()
+              ? 'quota_exceeded'
+              : 'error',
           }));
-        })
-        .catch(() => {
-          setFirestoreAutoSync((prev) => ({ ...prev, status: 'error' }));
         })
         .finally(() => {
           firestorePushInFlightRef.current = false;
         });
-    }, 2200);
+    }, 8000);
 
     return () => window.clearTimeout(timer);
-  }, [mutationVersion]);
+  }, [firestoreMetaFingerprint, mutationVersion]);
 
   const bulkAddQuestions = useCallback(
     (questions: Question[]) => {
@@ -3184,6 +3481,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       let targetName = '';
+      let targetKey = '';
       let found = false;
 
       commitDb((prev) => {
@@ -3191,11 +3489,18 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         if (!target) return prev;
         found = true;
         targetName = target.studentName;
+        targetKey = getAttemptCompositeKey(target);
 
         if (mode === 'reset') {
+          clearBackedUpAttemptAnswers(target);
           return {
             ...prev,
-            attempts: prev.attempts.filter((a) => a.id !== attemptId),
+            attempts: prev.attempts.filter(
+              (a) => a.id !== attemptId && getAttemptCompositeKey(a) !== targetKey
+            ),
+            attemptResetMap: mergeAttemptResetMaps(prev.attemptResetMap, {
+              [targetKey]: nowIso,
+            }),
             auditLogs: [
               makeAudit(
                 session?.role || 'teacher',
@@ -3219,23 +3524,32 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
         return {
           ...prev,
-          attempts: prev.attempts.map((a) =>
-            a.id === attemptId
-              ? {
-                  ...a,
-                  status: 'in_progress' as const,
-                  lockReason: undefined,
-                  submittedAt: undefined,
-                  score: undefined,
-                  correctCount: undefined,
-                  passed: undefined,
-                  violationCount: 0,
-                  extraMinutes: safeExtraMinutes,
-                  unlockedAt: nowIso,
-                  updatedAt: nowIso,
-                }
-              : a
-          ),
+          attempts: prev.attempts.map((a) => {
+            if (a.id !== attemptId) return a;
+            const norm = normalizeExamAttempt(a);
+            const backup = readBackedUpAttemptData(norm);
+            const unlocked: ExamAttempt = {
+              ...norm,
+              answers: mergeAttemptAnswers(norm.answers, backup.answers),
+              currentQuestionIndex:
+                norm.currentQuestionIndex > 0
+                  ? norm.currentQuestionIndex
+                  : backup.currentQuestionIndex ?? 0,
+              status: 'in_progress' as const,
+              lockReason: undefined,
+              autoSubmittedByTimeout: undefined,
+              submittedAt: undefined,
+              score: undefined,
+              correctCount: undefined,
+              passed: undefined,
+              violationCount: 0,
+              extraMinutes: safeExtraMinutes,
+              unlockedAt: nowIso,
+              updatedAt: nowIso,
+            };
+            backupAttemptAnswers(unlocked);
+            return unlocked;
+          }),
           auditLogs: [
             makeAudit(
               session?.role || 'teacher',
@@ -3261,6 +3575,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         publishLiveExamEvent({
           kind: 'attempt_reset',
           deletedAttemptId: attemptId,
+          deletedAttemptKey: targetKey || undefined,
         });
       } else {
         const unlockedAttempt = dbRef.current.attempts.find(
@@ -3330,8 +3645,9 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     (studentId: string, packageId: string): ExamAttempt | null => {
       const latest = dbRef.current;
       const student = latest.students.find((s) => s.id === studentId);
-      const pkg = latest.packages.find((p) => p.id === packageId);
-      if (!student || !pkg) return null;
+      const rawPkg = latest.packages.find((p) => p.id === packageId);
+      if (!student || !rawPkg) return null;
+      const pkg = sanitizeExamPackage(rawPkg);
 
       const existing = findStudentPackageAttempt(
         latest.attempts,
@@ -3339,7 +3655,30 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         packageId,
         latest.security.maxViolationTolerance
       );
-      if (existing) return existing;
+      if (existing) {
+        // Protect students resuming an abandoned 0-answer in_progress attempt whose old startedAt expired
+        // or became corrupted so they are never auto-submitted on entry before answering anything.
+        if (shouldRefreshExpiredZeroAnswerAttempt(existing, pkg.durationMinutes, Date.now())) {
+          const freshIso = new Date().toISOString();
+          const refreshed: ExamAttempt = {
+            ...normalizeExamAttempt(existing),
+            startedAt: freshIso,
+            updatedAt: freshIso,
+            extraMinutes: 0,
+            autoSubmittedByTimeout: undefined,
+          };
+          commitDb((prev) => ({
+            ...prev,
+            attempts: prev.attempts.map((a) => (a.id === existing.id ? refreshed : a)),
+          }));
+          publishLiveExamEvent({
+            kind: 'attempt_updated',
+            attempt: refreshed,
+          });
+          return refreshed;
+        }
+        return existing;
+      }
 
       const pkgQuestions = latest.questions.filter((q) => q.packageId === packageId);
       const seed = `${student.nisn}-${pkg.id}`;
@@ -3357,6 +3696,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         }
       });
 
+      const nowIso = new Date().toISOString();
       const newAttempt: ExamAttempt = {
         id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         packageId: pkg.id,
@@ -3365,7 +3705,8 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         studentName: student.name,
         className: student.className,
         status: 'in_progress',
-        startedAt: new Date().toISOString(),
+        startedAt: nowIso,
+        updatedAt: nowIso,
         extraMinutes: 0,
         currentQuestionIndex: 0,
         questionOrder: orderedQuestions.map((q) => q.id),
@@ -3375,12 +3716,19 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         violationCount: 0,
       };
 
+      // Clear any orphaned backup from a previously reset attempt for this student + package
+      clearBackedUpAttemptAnswers(newAttempt);
+
+      let resolvedAttempt: ExamAttempt = newAttempt;
       commitDb((prev) => {
-        if (
-          prev.attempts.some(
-            (a) => a.studentId === studentId && a.packageId === packageId
-          )
-        ) {
+        const dup = findStudentPackageAttempt(
+          prev.attempts,
+          student,
+          packageId,
+          prev.security.maxViolationTolerance
+        );
+        if (dup) {
+          resolvedAttempt = dup;
           return prev;
         }
         return {
@@ -3401,24 +3749,39 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
       publishLiveExamEvent({
         kind: 'attempt_updated',
-        attempt: newAttempt,
+        attempt: resolvedAttempt,
       });
 
-      return newAttempt;
+      return resolvedAttempt;
     },
     [commitDb]
   );
 
   const saveStudentAnswer = useCallback(
     (attemptId: string, questionId: string, answer: StudentAnswerValue) => {
+      const nowIso = new Date().toISOString();
+      let updatedAttempt: ExamAttempt | null = null;
       commitDb((prev) => ({
         ...prev,
-        attempts: prev.attempts.map((a) =>
-          a.id === attemptId && a.status === 'in_progress'
-            ? { ...a, answers: { ...a.answers, [questionId]: answer } }
-            : a
-        ),
+        attempts: prev.attempts.map((a) => {
+          if (a.id !== attemptId || a.status !== 'in_progress') return a;
+          const norm = normalizeExamAttempt(a);
+          const nextAttempt: ExamAttempt = {
+            ...norm,
+            answers: { ...norm.answers, [questionId]: answer },
+            updatedAt: nowIso,
+          };
+          updatedAttempt = nextAttempt;
+          backupAttemptAnswers(nextAttempt);
+          return nextAttempt;
+        }),
       }));
+      if (updatedAttempt) {
+        publishLiveExamEvent({
+          kind: 'attempt_updated',
+          attempt: updatedAttempt,
+        });
+      }
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         recordOfflineExamMutation();
       }
@@ -3428,16 +3791,19 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
   const toggleFlagQuestion = useCallback(
     (attemptId: string, questionId: string) => {
+      const nowIso = new Date().toISOString();
       commitDb((prev) => ({
         ...prev,
         attempts: prev.attempts.map((a) => {
           if (a.id !== attemptId) return a;
-          const exists = a.flaggedQuestionIds.includes(questionId);
+          const prevFlags = Array.isArray(a.flaggedQuestionIds) ? a.flaggedQuestionIds : [];
+          const exists = prevFlags.includes(questionId);
           return {
             ...a,
             flaggedQuestionIds: exists
-              ? a.flaggedQuestionIds.filter((id) => id !== questionId)
-              : [...a.flaggedQuestionIds, questionId],
+              ? prevFlags.filter((id) => id !== questionId)
+              : [...prevFlags, questionId],
+            updatedAt: nowIso,
           };
         }),
       }));
@@ -3447,11 +3813,15 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
   const updateCurrentQuestionIndex = useCallback(
     (attemptId: string, index: number) => {
+      const nowIso = new Date().toISOString();
       commitDb((prev) => ({
         ...prev,
-        attempts: prev.attempts.map((a) =>
-          a.id === attemptId ? { ...a, currentQuestionIndex: index } : a
-        ),
+        attempts: prev.attempts.map((a) => {
+          if (a.id !== attemptId) return a;
+          const next = { ...normalizeExamAttempt(a), currentQuestionIndex: index, updatedAt: nowIso };
+          backupAttemptAnswers(next);
+          return next;
+        }),
       }));
     },
     [commitDb]
@@ -3697,38 +4067,59 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
   );
 
   const submitStudentExam = useCallback(
-    (attemptId: string, lockReason?: string): ExamAttempt | null => {
+    (
+      attemptId: string,
+      lockReason?: string,
+      options?: { autoSubmittedByTimeout?: boolean }
+    ): ExamAttempt | null => {
       const latest = dbRef.current;
       const target = latest.attempts.find((a) => a.id === attemptId);
       if (!target) return null;
+      const effectiveBeforeSubmit = resolveEffectiveAttemptStatus(
+        target,
+        latest.security.maxViolationTolerance
+      );
+      if (effectiveBeforeSubmit !== 'in_progress') {
+        return target;
+      }
 
       const pkg = latest.packages.find((p) => p.id === target.packageId);
       const isPractice = pkg?.category === 'Latihan Mandiri';
+      const isTimeoutAutoSubmit = Boolean(options?.autoSubmittedByTimeout && !lockReason);
 
       showTransitionLoader(
         'submitting_exam',
         lockReason
           ? 'Mengunci & Mengumpulkan Jawaban...'
-          : isPractice
-            ? 'Menyelesaikan Latihan...'
-            : 'Mengumpulkan Jawaban Ujian...',
+          : isTimeoutAutoSubmit
+            ? 'Waktu Habis — Mengumpulkan Otomatis...'
+            : isPractice
+              ? 'Menyelesaikan Latihan...'
+              : 'Mengumpulkan Jawaban Ujian...',
         lockReason
           ? 'Menyimpan seluruh jawaban akhir Anda ke sistem.'
-          : isPractice
-            ? 'Menghitung nilai latihan dan menyiapkan pembahasan soal...'
-            : 'Menghitung nilai otomatis dan menyimpan hasil ulangan Anda...',
+          : isTimeoutAutoSubmit
+            ? 'Batas waktu ujian telah berakhir. Seluruh jawaban tersimpan sedang dikumpulkan otomatis...'
+            : isPractice
+              ? 'Menghitung nilai latihan dan menyiapkan pembahasan soal...'
+              : 'Menghitung nilai otomatis dan menyimpan hasil ulangan Anda...',
         880
       );
 
       const qs = latest.questions.filter((q) => q.packageId === target.packageId);
-      const initialSummary = calculateExamScore(qs, target.answers, pkg?.kkm ?? 75);
+      const targetBackup = readBackedUpAttemptData(target);
+      const safeTargetAnswers = mergeAttemptAnswers(target.answers, targetBackup.answers);
+      const initialSummary = calculateExamScore(qs, safeTargetAnswers, pkg?.kkm ?? 75);
       const now = new Date().toISOString();
 
       let finalCompleted: ExamAttempt = {
-        ...target,
+        ...normalizeExamAttempt(target),
+        answers: safeTargetAnswers,
         status: lockReason ? 'locked' : 'completed',
         submittedAt: now,
+        updatedAt: now,
         lockReason,
+        autoSubmittedByTimeout: isTimeoutAutoSubmit || undefined,
         score: initialSummary.score,
         correctCount: initialSummary.correctCount,
         totalQuestions: initialSummary.totalQuestions,
@@ -3739,27 +4130,41 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       commitDb((prev) => {
         const liveTarget = prev.attempts.find((a) => a.id === attemptId);
         if (!liveTarget) return prev;
+        if (
+          resolveEffectiveAttemptStatus(
+            liveTarget,
+            prev.security.maxViolationTolerance
+          ) !== 'in_progress'
+        ) {
+          finalCompleted = liveTarget;
+          return prev;
+        }
         const livePkg = prev.packages.find((p) => p.id === liveTarget.packageId);
         const liveQs = prev.questions.filter(
           (q) => q.packageId === liveTarget.packageId
         );
+        const liveBackup = readBackedUpAttemptData(liveTarget);
+        const mergedFinalAnswers = mergeAttemptAnswers(liveTarget.answers, liveBackup.answers);
         const liveSummary = calculateExamScore(
           liveQs,
-          liveTarget.answers,
+          mergedFinalAnswers,
           livePkg?.kkm ?? 75
         );
         finalCompleted = {
-          ...liveTarget,
+          ...normalizeExamAttempt(liveTarget),
+          answers: mergedFinalAnswers,
           status: lockReason ? 'locked' : 'completed',
           submittedAt: now,
           updatedAt: now,
           lockReason,
+          autoSubmittedByTimeout: isTimeoutAutoSubmit || undefined,
           score: liveSummary.score,
           correctCount: liveSummary.correctCount,
           totalQuestions: liveSummary.totalQuestions,
           passed: liveSummary.passed,
           essayGrades: liveSummary.essayGrades,
         };
+        backupAttemptAnswers(finalCompleted);
         return {
           ...prev,
           attempts: prev.attempts.map((a) =>
@@ -3769,11 +4174,15 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             makeAudit(
               'student',
               liveTarget.studentName,
-              lockReason ? 'Ujian Dikunci Sistem' : 'Selesai Mengerjakan Ujian',
+              lockReason
+                ? 'Ujian Dikunci Sistem'
+                : isTimeoutAutoSubmit
+                  ? 'Waktu Habis (Kumpul Otomatis)'
+                  : 'Selesai Mengerjakan Ujian',
               lockReason ? 'violation' : 'exam',
               `${liveTarget.studentName} (${liveTarget.studentNisn}) menyelesaikan "${
                 livePkg?.title || ''
-              }" dengan nilai ${liveSummary.score}.`
+              }"${isTimeoutAutoSubmit ? ' otomatis saat waktu habis' : ''} dengan nilai ${liveSummary.score}.`
             ),
             ...prev.auditLogs,
           ].slice(0, 200),

@@ -37,7 +37,9 @@ import {
   speakViolationWarning,
 } from '../../utils/audioAlert';
 import {
+  canAutoSubmitExamOnTimeout,
   evaluateCameraBehavior,
+  evaluateFallbackFaceCandidate,
   formatSecondsToClock,
   getRemainingExamSeconds,
   getRemainingMinSubmitSeconds,
@@ -85,8 +87,33 @@ export function ExamWorkspace({
     submitStudentExam,
   } = useCBT();
 
+  const safeQuestions = useMemo(
+    () => (Array.isArray(questions) ? questions : []),
+    [questions]
+  );
+  const safeAnswers = useMemo(
+    () =>
+      attempt.answers && typeof attempt.answers === 'object' && !Array.isArray(attempt.answers)
+        ? attempt.answers
+        : {},
+    [attempt.answers]
+  );
+  const safeFlaggedQuestionIds = useMemo(
+    () => (Array.isArray(attempt.flaggedQuestionIds) ? attempt.flaggedQuestionIds : []),
+    [attempt.flaggedQuestionIds]
+  );
+  const safeOptionOrders = useMemo(
+    () =>
+      attempt.optionOrders &&
+      typeof attempt.optionOrders === 'object' &&
+      !Array.isArray(attempt.optionOrders)
+        ? attempt.optionOrders
+        : {},
+    [attempt.optionOrders]
+  );
+
   const [currentIndex, setCurrentIndex] = useState(
-    Math.min(attempt.currentQuestionIndex || 0, Math.max(0, questions.length - 1))
+    Math.min(attempt.currentQuestionIndex || 0, Math.max(0, safeQuestions.length - 1))
   );
   const [fontSize, setFontSize] = useState<FontSizeOption>('md');
   const [darkMode, setDarkMode] = useState(db.theme.mode === 'dark');
@@ -106,6 +133,19 @@ export function ExamWorkspace({
   >(db.security.requireCameraMonitoring ? 'idle' : 'idle');
   const [cameraBehaviorStatus, setCameraBehaviorStatus] =
     useState<CameraBehaviorStatus>('focused');
+  const [faceFocusBox, setFaceFocusBox] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    detected: boolean;
+  }>({
+    x: 0.24,
+    y: 0.14,
+    width: 0.52,
+    height: 0.68,
+    detected: true,
+  });
   const [micActive, setMicActive] = useState(false);
   const [audioLevelPct, setAudioLevelPct] = useState(0);
   const [cameraErrorMsg, setCameraErrorMsg] = useState<string | null>(null);
@@ -256,15 +296,16 @@ export function ExamWorkspace({
 
   // Ordered questions matching attempt.questionOrder, appending any newly added questions
   const orderedQuestions = useMemo(() => {
-    const byId = new Map(questions.map((q) => [q.id, q]));
-    const ordered = attempt.questionOrder
+    const byId = new Map(safeQuestions.map((q) => [q.id, q]));
+    const safeOrder = Array.isArray(attempt.questionOrder) ? attempt.questionOrder : [];
+    const ordered = safeOrder
       .map((id) => byId.get(id))
       .filter((q): q is Question => Boolean(q));
     const orderedIds = new Set(ordered.map((q) => q.id));
-    const extras = questions.filter((q) => !orderedIds.has(q.id));
+    const extras = safeQuestions.filter((q) => !orderedIds.has(q.id));
     const combined = [...ordered, ...extras];
-    return combined.length > 0 ? combined : questions;
-  }, [attempt.questionOrder, questions]);
+    return combined.length > 0 ? combined : safeQuestions;
+  }, [attempt.questionOrder, safeQuestions]);
 
   // Keep currentIndex within bounds if question list shrinks
   useEffect(() => {
@@ -314,17 +355,36 @@ export function ExamWorkspace({
     nowMs
   );
 
-  // Auto-submit once when time reaches 0
+  // Reset auto-submit guard whenever a distinct attempt is mounted/switched
+  useEffect(() => {
+    autoSubmittedRef.current = false;
+  }, [attempt.id]);
+
+  // Auto-submit once when countdown timer legitimately reaches 00:00 (even if submit modal or toilet overlay is open)
   useEffect(() => {
     if (
-      attempt.status === 'in_progress' &&
-      remainingSeconds <= 0 &&
-      !autoSubmittedRef.current
+      !autoSubmittedRef.current &&
+      canAutoSubmitExamOnTimeout({
+        attempt,
+        durationMinutes: examPackage.durationMinutes,
+        nowMs,
+      })
     ) {
       autoSubmittedRef.current = true;
-      submitStudentExam(attempt.id);
+      setShowSubmitModal(false);
+      if (activeToiletRequest) {
+        returnFromToiletLeave(activeToiletRequest.id);
+      }
+      submitStudentExam(attempt.id, undefined, { autoSubmittedByTimeout: true });
     }
-  }, [attempt.id, attempt.status, remainingSeconds, submitStudentExam]);
+  }, [
+    activeToiletRequest,
+    attempt,
+    examPackage.durationMinutes,
+    nowMs,
+    returnFromToiletLeave,
+    submitStudentExam,
+  ]);
 
   // Prime female TTS voice on mount and first user gesture
   useEffect(() => {
@@ -553,6 +613,8 @@ export function ExamWorkspace({
       const nowFocused = document.hasFocus();
       if (
         Date.now() - examMountedAtRef.current >= 4000 &&
+        !isOnToiletLeaveRef.current &&
+        !warningModalOpenRef.current &&
         wasFocused &&
         !nowFocused &&
         !document.hidden
@@ -568,6 +630,8 @@ export function ExamWorkspace({
     const vv = window.visualViewport;
     const handleVisualViewportChange = () => {
       if (!vv) return;
+      if (Date.now() - examMountedAtRef.current < 4000) return;
+      if (isOnToiletLeaveRef.current) return;
       const activeTag = document.activeElement?.tagName;
       const typingInInput = activeTag === 'TEXTAREA' || activeTag === 'INPUT';
       if (vv.offsetTop > 18 && !typingInInput) {
@@ -964,15 +1028,19 @@ export function ExamWorkspace({
                   sumLumaSq += luma * luma;
                   sampledPixels += 1;
 
-                  // Broad YCbCr skin-tone segmentation (robust across indoor lighting & skin tones)
+                  // Tighter human YCbCr + RGB skin-tone segmentation to reject beige walls, curtains & wood furniture
                   const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
                   const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
                   const isSkin =
-                    luma > 22 &&
-                    cb >= 72 &&
-                    cb <= 132 &&
-                    cr >= 128 &&
-                    cr <= 178;
+                    luma > 28 &&
+                    r > 60 &&
+                    r > g &&
+                    r > b &&
+                    r - Math.min(g, b) >= 15 &&
+                    cb >= 77 &&
+                    cb <= 127 &&
+                    cr >= 133 &&
+                    cr <= 173;
 
                   if (isSkin) {
                     skinMask[pIdx] = 1;
@@ -1044,6 +1112,14 @@ export function ExamWorkspace({
                 halfH: number;
               } | null = null;
 
+              let trackedBoxNorm: {
+                x: number;
+                y: number;
+                width: number;
+                height: number;
+                detected: boolean;
+              } | null = null;
+
               // Prefer native Chrome/Edge FaceDetector when supported by browser
               let usedNative = false;
               if (nativeDetector && !cameraOccluded) {
@@ -1066,13 +1142,32 @@ export function ExamWorkspace({
                       halfH: Math.max(10, primary.height * 0.55),
                     };
 
-                    // Out-of-bounds check ONLY when face truly exits the outer camera boundary
+                    // Out-of-bounds check when face exits camera edges
                     faceOutOfBounds =
-                      faceCenterX < W * 0.04 ||
-                      faceCenterX > W * 0.96 ||
-                      faceCenterY < H * 0.04 ||
-                      faceCenterY > H * 0.96 ||
-                      primary.width < 8;
+                      faceCenterX < W * 0.06 ||
+                      faceCenterX > W * 0.94 ||
+                      faceCenterY < H * 0.06 ||
+                      faceCenterY > H * 0.94 ||
+                      primary.width < 9;
+
+                    // Mirrored normalized focus box for live tracking overlay (-scale-x-100)
+                    const normW = Math.max(0.2, Math.min(0.86, primary.width / W));
+                    const normH = Math.max(0.26, Math.min(0.9, primary.height / H));
+                    const mirroredX = Math.max(
+                      0.02,
+                      Math.min(0.98 - normW, 1 - (primary.x + primary.width) / W)
+                    );
+                    const clampedY = Math.max(
+                      0.02,
+                      Math.min(0.98 - normH, primary.y / H)
+                    );
+                    trackedBoxNorm = {
+                      x: mirroredX,
+                      y: clampedY,
+                      width: normW,
+                      height: normH,
+                      detected: !faceOutOfBounds,
+                    };
 
                     // Extract real head yaw from native facial landmarks (nose & eyes)
                     const landmarks = faces[0].landmarks || [];
@@ -1109,6 +1204,14 @@ export function ExamWorkspace({
                     // Measure cheek skin balance inside fixed calibrated anchor (or current face box)
                     const anchorBox = baselineFaceBoxRef.current || currentBoxPx;
                     balanceNorm = measureBoxSkinBalance(anchorBox).balance;
+                  } else {
+                    trackedBoxNorm = {
+                      x: 0.24,
+                      y: 0.14,
+                      width: 0.52,
+                      height: 0.68,
+                      detected: false,
+                    };
                   }
                 } catch {
                   usedNative = false;
@@ -1117,7 +1220,6 @@ export function ExamWorkspace({
 
               if (!usedNative && !cameraOccluded) {
                 // Find the densest 3x3 head-sized skin cluster on the 12x9 spatial grid
-                // so scattered warm walls/desks never fool the detector into thinking a face is present
                 let bestScore = 0;
                 let bestGx = Math.floor(GRID_COLS / 2);
                 let bestGy = Math.floor(GRID_ROWS / 2);
@@ -1166,8 +1268,37 @@ export function ExamWorkspace({
                   }
                 }
 
-                // Keep any visible face inside camera range detected reliably across devices & lighting
-                faceDetected = clusterSkin >= 36 && bestScore >= 18;
+                // Measure internal facial luminance contrast inside candidate face bounding box
+                // (eyes, eyebrows, nose shadow & mouth create contrast; flat beige walls/desks do not)
+                let boxLumaStd = 0;
+                const boxWidth = Math.max(0, cMaxX - cMinX + 1);
+                const boxHeight = Math.max(0, cMaxY - cMinY + 1);
+                if (clusterSkin >= 40 && boxWidth >= 6 && boxHeight >= 6) {
+                  let bSum = 0;
+                  let bSumSq = 0;
+                  let bCount = 0;
+                  for (let y = cMinY; y <= cMaxY; y++) {
+                    for (let x = cMinX; x <= cMaxX; x++) {
+                      const lv = currentLuma[y * W + x];
+                      bSum += lv;
+                      bSumSq += lv * lv;
+                      bCount += 1;
+                    }
+                  }
+                  if (bCount > 0) {
+                    const bAvg = bSum / bCount;
+                    boxLumaStd = Math.sqrt(Math.max(0, bSumSq / bCount - bAvg * bAvg));
+                  }
+                }
+
+                faceDetected = evaluateFallbackFaceCandidate({
+                  clusterSkin,
+                  bestScore,
+                  boxWidth,
+                  boxHeight,
+                  boxLumaStd,
+                  baselineFaceArea: baselineFaceAreaRef.current,
+                });
                 faceCount = faceDetected ? 1 : 0;
 
                 if (faceDetected) {
@@ -1179,24 +1310,54 @@ export function ExamWorkspace({
                   currentBoxPx = {
                     cx: avgX,
                     cy: avgY,
-                    halfW: Math.max(10, Math.min(24, (cMaxX - cMinX) * 0.55)),
-                    halfH: Math.max(12, Math.min(26, (cMaxY - cMinY) * 0.55)),
+                    halfW: Math.max(10, Math.min(24, boxWidth * 0.55)),
+                    halfH: Math.max(12, Math.min(26, boxHeight * 0.55)),
                   };
 
-                  // Only flag out-of-bounds when face exits near the very outer camera boundary
                   faceOutOfBounds =
-                    avgX < W * 0.04 ||
-                    avgX > W * 0.96 ||
-                    avgY < H * 0.04 ||
-                    avgY > H * 0.96;
+                    avgX < W * 0.06 ||
+                    avgX > W * 0.94 ||
+                    avgY < H * 0.06 ||
+                    avgY > H * 0.94;
+
+                  const normW = Math.max(0.24, Math.min(0.84, (boxWidth * 1.15) / W));
+                  const normH = Math.max(0.30, Math.min(0.88, (boxHeight * 1.18) / H));
+                  const mirroredCenterX = 1 - avgX / W;
+                  const centerY = avgY / H;
+                  trackedBoxNorm = {
+                    x: Math.max(0.02, Math.min(0.98 - normW, mirroredCenterX - normW / 2)),
+                    y: Math.max(0.02, Math.min(0.98 - normH, centerY - normH / 2)),
+                    width: normW,
+                    height: normH,
+                    detected: !faceOutOfBounds,
+                  };
 
                   const anchorBox = baselineFaceBoxRef.current || currentBoxPx;
                   const anchorStats = measureBoxSkinBalance(anchorBox);
                   balanceNorm = anchorStats.balance;
+                } else {
+                  trackedBoxNorm = {
+                    x: 0.24,
+                    y: 0.14,
+                    width: 0.52,
+                    height: 0.68,
+                    detected: false,
+                  };
                 }
               } else if (cameraOccluded) {
                 faceDetected = false;
                 faceCount = 0;
+                trackedBoxNorm = {
+                  x: 0.24,
+                  y: 0.14,
+                  width: 0.52,
+                  height: 0.68,
+                  detected: false,
+                };
+              }
+
+              if (trackedBoxNorm) {
+                setFaceFocusBox(trackedBoxNorm);
               }
 
               if (
@@ -1299,7 +1460,10 @@ export function ExamWorkspace({
 
             const nowTime = Date.now();
             const inWarmupGrace = nowTime - monitorStartedAtRef.current < CAMERA_WARMUP_MS;
-            const isCalibrating = baselineCentroidXRef.current === null;
+            // End calibration grace after warmup + 2.5s so leaving camera range from the start is still caught
+            const isCalibrating =
+              baselineCentroidXRef.current === null &&
+              nowTime - monitorStartedAtRef.current < CAMERA_WARMUP_MS + 2500;
 
             const evaluation = evaluateCameraBehavior({
               horizontalShift,
@@ -1383,14 +1547,14 @@ export function ExamWorkspace({
   };
 
   const answeredCount = orderedQuestions.filter((q) =>
-    isQuestionAnswered(q, attempt.answers[q.id])
+    isQuestionAnswered(q, safeAnswers[q.id])
   ).length;
   const unansweredCount = orderedQuestions.length - answeredCount;
   const activeQuestionIds = useMemo(
     () => new Set(orderedQuestions.map((q) => q.id)),
     [orderedQuestions]
   );
-  const flaggedCount = attempt.flaggedQuestionIds.filter((id) =>
+  const flaggedCount = safeFlaggedQuestionIds.filter((id) =>
     activeQuestionIds.has(id)
   ).length;
 
@@ -1403,9 +1567,9 @@ export function ExamWorkspace({
 
   // Build display options respecting shuffle order and appending any newly added options (e.g. Option E)
   const currentOptions = useMemo(() => {
-    if (!currentQuestion?.options) return [];
-    const order = attempt.optionOrders[currentQuestion.id];
-    if (!order || order.length === 0) return currentQuestion.options;
+    if (!currentQuestion?.options || !Array.isArray(currentQuestion.options)) return [];
+    const order = safeOptionOrders[currentQuestion.id];
+    if (!Array.isArray(order) || order.length === 0) return currentQuestion.options;
     const byId = new Map(currentQuestion.options.map((o) => [o.id, o]));
     const mapped = order
       .map((id) => byId.get(id))
@@ -1413,11 +1577,11 @@ export function ExamWorkspace({
     const mappedIds = new Set(mapped.map((o) => o.id));
     const extras = currentQuestion.options.filter((o) => !mappedIds.has(o.id));
     return [...mapped, ...extras];
-  }, [attempt.optionOrders, currentQuestion]);
+  }, [safeOptionOrders, currentQuestion]);
 
   // Shuffled right-side choices for matching questions
   const matchingRightChoices = useMemo(() => {
-    if (!currentQuestion?.matchingPairs) return [];
+    if (!currentQuestion?.matchingPairs || !Array.isArray(currentQuestion.matchingPairs)) return [];
     const rights = currentQuestion.matchingPairs.map((p) => p.right);
     return seededShuffle(rights, `${attempt.studentNisn}-${currentQuestion.id}-right`);
   }, [attempt.studentNisn, currentQuestion]);
@@ -1443,16 +1607,20 @@ export function ExamWorkspace({
     );
   }
 
-  const currentAnswer = attempt.answers[currentQuestion.id];
-  const isCurrentFlagged = attempt.flaggedQuestionIds.includes(currentQuestion.id);
+  const currentAnswer = safeAnswers[currentQuestion.id];
+  const isCurrentFlagged = safeFlaggedQuestionIds.includes(currentQuestion.id);
+
+  const effectiveCameraAlert =
+    cameraState === 'active' &&
+    (cameraBehaviorStatus !== 'focused' || !faceFocusBox.detected);
 
   const cameraStatusLabel =
     cameraState !== 'active'
       ? 'Kamera Nonaktif'
       : cameraBehaviorStatus === 'multiple_faces'
         ? '>1 Wajah!'
-        : cameraBehaviorStatus === 'no_face'
-          ? 'Keluar Kamera!'
+        : cameraBehaviorStatus === 'no_face' || !faceFocusBox.detected
+          ? 'Wajah Hilang!'
           : cameraBehaviorStatus === 'talking'
             ? 'Suara Mengobrol!'
             : 'Wajah Terpantau';
@@ -1507,9 +1675,9 @@ export function ExamWorkspace({
                 className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold ${
                   cameraState !== 'active'
                     ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                    : cameraBehaviorStatus === 'focused'
+                    : !effectiveCameraAlert
                       ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
-                      : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                      : 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
                 }`}
               >
                 {cameraState === 'active' ? (
@@ -1521,16 +1689,23 @@ export function ExamWorkspace({
               </div>
             )}
 
-            {/* Timer */}
+            {/* Countdown Timer (Auto-submits at 00:00) */}
             <div
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-sm font-bold tabular-nums ${
-                remainingSeconds <= 300
-                  ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                  : 'border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
+              data-testid="exam-countdown-timer"
+              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-sm font-bold tabular-nums transition-colors ${
+                remainingSeconds <= 60
+                  ? 'border-rose-500 bg-rose-600 text-white animate-pulse shadow-sm'
+                  : remainingSeconds <= 300
+                    ? 'border-amber-400 bg-amber-50 text-amber-800 dark:border-amber-700 dark:bg-amber-950/60 dark:text-amber-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
               }`}
               aria-label="Sisa waktu ujian"
+              title="Ujian akan dikumpulkan otomatis saat waktu mencapai 00:00"
             >
-              <Clock className="h-3.5 w-3.5" />
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden lg:inline font-sans text-[11px] font-semibold opacity-80">
+                Sisa Waktu
+              </span>
               <span>{formatSecondsToClock(remainingSeconds)}</span>
             </div>
 
@@ -1604,6 +1779,24 @@ export function ExamWorkspace({
                     cameraState === 'active' ? 'block' : 'hidden'
                   }`}
                 />
+                {/* Live Face-Tracking Focus Frame Overlay (Mobile Portrait) */}
+                {cameraState === 'active' && (
+                  <div
+                    data-testid="mobile-camera-face-focus-frame"
+                    data-face-detected={faceFocusBox.detected ? 'true' : 'false'}
+                    style={{
+                      left: `${(faceFocusBox.x * 100).toFixed(1)}%`,
+                      top: `${(faceFocusBox.y * 100).toFixed(1)}%`,
+                      width: `${(faceFocusBox.width * 100).toFixed(1)}%`,
+                      height: `${(faceFocusBox.height * 100).toFixed(1)}%`,
+                    }}
+                    className={`pointer-events-none absolute rounded-md transition-all duration-300 ease-out ${
+                      faceFocusBox.detected
+                        ? 'border-2 border-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]'
+                        : 'border-2 border-dashed border-rose-500 bg-rose-500/20 animate-pulse'
+                    }`}
+                  />
+                )}
                 {cameraState !== 'active' && (
                   <CameraOff className="h-4 w-4 text-slate-400" />
                 )}
@@ -1613,9 +1806,9 @@ export function ExamWorkspace({
                   className={`font-semibold text-xs truncate ${
                     cameraState !== 'active'
                       ? 'text-rose-600 dark:text-rose-400'
-                      : cameraBehaviorStatus === 'focused'
+                      : !effectiveCameraAlert
                         ? 'text-emerald-700 dark:text-emerald-400'
-                        : 'text-amber-600 dark:text-amber-400'
+                        : 'text-rose-600 dark:text-rose-400'
                   }`}
                 >
                   {cameraStatusLabel}
@@ -1996,8 +2189,8 @@ export function ExamWorkspace({
 
             <div className="grid grid-cols-5 gap-1.5 flex-1 min-h-0 overflow-y-auto content-start pr-0.5">
               {orderedQuestions.map((q, idx) => {
-                const answered = isQuestionAnswered(q, attempt.answers[q.id]);
-                const flagged = attempt.flaggedQuestionIds.includes(q.id);
+                const answered = isQuestionAnswered(q, safeAnswers[q.id]);
+                const flagged = safeFlaggedQuestionIds.includes(q.id);
                 const isCurrent = idx === currentIndex;
 
                 let cls =
@@ -2070,16 +2263,16 @@ export function ExamWorkspace({
                     className={`font-semibold text-[11px] ${
                       cameraState !== 'active'
                         ? 'text-rose-600 dark:text-rose-400'
-                        : cameraBehaviorStatus === 'focused'
+                        : !effectiveCameraAlert
                           ? 'text-emerald-700 dark:text-emerald-400'
-                          : 'text-amber-600 dark:text-amber-400'
+                          : 'text-rose-600 dark:text-rose-400'
                     }`}
                   >
                     {cameraStatusLabel}
                   </span>
                 </div>
 
-                <div className="relative h-24 w-full overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 flex items-center justify-center">
+                <div className="relative h-28 w-full overflow-hidden rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 flex items-center justify-center">
                   <video
                     ref={proctorVideoRef}
                     autoPlay
@@ -2089,6 +2282,36 @@ export function ExamWorkspace({
                       cameraState === 'active' ? 'block' : 'hidden'
                     }`}
                   />
+                  {/* Live Face-Tracking Focus Frame Overlay (Desktop / Tablet) */}
+                  {cameraState === 'active' && (
+                    <div
+                      data-testid="camera-face-focus-frame"
+                      data-face-detected={faceFocusBox.detected ? 'true' : 'false'}
+                      style={{
+                        left: `${(faceFocusBox.x * 100).toFixed(1)}%`,
+                        top: `${(faceFocusBox.y * 100).toFixed(1)}%`,
+                        width: `${(faceFocusBox.width * 100).toFixed(1)}%`,
+                        height: `${(faceFocusBox.height * 100).toFixed(1)}%`,
+                      }}
+                      className={`pointer-events-none absolute rounded-md transition-all duration-300 ease-out ${
+                        faceFocusBox.detected
+                          ? 'border-2 border-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.65)]'
+                          : 'border-2 border-dashed border-rose-500 bg-rose-600/20 animate-pulse'
+                      }`}
+                    >
+                      <span
+                        className={`absolute left-1/2 -translate-x-1/2 whitespace-nowrap rounded px-1 py-0.5 text-[8px] font-bold uppercase tracking-wider ${
+                          faceFocusBox.y < 0.16 ? 'top-1' : '-top-4'
+                        } ${
+                          faceFocusBox.detected
+                            ? 'bg-emerald-500 text-slate-950'
+                            : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {faceFocusBox.detected ? 'Fokus Wajah' : 'Wajah Hilang'}
+                      </span>
+                    </div>
+                  )}
                   {cameraState !== 'active' && (
                     <div className="flex flex-col items-center gap-1 px-2 text-center text-slate-400">
                       <CameraOff className="h-4 w-4" />
@@ -2285,8 +2508,8 @@ export function ExamWorkspace({
 
             <div className="grid grid-cols-5 gap-2 flex-1 content-start overflow-y-auto">
               {orderedQuestions.map((q, idx) => {
-                const answered = isQuestionAnswered(q, attempt.answers[q.id]);
-                const flagged = attempt.flaggedQuestionIds.includes(q.id);
+                const answered = isQuestionAnswered(q, safeAnswers[q.id]);
+                const flagged = safeFlaggedQuestionIds.includes(q.id);
                 const isCurrent = idx === currentIndex;
                 return (
                   <button

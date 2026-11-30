@@ -21,12 +21,8 @@ import {
 import { DraggableFloatingMenu } from '../DraggableFloatingMenu';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { SchoolLogo } from '../LandingPortal';
-import {
-  LiveProctorToastHub,
-  LockedExamNotifications,
-} from '../LiveProctorToastHub';
+import { StaffNotificationBar } from '../LiveProctorToastHub';
 import { ScrollToTopButton } from '../ScrollToTopButton';
-import { ToiletPermissionNotifications } from '../ToiletPermissionNotifications';
 import { ProctoringAnalytics } from '../teacher/ProctoringAnalytics';
 import type { DesktopPushPermission } from '../teacher/TeacherPortal';
 import { ViolationNotificationDashboard } from '../teacher/ViolationNotificationDashboard';
@@ -66,11 +62,20 @@ export function ProctorPortal() {
     if (session.proctorSource === 'teacher') {
       const teacher = db.teachers.find((t) => t.id === session.userId);
       const override = db.proctorConfig?.teacherAssignments?.[session.userId];
+      const overrideClasses =
+        override?.assignedClasses && override.assignedClasses.length > 0
+          ? override.assignedClasses
+          : undefined;
+      const sessionClasses =
+        session.assignedClasses && session.assignedClasses.length > 0
+          ? session.assignedClasses
+          : undefined;
+      const teacherClasses =
+        teacher?.classes && teacher.classes.length > 0 ? teacher.classes : [];
       return {
         assignedPackageIds:
           override?.assignedPackageIds ?? session.assignedPackageIds ?? [],
-        assignedClasses:
-          override?.assignedClasses ?? session.assignedClasses ?? [],
+        assignedClasses: overrideClasses ?? sessionClasses ?? teacherClasses,
         sourceLabel: teacher?.nip
           ? `Guru Pengawas · NIP ${teacher.nip}`
           : 'Akun Guru (Pengawas)',
@@ -370,33 +375,23 @@ export function ProctorPortal() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-            <button
-              type="button"
-              data-testid="proctor-violation-bell-btn"
-              onClick={() => setActiveTab('alerts')}
-              aria-label={
-                unreadCount > 0
-                  ? `Buka Notifikasi Pelanggaran (${unreadCount} belum dibaca)`
-                  : 'Buka Notifikasi Pelanggaran'
+            <StaffNotificationBar
+              role="proctor"
+              buttonTestId="proctor-violation-bell-btn"
+              allowedPackageIds={scopedPackageIds}
+              allowedClasses={liveAssignment.assignedClasses}
+              unreadViolationIds={unreadViolationIds}
+              soundEnabled={soundEnabled}
+              desktopPushEnabled={
+                desktopPushEnabled && desktopPushPermission === 'granted'
               }
-              className={`relative inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border px-2 sm:px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                activeTab === 'alerts'
-                  ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
-                  : unreadCount > 0
-                    ? 'border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50'
-                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
-              }`}
-            >
-              <BellRing
-                className={`h-3.5 w-3.5 ${unreadCount > 0 ? 'text-rose-600 dark:text-rose-400' : ''}`}
-              />
-              <span className="hidden sm:inline">Notifikasi</span>
-              {unreadCount > 0 && (
-                <span className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-bold text-white font-mono tabular-nums leading-none">
-                  {unreadCount > 99 ? '99+' : unreadCount}
-                </span>
-              )}
-            </button>
+              onMarkAllRead={handleMarkAllRead}
+              onOpenViolations={() => setActiveTab('alerts')}
+              onOpenMonitoring={(pkgId) => {
+                if (pkgId) setSelectedPackageId(pkgId);
+                setActiveTab('monitoring');
+              }}
+            />
 
             <FullscreenToggleButton variant="header" />
             <button
@@ -410,38 +405,7 @@ export function ProctorPortal() {
           </div>
         </header>
 
-        {/* Unified real-time floating notifications: locked exams, toilet leave, critical & single violations */}
-        <LiveProctorToastHub
-          role="proctor"
-          allowedPackageIds={scopedPackageIds}
-          allowedClasses={liveAssignment.assignedClasses}
-          soundEnabled={soundEnabled}
-          desktopPushEnabled={
-            desktopPushEnabled && desktopPushPermission === 'granted'
-          }
-          onOpenViolations={() => setActiveTab('alerts')}
-          onOpenMonitoring={(pkgId) => {
-            if (pkgId) setSelectedPackageId(pkgId);
-            setActiveTab('monitoring');
-          }}
-        />
-
         <main className="flex-1 p-3 pb-16 sm:p-6 sm:pb-16 lg:p-8 lg:pb-10 max-w-7xl w-full mx-auto">
-          <LockedExamNotifications
-            role="proctor"
-            allowedPackageIds={scopedPackageIds}
-            allowedClasses={liveAssignment.assignedClasses}
-            onOpenMonitoring={(pkgId) => {
-              if (pkgId) setSelectedPackageId(pkgId);
-              setActiveTab('monitoring');
-            }}
-          />
-          <ToiletPermissionNotifications
-            role="proctor"
-            allowedPackageIds={scopedPackageIds}
-            allowedClasses={liveAssignment.assignedClasses}
-          />
-
           {activeTab === 'packages' && (
             <div className="space-y-4 sm:space-y-6" data-testid="proctor-packages-view">
               <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">

@@ -10,12 +10,14 @@ import {
   autoDistributePackagePoints,
   buildGradesCSV,
   calculateExamScore,
+  canAutoSubmitExamOnTimeout,
   computeItemAnalysis,
   computeStudentExamProgress,
   computeUnlockExtraMinutes,
   distributeQuestionWeights,
   evaluateCameraBehavior,
   evaluateEssayAnswerSemantic,
+  evaluateFallbackFaceCandidate,
   evaluateQuestionCorrectness,
   evaluateViolationEscalation,
   findStudentPackageAttempt,
@@ -24,18 +26,29 @@ import {
   generateQuestionsCSVTemplate,
   generateStudentsCSVTemplate,
   generateTeachersCSVTemplate,
+  getAttemptCompositeKey,
+  getProctorEffectiveClassesForPackage,
+  getProctorScopedPackages,
+  getRemainingExamSeconds,
   getRemainingMinSubmitSeconds,
+  isAttemptSupersededByReset,
   isAttemptViolationLocked,
+  isCorruptedPrematureTimeoutAttempt,
   isWithinScheduleWindow,
   lookupStudentAvailableTokens,
+  mergeAttemptAnswers,
+  mergeAttemptResetMaps,
   mergeExamAttempts,
   normalizeAttemptStatus,
+  normalizeExamAttempt,
   parseQuestionsBulkText,
   parseStudentsCSV,
   parseTeachersCSV,
   resolveEffectiveAttemptStatus,
+  sanitizeExamPackage,
   seededShuffle,
   shouldApplyRemotePull,
+  shouldRefreshExpiredZeroAnswerAttempt,
   validateAppsScriptUrl,
   validateEssayQuestionLimit,
   validateStudentLogin,
@@ -1664,6 +1677,525 @@ test('buildViolationVoiceMessage generates tailored Indonesian female reprimands
   });
   assert.match(lockedMsg, /dikunci otomatis/i);
 });
+
+test('normalizeExamAttempt and mergeExamAttempts safely default undefined questionOrder/optionOrders/answers/flaggedQuestionIds', () => {
+  const partialRemote = {
+    id: 'att-partial',
+    packageId: 'pkg-1',
+    studentId: 'stu-1',
+    studentNisn: '0011223344',
+    studentName: 'Budi',
+    className: 'XI D',
+    status: 'in_progress',
+    startedAt: '2026-11-28T03:00:00.000Z',
+    updatedAt: '2026-11-28T03:05:00.000Z',
+    extraMinutes: 0,
+    currentQuestionIndex: 0,
+    violationCount: 0,
+  } as unknown as ExamAttempt;
+
+  const normalized = normalizeExamAttempt(partialRemote);
+  assert.deepEqual(normalized.questionOrder, []);
+  assert.deepEqual(normalized.optionOrders, {});
+  assert.deepEqual(normalized.answers, {});
+  assert.deepEqual(normalized.flaggedQuestionIds, []);
+
+  // When a newer remote attempt arrives without questionOrder/optionOrders, preserve local layout!
+  const localWithOrder: ExamAttempt = {
+    ...normalized,
+    updatedAt: '2026-11-28T03:01:00.000Z',
+    questionOrder: ['q-3', 'q-1', 'q-2'],
+    optionOrders: { 'q-1': ['b', 'a', 'c', 'd'] },
+    flaggedQuestionIds: ['q-2'],
+  };
+  const merged = mergeExamAttempts([localWithOrder], [partialRemote], 3);
+  assert.equal(merged.length, 1);
+  assert.deepEqual(merged[0].questionOrder, ['q-3', 'q-1', 'q-2']);
+  assert.deepEqual(merged[0].optionOrders, { 'q-1': ['b', 'a', 'c', 'd'] });
+  assert.deepEqual(merged[0].flaggedQuestionIds, ['q-2']);
+});
+
+test('mergeExamAttempts preserves all student answers and question index across remote proctor unlock and toilet sync', () => {
+  const localStudentAttempt: ExamAttempt = {
+    id: 'att-student-1',
+    packageId: 'pkg-bio',
+    studentId: 'stu-1',
+    studentNisn: '0099887766',
+    studentName: 'Aulia Putri',
+    className: 'XI D',
+    status: 'locked',
+    startedAt: '2026-11-29T08:00:00.000Z',
+    updatedAt: '2026-11-29T08:05:00.000Z',
+    extraMinutes: 0,
+    currentQuestionIndex: 4,
+    questionOrder: ['q-1', 'q-2', 'q-3', 'q-4', 'q-5'],
+    optionOrders: { 'q-1': ['A', 'B', 'C', 'D'] },
+    answers: {
+      'q-1': 'B',
+      'q-2': ['A', 'C'],
+      'q-3': 'Fotosintesis menghasilkan glukosa dan oksigen.',
+      'q-4': true,
+    },
+    flaggedQuestionIds: ['q-3'],
+    violationCount: 3,
+    lockReason: 'Melewati batas pelanggaran',
+  };
+
+  // Remote proctor device unlocks the attempt while holding stale/empty answers
+  const remoteProctorUnlock: ExamAttempt = {
+    ...localStudentAttempt,
+    status: 'in_progress',
+    lockReason: undefined,
+    violationCount: 0,
+    unlockedAt: '2026-11-29T08:06:00.000Z',
+    updatedAt: '2026-11-29T08:06:00.000Z',
+    currentQuestionIndex: 0,
+    answers: {},
+    flaggedQuestionIds: [],
+  };
+
+  const merged = mergeExamAttempts([localStudentAttempt], [remoteProctorUnlock], 3);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, 'in_progress');
+  assert.equal(merged[0].violationCount, 0);
+  assert.equal(merged[0].currentQuestionIndex, 4);
+  assert.deepEqual(merged[0].answers, localStudentAttempt.answers);
+  assert.deepEqual(merged[0].flaggedQuestionIds, ['q-3']);
+
+  // Direct mergeAttemptAnswers also preserves non-empty fallback answers over empty strings
+  const directMerge = mergeAttemptAnswers(
+    { 'q-1': '', 'q-5': 'D' },
+    { 'q-1': 'B', 'q-2': 'C' }
+  );
+  assert.deepEqual(directMerge, { 'q-1': 'B', 'q-2': 'C', 'q-5': 'D' });
+});
+
+test('evaluateFallbackFaceCandidate rejects flat warm walls and accepts genuine human face contrast', () => {
+  // Real human face inside camera frame (dense skin cluster + eye/brow/mouth luminance contrast)
+  assert.equal(
+    evaluateFallbackFaceCandidate({
+      clusterSkin: 320,
+      bestScore: 140,
+      boxWidth: 24,
+      boxHeight: 28,
+      boxLumaStd: 22.5,
+      baselineFaceArea: 350,
+    }),
+    true
+  );
+
+  // Flat warm beige classroom wall after student leaves camera view (low internal contrast)
+  assert.equal(
+    evaluateFallbackFaceCandidate({
+      clusterSkin: 420,
+      bestScore: 190,
+      boxWidth: 22,
+      boxHeight: 20,
+      boxLumaStd: 5.2,
+      baselineFaceArea: 350,
+    }),
+    false
+  );
+
+  // Tiny scattered background noise
+  assert.equal(
+    evaluateFallbackFaceCandidate({
+      clusterSkin: 45,
+      bestScore: 22,
+      boxWidth: 14,
+      boxHeight: 16,
+      boxLumaStd: 18,
+      baselineFaceArea: 350,
+    }),
+    false
+  );
+
+  // Collapsed residual edge cluster (< 26% of calibrated frontal face area)
+  assert.equal(
+    evaluateFallbackFaceCandidate({
+      clusterSkin: 80,
+      bestScore: 40,
+      boxWidth: 12,
+      boxHeight: 14,
+      boxLumaStd: 19,
+      baselineFaceArea: 400,
+    }),
+    false
+  );
+});
+
+test('getProctorScopedPackages strictly shows only exam packages matching proctor supervised classes', () => {
+  const mkPkg = (id: string, targetClasses: string[]): ExamPackage => ({
+    id,
+    teacherId: 't-1',
+    title: `Paket ${id}`,
+    subject: 'Matematika',
+    targetClasses,
+    category: 'Ulangan Resmi',
+    durationMinutes: 60,
+    minSubmitMinutes: 0,
+    kkm: 75,
+    token: 'ABC123',
+    shuffleQuestions: false,
+    shuffleOptions: false,
+    isPublished: true,
+    createdAt: '2026-11-29T00:00:00.000Z',
+  });
+
+  const allPackages = [
+    mkPkg('pkg-xid', ['XI D', 'XI E']),
+    mkPkg('pkg-xiia', ['XII A']),
+    mkPkg('pkg-empty', []),
+  ];
+
+  // Proctor supervising XI D should ONLY see pkg-xid (never pkg-xiia or empty targetClasses)
+  const scoped = getProctorScopedPackages(allPackages, [], [' xi d ']);
+  assert.deepEqual(
+    scoped.map((p) => p.id),
+    ['pkg-xid']
+  );
+
+  // Effective classes for pkg-xid must strictly return ['XI D']
+  assert.deepEqual(
+    getProctorEffectiveClassesForPackage(allPackages[0], ['XI D']),
+    ['XI D']
+  );
+
+  // Effective classes for unrelated package must return [] (not fallback to all classes!)
+  assert.deepEqual(
+    getProctorEffectiveClassesForPackage(allPackages[1], ['XI D']),
+    []
+  );
+});
+
+test('getRemainingExamSeconds and sanitizeExamPackage guard against malformed and sub-minute durations', () => {
+  const nowMs = Date.parse('2026-11-29T10:00:00.000Z');
+  const justStarted = '2026-11-29T09:59:55.000Z';
+
+  // Normal countdown (60m + 0m, 5s elapsed -> 3595s)
+  assert.equal(getRemainingExamSeconds(justStarted, 60, 0, nowMs), 3595);
+
+  // Zero, sub-minute fractional (0.08), negative, NaN durations fall back safely to 60 minutes (never instant 0!)
+  assert.equal(getRemainingExamSeconds(justStarted, 0, 0, nowMs), 3595);
+  assert.equal(getRemainingExamSeconds(justStarted, 0.08, 0, nowMs), 3595);
+  assert.equal(getRemainingExamSeconds(justStarted, -15, -5, nowMs), 3595);
+  assert.equal(getRemainingExamSeconds(justStarted, Number.NaN, Number.NaN, nowMs), 3595);
+
+  // Corrupt or missing startedAt falls back to full duration seconds (never NaN or 0)
+  assert.equal(getRemainingExamSeconds('not-a-date', 45, 5, nowMs), 3000);
+  assert.equal(getRemainingExamSeconds('', 30, 0, nowMs), 1800);
+
+  // sanitizeExamPackage repairs corrupted durationMinutes (0, 0.08), kkm, minSubmitMinutes, and token
+  const rawPkg = {
+    id: 'pkg-bad',
+    teacherId: 't-1',
+    title: 'Ujian Matematika',
+    subject: 'Matematika',
+    targetClasses: [' XI D ', '', 'XI E'],
+    category: 'Ulangan Resmi',
+    durationMinutes: 0.08,
+    minSubmitMinutes: -10,
+    kkm: 999,
+    token: ' ab12cd ',
+    shuffleQuestions: true,
+    shuffleOptions: true,
+    isPublished: true,
+    createdAt: '2026-11-29T00:00:00.000Z',
+  } as unknown as ExamPackage;
+
+  const sanitized = sanitizeExamPackage(rawPkg);
+  assert.equal(sanitized.durationMinutes, 60);
+  assert.equal(sanitized.minSubmitMinutes, 0);
+  assert.equal(sanitized.kkm, 100);
+  assert.equal(sanitized.token, 'AB12CD');
+  assert.deepEqual(sanitized.targetClasses, ['XI D', 'XI E']);
+
+  const numericStringPkg = sanitizeExamPackage({
+    ...rawPkg,
+    durationMinutes: '45' as unknown as number,
+  });
+  assert.equal(numericStringPkg.durationMinutes, 45);
+});
+
+test('shouldRefreshExpiredZeroAnswerAttempt and canAutoSubmitExamOnTimeout prevent false instant submission', () => {
+  const nowMs = Date.parse('2026-11-29T10:00:00.000Z');
+  const threeHoursAgo = '2026-11-29T07:00:00.000Z';
+  const oneSecondAgo = '2026-11-29T09:59:59.000Z';
+  const tenSecondsAgo = '2026-11-29T09:59:50.000Z';
+  const sixtyFiveSecondsAgo = '2026-11-29T09:58:55.000Z';
+
+  // Abandoned 0-answer in_progress attempt with expired timestamp -> MUST refresh cleanly
+  assert.equal(
+    shouldRefreshExpiredZeroAnswerAttempt(
+      { status: 'in_progress', startedAt: threeHoursAgo, extraMinutes: 0, answers: {} },
+      60,
+      nowMs
+    ),
+    true
+  );
+
+  // Corrupt startedAt with 0 answers -> MUST refresh cleanly
+  assert.equal(
+    shouldRefreshExpiredZeroAnswerAttempt(
+      { status: 'in_progress', startedAt: 'invalid', extraMinutes: 0, answers: {} },
+      60,
+      nowMs
+    ),
+    true
+  );
+
+  // Attempt with >= 1 saved answer -> NEVER wipe/refresh startedAt
+  assert.equal(
+    shouldRefreshExpiredZeroAnswerAttempt(
+      { status: 'in_progress', startedAt: threeHoursAgo, extraMinutes: 0, answers: { q1: 'A' } },
+      60,
+      nowMs
+    ),
+    false
+  );
+
+  // Fresh attempt with remaining time -> does not need refresh
+  assert.equal(
+    shouldRefreshExpiredZeroAnswerAttempt(
+      { status: 'in_progress', startedAt: tenSecondsAgo, extraMinutes: 0, answers: {} },
+      60,
+      nowMs
+    ),
+    false
+  );
+
+  // Already completed attempt -> never refresh
+  assert.equal(
+    shouldRefreshExpiredZeroAnswerAttempt(
+      { status: 'completed', startedAt: threeHoursAgo, extraMinutes: 0, answers: {} },
+      60,
+      nowMs
+    ),
+    false
+  );
+
+  // canAutoSubmitExamOnTimeout rejects invalid/sub-minute duration, invalid timestamp, < 2000ms mount race, and non-in_progress
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'in_progress', startedAt: threeHoursAgo, extraMinutes: 0 },
+      durationMinutes: 0,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'in_progress', startedAt: tenSecondsAgo, extraMinutes: 0 },
+      durationMinutes: 0.08,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'in_progress', startedAt: 'invalid', extraMinutes: 0 },
+      durationMinutes: 60,
+      nowMs,
+    }),
+    false
+  );
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'in_progress', startedAt: oneSecondAgo, extraMinutes: 0 },
+      durationMinutes: 1,
+      nowMs,
+      minElapsedMs: 2000,
+    }),
+    false
+  );
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'completed', startedAt: threeHoursAgo, extraMinutes: 0 },
+      durationMinutes: 60,
+      nowMs,
+    }),
+    false
+  );
+
+  // Legitimate expired in_progress attempt (duration 1 min, started 65s ago -> remaining === 0) -> ALLOWED to auto-submit
+  assert.equal(
+    canAutoSubmitExamOnTimeout({
+      attempt: { status: 'in_progress', startedAt: sixtyFiveSecondsAgo, extraMinutes: 0 },
+      durationMinutes: 1,
+      nowMs,
+      minElapsedMs: 2000,
+    }),
+    true
+  );
+});
+
+test('validateStudentLogin prefers populated class-matching package when duplicate tokens exist', () => {
+  const stu: StudentRecord = {
+    id: 'stu-1',
+    nisn: '0105016658',
+    name: 'AMIRUL SARAGIH',
+    className: 'XI D',
+    active: true,
+  };
+  const emptyPkg: ExamPackage = {
+    id: 'pkg-empty',
+    teacherId: 't-1',
+    title: 'Paket Kosong',
+    subject: 'Bahasa Indonesia',
+    targetClasses: ['XI D'],
+    category: 'Ulangan Resmi',
+    durationMinutes: 60,
+    minSubmitMinutes: 0,
+    kkm: 75,
+    token: '4DGURY',
+    shuffleQuestions: false,
+    shuffleOptions: false,
+    isPublished: true,
+    createdAt: '2026-11-29T00:00:00.000Z',
+  };
+  const realPkg: ExamPackage = {
+    ...emptyPkg,
+    id: 'pkg-real',
+    title: 'Ulangan Harian',
+    targetClasses: ['XI E', 'XI D'],
+  };
+  const res = validateStudentLogin({
+    nisn: '0105016658',
+    token: '4DGURY',
+    students: [stu],
+    packages: [emptyPkg, realPkg],
+    questions: [{ ...sampleQuestions[0], packageId: 'pkg-real' }],
+    schedule: {
+      tokenReleaseMode: 'manual',
+      tokensReleased: true,
+      enforceTimeWindow: false,
+      accessStartTime: '07:00',
+      accessEndTime: '23:59',
+      autoReleaseDateTime: '',
+      emergencyForceFinishedAt: null,
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.examPackage?.id, 'pkg-real');
+});
+
+test('mergeExamAttempts with attemptResetMap prevents stale completed attempts from resurrecting after reset', () => {
+  const staleCompleted: ExamAttempt = {
+    id: 'att-old',
+    packageId: 'pkg-1',
+    studentId: 'stu-1',
+    studentNisn: '0105016658',
+    studentName: 'AMIRUL SARAGIH',
+    className: 'XI D',
+    status: 'completed',
+    startedAt: '2026-11-29T08:00:00.000Z',
+    submittedAt: '2026-11-29T08:01:00.000Z',
+    updatedAt: '2026-11-29T08:01:00.000Z',
+    extraMinutes: 0,
+    currentQuestionIndex: 0,
+    questionOrder: ['q1'],
+    optionOrders: {},
+    answers: {},
+    flaggedQuestionIds: [],
+    violationCount: 0,
+    score: 0,
+  };
+
+  const key = getAttemptCompositeKey(staleCompleted);
+  assert.equal(key, 'pkg-1::0105016658');
+
+  const resetMap = mergeAttemptResetMaps(
+    { [key]: '2026-11-29T08:05:00.000Z' },
+    { [key]: '2026-11-29T08:03:00.000Z' }
+  );
+  assert.equal(resetMap[key], '2026-11-29T08:05:00.000Z');
+  assert.equal(isAttemptSupersededByReset(staleCompleted, resetMap), true);
+
+  // Remote sync carrying stale completed attempt must NOT resurrect it
+  const mergedAfterReset = mergeExamAttempts([], [staleCompleted], 3, resetMap);
+  assert.equal(mergedAfterReset.length, 0);
+
+  // Fresh post-reset attempt started AFTER reset timestamp MUST survive merge
+  const freshAttempt: ExamAttempt = {
+    ...staleCompleted,
+    id: 'att-new',
+    status: 'in_progress',
+    startedAt: '2026-11-29T08:10:00.000Z',
+    submittedAt: undefined,
+    updatedAt: '2026-11-29T08:10:00.000Z',
+    score: undefined,
+  };
+  assert.equal(isAttemptSupersededByReset(freshAttempt, resetMap), false);
+  const mergedWithFresh = mergeExamAttempts([freshAttempt], [staleCompleted], 3, resetMap);
+  assert.equal(mergedWithFresh.length, 1);
+  assert.equal(mergedWithFresh[0].id, 'att-new');
+  assert.equal(mergedWithFresh[0].status, 'in_progress');
+});
+
+test('isCorruptedPrematureTimeoutAttempt filters impossible 5-10s timeout artifacts while preserving legitimate attempts', () => {
+  // 5-second 0-answer completed attempt (caused by corrupted sub-minute duration) -> filtered
+  assert.equal(
+    isCorruptedPrematureTimeoutAttempt({
+      id: 'att-1796009687904-o39',
+      status: 'completed',
+      startedAt: '2026-11-30T03:34:47.904Z',
+      submittedAt: '2026-11-30T03:34:52.940Z',
+      answers: {},
+    }),
+    true
+  );
+
+  // 10-second autoSubmittedByTimeout attempt -> filtered (impossible for >= 1 min exam)
+  assert.equal(
+    isCorruptedPrematureTimeoutAttempt({
+      id: 'att-1796007999600-jx3',
+      status: 'completed',
+      startedAt: '2026-11-30T03:06:39.600Z',
+      submittedAt: '2026-11-30T03:06:49.673Z',
+      answers: { q1: 'A' },
+      autoSubmittedByTimeout: true,
+    }),
+    true
+  );
+
+  // Legitimate 60-second timeout auto-submission -> PRESERVED
+  assert.equal(
+    isCorruptedPrematureTimeoutAttempt({
+      id: 'att-real-timeout',
+      status: 'completed',
+      startedAt: '2026-11-30T03:00:00.000Z',
+      submittedAt: '2026-11-30T03:01:00.500Z',
+      answers: { q1: 'A' },
+      autoSubmittedByTimeout: true,
+    }),
+    false
+  );
+
+  // Legitimate manual submission with answers -> PRESERVED
+  assert.equal(
+    isCorruptedPrematureTimeoutAttempt({
+      id: 'att-real-manual',
+      status: 'completed',
+      startedAt: '2026-11-28T22:36:57.505Z',
+      submittedAt: '2026-11-28T22:41:49.561Z',
+      answers: { q1: 'A', q2: 'B' },
+    }),
+    false
+  );
+
+  // Legitimate fast manual submission with answers (25s) -> PRESERVED
+  assert.equal(
+    isCorruptedPrematureTimeoutAttempt({
+      id: 'att-fast-manual',
+      status: 'completed',
+      startedAt: '2026-11-30T03:00:00.000Z',
+      submittedAt: '2026-11-30T03:00:25.000Z',
+      answers: { q1: 'A' },
+    }),
+    false
+  );
+});
+
 
 
 

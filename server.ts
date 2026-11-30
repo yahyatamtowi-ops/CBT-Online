@@ -38,6 +38,8 @@ async function startServer() {
     toiletRequest?: Record<string, unknown> & { id?: string };
     attempt?: Record<string, unknown> & { id?: string };
     deletedAttemptId?: string;
+    deletedAttemptKey?: string;
+    clearedAt?: string;
   }
 
   const sseClients = new Set<express.Response>();
@@ -45,6 +47,26 @@ async function startServer() {
   const liveToiletRequests = new Map<string, Record<string, unknown>>();
   const liveAttempts = new Map<string, Record<string, unknown>>();
   const liveDeletedAttemptIds = new Set<string>();
+  const liveDeletedAttemptKeys = new Map<string, string>();
+  let liveAttemptsClearedAt: string | null = null;
+
+  const getRawAttemptKey = (attempt: Record<string, unknown>): string => {
+    const pkgId = String(attempt.packageId || '');
+    const nisn = String(attempt.studentNisn || '').trim();
+    const stuId = String(attempt.studentId || '');
+    return `${pkgId}::${nisn || stuId}`;
+  };
+
+  const getRawAttemptTs = (attempt: Record<string, unknown>): number => {
+    const fields = [attempt.updatedAt, attempt.unlockedAt, attempt.submittedAt, attempt.startedAt];
+    let best = 0;
+    for (const val of fields) {
+      if (typeof val !== 'string' || !val) continue;
+      const ms = Date.parse(val);
+      if (Number.isFinite(ms) && ms > best) best = ms;
+    }
+    return best;
+  };
 
   const trimMap = (map: Map<string, Record<string, unknown>>, maxSize: number) => {
     while (map.size > maxSize) {
@@ -88,6 +110,8 @@ async function startServer() {
         toiletRequests: Array.from(liveToiletRequests.values()),
         attempts: Array.from(liveAttempts.values()),
         deletedAttemptIds: Array.from(liveDeletedAttemptIds),
+        deletedAttemptKeys: Object.fromEntries(liveDeletedAttemptKeys.entries()),
+        clearedAt: liveAttemptsClearedAt,
       },
     });
   });
@@ -99,6 +123,18 @@ async function startServer() {
       return;
     }
 
+    if (event.kind === 'attempts_cleared') {
+      const clearIso =
+        typeof event.clearedAt === 'string' && Number.isFinite(Date.parse(event.clearedAt))
+          ? event.clearedAt
+          : event.sentAt || new Date().toISOString();
+      liveAttemptsClearedAt = clearIso;
+      liveAttempts.clear();
+      liveToiletRequests.clear();
+      liveDeletedAttemptIds.clear();
+      liveDeletedAttemptKeys.clear();
+    }
+
     if (event.violation && typeof event.violation.id === 'string') {
       liveViolations.set(event.violation.id, event.violation);
       trimMap(liveViolations, 150);
@@ -108,13 +144,45 @@ async function startServer() {
       trimMap(liveToiletRequests, 100);
     }
     if (event.attempt && typeof event.attempt.id === 'string') {
-      liveDeletedAttemptIds.delete(event.attempt.id);
-      liveAttempts.set(event.attempt.id, event.attempt);
-      trimMap(liveAttempts, 200);
+      const attemptKey = getRawAttemptKey(event.attempt);
+      const attemptTs = getRawAttemptTs(event.attempt);
+      const existingResetIso = liveDeletedAttemptKeys.get(attemptKey);
+      const existingResetMs = existingResetIso ? Date.parse(existingResetIso) : NaN;
+      const clearedMs = liveAttemptsClearedAt ? Date.parse(liveAttemptsClearedAt) : NaN;
+      const supersededByReset =
+        (Number.isFinite(existingResetMs) && attemptTs > 0 && attemptTs <= existingResetMs) ||
+        (Number.isFinite(clearedMs) && attemptTs > 0 && attemptTs <= clearedMs);
+
+      if (!supersededByReset) {
+        liveDeletedAttemptIds.delete(event.attempt.id);
+        // Remove any older attempt entry for the same student + package so duplicates never linger
+        for (const [id, existing] of liveAttempts.entries()) {
+          if (id !== event.attempt.id && getRawAttemptKey(existing) === attemptKey) {
+            liveAttempts.delete(id);
+          }
+        }
+        liveAttempts.set(event.attempt.id, event.attempt);
+        trimMap(liveAttempts, 200);
+      }
     }
     if (typeof event.deletedAttemptId === 'string' && event.deletedAttemptId) {
+      const existingById = liveAttempts.get(event.deletedAttemptId);
       liveAttempts.delete(event.deletedAttemptId);
       liveDeletedAttemptIds.add(event.deletedAttemptId);
+      if (existingById) {
+        const key = getRawAttemptKey(existingById);
+        liveDeletedAttemptKeys.set(key, event.sentAt || new Date().toISOString());
+      }
+    }
+    if (typeof event.deletedAttemptKey === 'string' && event.deletedAttemptKey) {
+      const resetIso = event.sentAt || new Date().toISOString();
+      liveDeletedAttemptKeys.set(event.deletedAttemptKey, resetIso);
+      for (const [id, existing] of liveAttempts.entries()) {
+        if (getRawAttemptKey(existing) === event.deletedAttemptKey) {
+          liveAttempts.delete(id);
+          liveDeletedAttemptIds.add(id);
+        }
+      }
     }
 
     const frame = `data: ${JSON.stringify({ type: 'live_event', event })}\n\n`;

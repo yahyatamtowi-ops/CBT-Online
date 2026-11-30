@@ -55,26 +55,32 @@ export function ExamResultView({
   return (
     <div className="min-h-screen bg-slate-50/90 dark:bg-slate-950/95 text-slate-900 dark:text-slate-100 flex flex-col batik-shell">
       <header className="border-b border-slate-200/90 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-4 sm:px-6">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto max-w-4xl px-4 py-3.5 sm:px-6 space-y-2.5">
+          <div className="flex items-center gap-3 min-w-0">
             <SchoolLogo
               src={db.school.logoUrl}
               schoolName={db.school.schoolName}
               size="sm"
             />
-            <div>
-              <div className="text-sm font-bold text-slate-900 dark:text-slate-100">
+            <div className="min-w-0">
+              <div className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 leading-snug">
                 {db.school.schoolName}
               </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400">Bukti Pengumpulan Ujian CBT</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Bukti Pengumpulan Ujian CBT
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div
+            data-testid="result-header-actions"
+            className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
+          >
             {onBackToDashboard && (
               <button
                 type="button"
                 onClick={onBackToDashboard}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>Dashboard Progres</span>
@@ -83,7 +89,7 @@ export function ExamResultView({
             <button
               type="button"
               onClick={onLogout}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-indigo-700 whitespace-nowrap"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-slate-900 dark:bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:hover:bg-indigo-700 whitespace-nowrap"
             >
               <LogOut className="h-3.5 w-3.5" />
               <span>Kembali ke Beranda</span>
@@ -98,7 +104,9 @@ export function ExamResultView({
           className={`rounded-xl border p-6 space-y-4 ${
             isLocked
               ? 'border-rose-300 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30'
-              : 'border-emerald-200 dark:border-emerald-900 bg-white dark:bg-slate-900'
+              : attempt.autoSubmittedByTimeout
+                ? 'border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-slate-900'
+                : 'border-emerald-200 dark:border-emerald-900 bg-white dark:bg-slate-900'
           }`}
         >
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -110,13 +118,20 @@ export function ExamResultView({
               )}
               <div>
                 <p
+                  data-testid="exam-result-status-label"
                   className={`text-xs font-bold ${
-                    isLocked ? 'text-rose-700 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-400'
+                    isLocked
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : attempt.autoSubmittedByTimeout
+                        ? 'text-amber-700 dark:text-amber-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
                   }`}
                 >
                   {isLocked
                     ? attempt.lockReason || 'Terkunci Sistem (Indikasi Kecurangan)'
-                    : 'Ujian Berhasil Dikumpulkan'}
+                    : attempt.autoSubmittedByTimeout
+                      ? 'Waktu Habis — Ujian Dikumpulkan Otomatis'
+                      : 'Ujian Berhasil Dikumpulkan'}
                 </p>
                 <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 mt-0.5">
                   {examPackage.title}

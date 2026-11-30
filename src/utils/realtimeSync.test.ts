@@ -229,3 +229,66 @@ test('filterScopedLockedAttempts and filterScopedViolations scope accurately by 
     'face_out_of_frame'
   );
 });
+
+test('applyLiveEventToSlices and mergeLiveAttempts respect composite-key resets and bulk attempts_cleared', () => {
+  const oldCompleted = makeAttempt('att-stale-id', {
+    packageId: 'pkg-1',
+    studentId: 'stu-1',
+    studentNisn: '0105016658',
+    status: 'completed',
+    startedAt: '2026-11-29T08:00:00.000Z',
+    submittedAt: '2026-11-29T08:01:00.000Z',
+    updatedAt: '2026-11-29T08:01:00.000Z',
+  });
+
+  // Reset event matching by composite key (even when deletedAttemptId differs!)
+  const afterCompositeReset = applyLiveEventToSlices(
+    { violations: [], toiletRequests: [], attempts: [oldCompleted] },
+    {
+      eventId: 'evt-reset-key',
+      senderId: 'admin-tab',
+      sentAt: '2026-11-29T08:05:00.000Z',
+      kind: 'attempt_reset',
+      deletedAttemptId: 'att-different-id',
+      deletedAttemptKey: 'pkg-1::0105016658',
+    },
+    3
+  );
+  assert.equal(afterCompositeReset.changed, true);
+  assert.equal(afterCompositeReset.attempts.length, 0);
+
+  // Incoming stale attempt in snapshot must be dropped when deletedAttemptKeys is newer
+  const mergedWithResetKeys = mergeLiveAttempts(
+    [],
+    [oldCompleted],
+    3,
+    [],
+    { 'pkg-1::0105016658': '2026-11-29T08:05:00.000Z' }
+  );
+  assert.equal(mergedWithResetKeys.length, 0);
+
+  // Bulk attempts_cleared purges older attempts but preserves attempts created after clearedAt
+  const newerAttempt = makeAttempt('att-fresh', {
+    packageId: 'pkg-1',
+    studentId: 'stu-2',
+    studentNisn: '0105016659',
+    status: 'in_progress',
+    startedAt: '2026-11-29T08:20:00.000Z',
+    updatedAt: '2026-11-29T08:20:00.000Z',
+  });
+  const afterBulkClear = applyLiveEventToSlices(
+    { violations: [], toiletRequests: [], attempts: [oldCompleted, newerAttempt] },
+    {
+      eventId: 'evt-clear-all',
+      senderId: 'admin-tab',
+      sentAt: '2026-11-29T08:15:00.000Z',
+      kind: 'attempts_cleared',
+      clearedAt: '2026-11-29T08:15:00.000Z',
+    },
+    3
+  );
+  assert.equal(afterBulkClear.changed, true);
+  assert.equal(afterBulkClear.attempts.length, 1);
+  assert.equal(afterBulkClear.attempts[0].id, 'att-fresh');
+});
+
