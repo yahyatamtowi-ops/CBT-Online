@@ -17,7 +17,8 @@ export type LiveExamEventKind =
   | 'toilet_updated'
   | 'attempt_updated'
   | 'attempt_reset'
-  | 'attempts_cleared';
+  | 'attempts_cleared'
+  | 'cbt_content_updated';
 
 export interface LiveExamEvent {
   eventId: string;

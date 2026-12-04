@@ -282,3 +282,112 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+/* Mode Pro Moving Background Animations (GPU-composited transform & opacity) */
+@keyframes bgAuroraDriftA {
+  0% {
+    transform: translate3d(-6%, -4%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(8%, 6%, 0) scale(1.12);
+  }
+  100% {
+    transform: translate3d(-6%, -4%, 0) scale(1);
+  }
+}
+
+@keyframes bgAuroraDriftB {
+  0% {
+    transform: translate3d(7%, 5%, 0) scale(1.06);
+  }
+  50% {
+    transform: translate3d(-9%, -5%, 0) scale(0.95);
+  }
+  100% {
+    transform: translate3d(7%, 5%, 0) scale(1.06);
+  }
+}
+
+@keyframes bgGeoFloatA {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(26px, -22px, 0) rotate(180deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(360deg);
+  }
+}
+
+@keyframes bgGeoFloatB {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(-24px, 20px, 0) rotate(-180deg);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(-360deg);
+  }
+}
+
+@keyframes bgWaveSlideSlow {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes bgWaveSlideReverse {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.bg-anim-aurora-a {
+  animation: bgAuroraDriftA 22s ease-in-out infinite;
+  will-change: transform;
+}
+
+.bg-anim-aurora-b {
+  animation: bgAuroraDriftB 28s ease-in-out infinite;
+  will-change: transform;
+}
+
+.bg-anim-geo-a {
+  animation: bgGeoFloatA 32s linear infinite;
+  will-change: transform;
+}
+
+.bg-anim-geo-b {
+  animation: bgGeoFloatB 40s linear infinite;
+  will-change: transform;
+}
+
+.bg-anim-wave-a {
+  animation: bgWaveSlideSlow 24s linear infinite;
+  will-change: transform;
+}
+
+.bg-anim-wave-b {
+  animation: bgWaveSlideReverse 34s linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bg-anim-aurora-a,
+  .bg-anim-aurora-b,
+  .bg-anim-geo-a,
+  .bg-anim-geo-b,
+  .bg-anim-wave-a,
+  .bg-anim-wave-b {
+    animation: none !important;
+  }
+}
+
+

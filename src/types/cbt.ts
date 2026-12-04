@@ -38,10 +38,19 @@ export type ThemeFont =
   | 'lexend'
   | 'lora';
 
+export type BackgroundAnimationStyle =
+  | 'none'
+  | 'aurora'
+  | 'particles'
+  | 'geometric'
+  | 'waves'
+  | 'constellation';
+
 export interface ThemeConfig {
   mode: ThemeMode;
   accent: ThemeAccent;
   font?: ThemeFont;
+  backgroundAnimation?: BackgroundAnimationStyle;
 }
 
 export interface SuperAdminAccount {

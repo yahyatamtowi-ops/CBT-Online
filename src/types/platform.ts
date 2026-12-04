@@ -135,6 +135,13 @@ export interface PlatformSettings {
     | 'bricolage'
     | 'lexend'
     | 'lora';
+  platformBackgroundAnimation?:
+    | 'none'
+    | 'aurora'
+    | 'particles'
+    | 'geometric'
+    | 'waves'
+    | 'constellation';
 }
 
 export interface PlatformAuditEntry {
@@ -150,6 +157,7 @@ export interface PlatformAuditEntry {
 export interface PlatformPublicStatus {
   superAdminConfigured: boolean;
   superAdminEnvManaged: boolean;
+  superAdminGoogleAuthEnabled?: boolean;
   settings: PlatformSettings;
   stats: {
     totalSchools: number;
@@ -186,6 +194,10 @@ export interface SuperAdminOverviewPayload {
     username: string;
     displayName: string;
     envManaged: boolean;
+    email?: string;
+    photoUrl?: string | null;
+    authProvider?: 'google' | 'password';
+    authorizedGoogleEmails?: string[];
   };
   settings: PlatformSettings;
   schools: ManagedSchoolRecord[];
@@ -244,6 +256,9 @@ export interface SuperAdminAuthSession {
   role: 'super_admin';
   username: string;
   displayName: string;
+  email?: string;
+  photoUrl?: string | null;
+  authProvider?: 'google' | 'password';
   token: string;
 }
 

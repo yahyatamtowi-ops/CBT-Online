@@ -48,6 +48,11 @@ import {
   sanitizeExamPackage,
   seededShuffle,
   shouldApplyRemotePull,
+  classMatchesTarget,
+  getQuestionsForPackage,
+  mergeSchoolCBTDatabases,
+  normalizeClassLabel,
+  normalizePackageId,
   shouldRefreshExpiredZeroAnswerAttempt,
   validateAppsScriptUrl,
   validateEssayQuestionLimit,
@@ -2199,6 +2204,73 @@ test('isCorruptedPrematureTimeoutAttempt filters impossible 5-10s timeout artifa
     false
   );
 });
+
+test('0-soal regression: normalized class labels, packageId trimming, and non-destructive school DB merge', () => {
+  assert.equal(normalizeClassLabel('  x-ipa-1  '), 'X-IPA-1');
+  assert.equal(normalizeClassLabel('X   IPA   1'), 'X IPA 1');
+  assert.equal(classMatchesTarget('x-ipa-1', [' X-IPA-1 ', 'XI-IPA-1']), true);
+  assert.equal(classMatchesTarget('XII-IPS-1', ['X-IPA-1']), false);
+  assert.equal(normalizePackageId(' pkg-1 '), 'pkg-1');
+
+  const mixedQuestions: Question[] = [
+    { ...sampleQuestions[0], id: 'q-trim-1', packageId: ' pkg-1 ' },
+    { ...sampleQuestions[1], id: 'q-trim-2', packageId: 'pkg-1' },
+    { ...sampleQuestions[2], id: 'q-other', packageId: 'pkg-2' },
+  ];
+  assert.equal(getQuestionsForPackage(mixedQuestions, 'pkg-1').length, 2);
+  assert.equal(getQuestionsForPackage(mixedQuestions, ' pkg-1 ').length, 2);
+
+  const localDb = createInitialSeedDatabase();
+  const remoteDb = createInitialSeedDatabase();
+  const teacherPkg: ExamPackage = {
+    id: 'pkg-teacher-new',
+    teacherId: remoteDb.teachers[0].id,
+    title: 'UH Biologi Bab 2',
+    subject: 'Biologi',
+    targetClasses: ['x-ipa-1'],
+    category: 'Ulangan Resmi',
+    durationMinutes: 45,
+    minSubmitMinutes: 10,
+    kkm: 75,
+    token: 'BIO2026',
+    shuffleQuestions: false,
+    shuffleOptions: false,
+    isPublished: true,
+    createdAt: '2026-12-04T00:00:00.000Z',
+  };
+  remoteDb.packages = [...remoteDb.packages, teacherPkg];
+  remoteDb.questions = [
+    ...remoteDb.questions,
+    { ...sampleQuestions[0], id: 'q-bio-1', packageId: 'pkg-teacher-new' },
+    { ...sampleQuestions[1], id: 'q-bio-2', packageId: 'pkg-teacher-new' },
+  ];
+
+  const merged = mergeSchoolCBTDatabases(localDb, remoteDb);
+  assert.equal(getQuestionsForPackage(merged.questions, 'pkg-teacher-new').length, 2);
+
+  const lookup = lookupStudentAvailableTokens({
+    nisn: localDb.students[0].nisn,
+    students: [{ ...localDb.students[0], className: 'X-IPA-1' }],
+    packages: merged.packages,
+    schedule: {
+      tokenReleaseMode: 'manual',
+      tokensReleased: true,
+      enforceTimeWindow: false,
+      accessStartTime: '07:00',
+      accessEndTime: '22:00',
+      autoReleaseDateTime: '07:00',
+      emergencyForceFinishedAt: null,
+    },
+  });
+  assert.equal(lookup.status, 'ready');
+  if (lookup.status === 'ready') {
+    assert.equal(
+      lookup.packages.some((p) => p.id === 'pkg-teacher-new'),
+      true
+    );
+  }
+});
+
 
 
 

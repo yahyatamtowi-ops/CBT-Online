@@ -5,6 +5,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, Clock, GraduationCap, XCircle } from 'lucide-react';
+import { AnimatedAppBackground } from './components/AnimatedAppBackground';
 import { LandingPortal } from './components/LandingPortal';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { OpeningSplash } from './components/OpeningSplash';
@@ -23,10 +24,32 @@ import type { PublicSchoolInfo } from './types/platform';
 import { canSchoolAccessExamPortal } from './utils/multiSchool';
 import { registerExamServiceWorker } from './utils/offlineExamCache';
 
+const INTRO_SEEN_PLATFORM_KEY = 'cerdasexam_intro_seen_platform_v1';
+const INTRO_SEEN_SUPER_ADMIN_KEY = 'cerdasexam_intro_seen_super_admin_v1';
+
 function shouldSkipIntro(): boolean {
   if (typeof window === 'undefined') return false;
   const params = new URLSearchParams(window.location.search);
   return params.get('autostart') === '1';
+}
+
+function hasSeenSessionIntro(storageKey: string): boolean {
+  if (typeof window === 'undefined') return true;
+  if (shouldSkipIntro()) return true;
+  try {
+    return window.sessionStorage.getItem(storageKey) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markSessionIntroSeen(storageKey: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(storageKey, '1');
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function SchoolAdminShell() {
@@ -76,6 +99,7 @@ function SchoolExamPortalRouter({
       <OfflineStatusBanner />
       {showSplash && (
         <OpeningSplash
+          variant="school"
           logoUrl={db.school.logoUrl}
           schoolName={db.school.schoolName}
           onComplete={handleSplashComplete}
@@ -221,6 +245,65 @@ function SchoolPortalGate({
   );
 }
 
+function SuperAdminLoginWithOpening() {
+  const { publicStatus } = usePlatform();
+  const [showSplash, setShowSplash] = useState<boolean>(
+    () => !hasSeenSessionIntro(INTRO_SEEN_SUPER_ADMIN_KEY)
+  );
+
+  const handleComplete = useCallback(() => {
+    markSessionIntroSeen(INTRO_SEEN_SUPER_ADMIN_KEY);
+    setShowSplash(false);
+  }, []);
+
+  return (
+    <>
+      <SuperAdminLogin />
+      {showSplash && (
+        <OpeningSplash
+          variant="super_admin"
+          title={publicStatus?.settings.platformName || 'CerdasExam CBT'}
+          subtitle="Kendali Pusat Multi-Sekolah · Login Akun Google"
+          onComplete={handleComplete}
+        />
+      )}
+    </>
+  );
+}
+
+function PlatformGatewayWithOpening({
+  initialTab,
+}: {
+  initialTab: 'login' | 'register' | 'status';
+}) {
+  const { publicStatus } = usePlatform();
+  const [showSplash, setShowSplash] = useState<boolean>(
+    () => !hasSeenSessionIntro(INTRO_SEEN_PLATFORM_KEY)
+  );
+
+  const handleComplete = useCallback(() => {
+    markSessionIntroSeen(INTRO_SEEN_PLATFORM_KEY);
+    setShowSplash(false);
+  }, []);
+
+  return (
+    <>
+      <PlatformGateway initialTab={initialTab} />
+      {showSplash && (
+        <OpeningSplash
+          variant="platform"
+          title={publicStatus?.settings.platformName || 'CerdasExam CBT'}
+          subtitle={
+            publicStatus?.settings.tagline ||
+            'Platform Ujian Berbasis Komputer Multi-Sekolah Terpadu'
+          }
+          onComplete={handleComplete}
+        />
+      )}
+    </>
+  );
+}
+
 function MultiSchoolRouter() {
   const {
     route,
@@ -234,7 +317,7 @@ function MultiSchoolRouter() {
 
   // 1. Dedicated Super Admin Pusat route (/super-admin)
   if (route.kind === 'super_admin') {
-    return superAdminSession ? <SuperAdminPortal /> : <SuperAdminLogin />;
+    return superAdminSession ? <SuperAdminPortal /> : <SuperAdminLoginWithOpening />;
   }
 
   // 2. Dedicated School Exam Portal route for Students, Teachers, and Proctors (/sekolah/:slug)
@@ -274,7 +357,7 @@ function MultiSchoolRouter() {
           : 'login'
       : 'login';
 
-  return <PlatformGateway initialTab={gatewayInitialTab} />;
+  return <PlatformGatewayWithOpening initialTab={gatewayInitialTab} />;
 }
 
 export default function App() {
@@ -285,6 +368,7 @@ export default function App() {
   return (
     <FirestoreErrorBoundary>
       <PlatformProvider>
+        <AnimatedAppBackground />
         <MultiSchoolRouter />
       </PlatformProvider>
     </FirestoreErrorBoundary>

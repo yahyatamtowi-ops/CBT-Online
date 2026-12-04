@@ -1,4 +1,5 @@
 import { PlatformRegistryStore, type VerifiedBearerSession } from '../../src/utils/platformStore.ts';
+import { verifySuperAdminGoogleIdToken } from '../../src/utils/googleIdTokenVerifier.ts';
 
 const store = new PlatformRegistryStore({
   dataFilePath: '/tmp/cerdasexam-platform-registry.json',
@@ -140,7 +141,35 @@ export default async function handler(req: Request): Promise<Response> {
         token: result.session.token,
         username: result.session.username,
         displayName: result.session.displayName,
+        authProvider: 'password',
         envManaged: status.superAdminEnvManaged,
+      },
+    });
+  }
+
+  if (method === 'POST' && subpath === '/super-admin/google-login') {
+    const body = await readJsonBody(req);
+    const idToken = typeof body.idToken === 'string' ? body.idToken : '';
+    const verified = await verifySuperAdminGoogleIdToken(idToken);
+    if (!verified.ok) {
+      return jsonResponse({ ok: false, error: verified.error }, verified.status);
+    }
+    const result = store.loginSuperAdminWithGoogle({
+      email: verified.identity.email,
+      displayName: verified.identity.displayName,
+      photoUrl: verified.identity.photoUrl,
+    });
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    return jsonResponse({
+      ok: true,
+      session: {
+        token: result.session.token,
+        username: result.session.username,
+        displayName: result.session.displayName,
+        email: result.session.email,
+        photoUrl: result.session.photoUrl,
+        authProvider: 'google',
+        envManaged: false,
       },
     });
   }
@@ -212,7 +241,7 @@ export default async function handler(req: Request): Promise<Response> {
   if (method === 'GET' && subpath === '/admin/overview') {
     const session = requireSuperAdmin(req);
     if (session instanceof Response) return session;
-    return jsonResponse({ ok: true, overview: store.getSuperAdminOverview() });
+    return jsonResponse({ ok: true, overview: store.getSuperAdminOverview(session) });
   }
 
   if (method === 'GET' && subpath === '/admin/backup') {

@@ -64,13 +64,16 @@ import {
   evaluateViolationEscalation,
   findStudentPackageAttempt,
   getAttemptCompositeKey,
+  getQuestionsForPackage,
   isAttemptSupersededByReset,
   isAttemptViolationLocked,
   isCorruptedPrematureTimeoutAttempt,
   mergeAttemptAnswers,
   mergeAttemptResetMaps,
   mergeExamAttempts,
+  mergeSchoolCBTDatabases,
   normalizeExamAttempt,
+  normalizePackageId,
   parseBulkClassNames,
   resolveEffectiveAttemptStatus,
   sanitizeExamPackage,
@@ -83,6 +86,7 @@ import {
   type CollectiveQuestionPatch,
   type WeightDistributionMode,
 } from '../utils/cbtLogic';
+import { getIDBItem, setIDBItem } from '../utils/idbStorage';
 import {
   clearOfflineSyncQueue,
   readOfflineSyncQueue,
@@ -254,6 +258,8 @@ function writeUnpushedFlag(val: boolean, unpushedKey = UNPUSHED_STORAGE_KEY): vo
 }
 
 function persistDbToLocalStorage(next: CBTDatabase, dbKey = DB_STORAGE_KEY): boolean {
+  // Always mirror asynchronously to IndexedDB so large question banks with images never vanish on localStorage quota
+  void setIDBItem(dbKey, next);
   try {
     localStorage.setItem(dbKey, JSON.stringify(next));
     return true;
@@ -352,6 +358,7 @@ interface CBTContextValue {
     configOverride?: SpreadsheetSyncConfig,
     options?: { manual?: boolean }
   ) => Promise<{ ok: boolean; message: string }>;
+  refreshSchoolDataFromServer: () => Promise<boolean>;
   // Teacher & Admin: Packages, Schedules & Questions
   upsertExamPackage: (pkg: Omit<ExamPackage, 'id' | 'createdAt'> & { id?: string }) => string;
   importExamSchedulesBatch: (
@@ -441,9 +448,16 @@ function normalizeDB(
     proctors: Array.isArray(parsed.proctors) ? parsed.proctors : [],
     students: Array.isArray(parsed.students) ? parsed.students : [],
     packages: Array.isArray(parsed.packages)
-      ? parsed.packages.map((p) => sanitizeExamPackage(p))
+      ? parsed.packages.map((p) =>
+          sanitizeExamPackage({ ...p, id: normalizePackageId(p.id) || p.id })
+        )
       : [],
-    questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+    questions: Array.isArray(parsed.questions)
+      ? parsed.questions.map((q) => ({
+          ...q,
+          packageId: normalizePackageId(q.packageId),
+        }))
+      : [],
     attemptResetMap: mergeAttemptResetMaps(parsed.attemptResetMap),
     attempts: Array.isArray(parsed.attempts)
       ? parsed.attempts
@@ -713,11 +727,11 @@ export function CBTProvider({
     []
   );
 
-  // Sync global theme accent, font family, and light/dark mode onto <html> (strictly enforcing Default in Mode Reguler)
+  // Sync global theme accent, font family, background animation, and light/dark mode onto <html> (strictly enforcing Default in Mode Reguler)
   useEffect(() => {
     const effective = resolveEffectiveTheme(db.theme, isProActive);
     applyThemeAndFontToDocument(effective);
-  }, [db.theme.accent, db.theme.mode, db.theme.font, isProActive]);
+  }, [db.theme.accent, db.theme.mode, db.theme.font, db.theme.backgroundAnimation, isProActive]);
 
   // Live expiration watcher: flips isProActive automatically the moment proExpiresAt passes
   useEffect(() => {
@@ -737,10 +751,149 @@ export function CBTProvider({
     return () => window.clearTimeout(timer);
   }, [school?.proStatus, school?.proExpiresAt, proClockMs]);
 
+  const serverLastUpdatedAtRef = useRef<number>(0);
+  const serverHydrationPromiseRef = useRef<Promise<boolean> | null>(null);
+  const serverPushTimerRef = useRef<number | null>(null);
+  const serverForceNextPushRef = useRef<boolean>(false);
+
+  const pushSchoolDataToServer = useCallback(
+    async (snapshotDb: CBTDatabase, forceOverwrite = false) => {
+      try {
+        const resp = await fetch(
+          `/api/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              data: snapshotDb,
+              forceOverwrite,
+              clientUpdatedAt: Date.now(),
+            }),
+          }
+        );
+        const ct = resp.headers.get('content-type') || '';
+        if (resp.ok && ct.includes('application/json')) {
+          const json = (await resp.json()) as { ok?: boolean; updatedAt?: number };
+          if (json.ok && typeof json.updatedAt === 'number') {
+            serverLastUpdatedAtRef.current = Math.max(
+              serverLastUpdatedAtRef.current,
+              json.updatedAt
+            );
+            emitLiveEvent({ kind: 'cbt_content_updated' });
+          }
+        }
+      } catch {
+        // Offline or static-only mode; localStorage & IndexedDB remain authoritative locally
+      }
+    },
+    [emitLiveEvent, tenantSchoolId]
+  );
+
+  const refreshSchoolDataFromServer = useCallback(async (): Promise<boolean> => {
+    try {
+      const resp = await fetch(
+        `/api/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        }
+      );
+      const ct = resp.headers.get('content-type') || '';
+      if (!resp.ok || !ct.includes('application/json')) return false;
+      const json = (await resp.json()) as {
+        ok?: boolean;
+        found?: boolean;
+        snapshot?: {
+          updatedAt?: number;
+          data?: Partial<CBTDatabase>;
+        } | null;
+      };
+      if (!json.ok || !json.found || !json.snapshot?.data) {
+        return false;
+      }
+      const remoteUpdatedAt = Number(json.snapshot.updatedAt) || 0;
+      if (
+        remoteUpdatedAt > 0 &&
+        remoteUpdatedAt <= serverLastUpdatedAtRef.current
+      ) {
+        return false;
+      }
+      const normalizedRemote = normalizeDB(
+        json.snapshot.data,
+        buildTenantSeed(school, externalAdminSession),
+        tenantKeys.answersBackupKey
+      );
+      serverLastUpdatedAtRef.current = Math.max(
+        serverLastUpdatedAtRef.current,
+        remoteUpdatedAt
+      );
+      const prev = dbRef.current;
+      const merged = mergeSchoolCBTDatabases(prev, normalizedRemote);
+      dbRef.current = merged;
+      persistDbToLocalStorage(merged, tenantKeys.dbKey);
+      setDb(merged);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [externalAdminSession, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
+
+  // Hydrate from IndexedDB (if localStorage missed large question banks) AND from server /api/school-cbt/:schoolId
+  useEffect(() => {
+    let cancelled = false;
+    // Start server snapshot fetch immediately so it doesn't wait behind IndexedDB
+    const serverPromise = refreshSchoolDataFromServer();
+    serverHydrationPromiseRef.current = serverPromise;
+
+    const hydrateIdb = async () => {
+      try {
+        const idbDb = await getIDBItem<Partial<CBTDatabase>>(tenantKeys.dbKey);
+        if (!cancelled && idbDb && typeof idbDb === 'object' && idbDb.school) {
+          const idbQs = Array.isArray(idbDb.questions) ? idbDb.questions.length : 0;
+          const localQs = dbRef.current.questions.length;
+          if (idbQs > localQs) {
+            const normalized = normalizeDB(
+              idbDb,
+              buildTenantSeed(school, externalAdminSession),
+              tenantKeys.answersBackupKey
+            );
+            const merged = mergeSchoolCBTDatabases(dbRef.current, normalized);
+            dbRef.current = merged;
+            persistDbToLocalStorage(merged, tenantKeys.dbKey);
+            setDb(merged);
+          }
+        }
+      } catch {
+        // ignore IDB errors
+      }
+    };
+    void hydrateIdb();
+    void serverPromise;
+
+    const onWindowFocus = () => {
+      void refreshSchoolDataFromServer();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onWindowFocus);
+      if (serverPushTimerRef.current !== null) {
+        window.clearTimeout(serverPushTimerRef.current);
+      }
+    };
+  }, [
+    externalAdminSession,
+    refreshSchoolDataFromServer,
+    school,
+    tenantKeys.answersBackupKey,
+    tenantKeys.dbKey,
+  ]);
+
   const commitDb = useCallback(
     (
       updater: (prev: CBTDatabase) => CBTDatabase,
-      options?: { triggerAutoSync?: boolean }
+      options?: { triggerAutoSync?: boolean; forceServerOverwrite?: boolean }
     ) => {
       const prev = dbRef.current;
       const next = updater(prev);
@@ -755,9 +908,23 @@ export function CBTProvider({
         hasUnpushedChangesRef.current = true;
         writeUnpushedFlag(true, tenantKeys.unpushedKey);
         setMutationVersion(mutationVersionRef.current);
+
+        // Schedule debounced push to tenant server store so all student devices get teacher updates automatically
+        if (options?.forceServerOverwrite) {
+          serverForceNextPushRef.current = true;
+        }
+        if (serverPushTimerRef.current !== null) {
+          window.clearTimeout(serverPushTimerRef.current);
+        }
+        serverPushTimerRef.current = window.setTimeout(() => {
+          serverPushTimerRef.current = null;
+          const force = serverForceNextPushRef.current;
+          serverForceNextPushRef.current = false;
+          void pushSchoolDataToServer(dbRef.current, force);
+        }, 320);
       }
     },
-    [tenantKeys.dbKey, tenantKeys.unpushedKey]
+    [pushSchoolDataToServer, tenantKeys.dbKey, tenantKeys.unpushedKey]
   );
 
   // Automatic rollback: whenever Mode Pro is inactive or expired, revert all Pro-only settings back to Mode Reguler defaults
@@ -838,6 +1005,10 @@ export function CBTProvider({
     const unsubLive = subscribeToLiveExamEvents({
       schoolId: tenantSchoolId,
       onEvent: (event) => {
+        if (event.kind === 'cbt_content_updated') {
+          void refreshSchoolDataFromServer();
+          return;
+        }
         commitDb(
           (prev) => {
             const merged = applyLiveEventToSlices(
@@ -2353,10 +2524,11 @@ export function CBTProvider({
 
   const upsertExamPackage = useCallback(
     (pkg: Omit<ExamPackage, 'id' | 'createdAt'> & { id?: string }) => {
-      const id = pkg.id || `pkg-${Date.now()}`;
+      const candidateId = normalizePackageId(pkg.id) || `pkg-${Date.now()}`;
+      let savedId = '';
       commitDb((prev) => {
-        const exists = prev.packages.some((p) => p.id === id);
-        const existing = prev.packages.find((p) => p.id === id);
+        const exists = prev.packages.some((p) => p.id === candidateId);
+        const existing = prev.packages.find((p) => p.id === candidateId);
         if (!exists) {
           const schedCheck = checkTeacherScheduleAllowed({
             isPro: isProActive,
@@ -2368,10 +2540,11 @@ export function CBTProvider({
             return prev;
           }
         }
+        savedId = candidateId;
         const now = new Date().toISOString();
         const nextPkg: ExamPackage = {
           ...pkg,
-          id,
+          id: candidateId,
           token: pkg.token.trim().toUpperCase(),
           allowIndependentAccess:
             pkg.allowIndependentAccess !== undefined
@@ -2383,7 +2556,7 @@ export function CBTProvider({
           createdAt: existing?.createdAt || now,
         };
         const packages = exists
-          ? prev.packages.map((p) => (p.id === id ? nextPkg : p))
+          ? prev.packages.map((p) => (p.id === candidateId ? nextPkg : p))
           : [nextPkg, ...prev.packages];
         return {
           ...prev,
@@ -2400,7 +2573,7 @@ export function CBTProvider({
           ].slice(0, 200),
         };
       });
-      return id;
+      return savedId;
     },
     [commitDb, isProActive, session]
   );
@@ -2584,7 +2757,11 @@ export function CBTProvider({
       commitDb((prev) => {
         const id = q.id || `q-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
         const exists = prev.questions.some((item) => item.id === id);
-        const nextQ: Question = { ...q, id };
+        const nextQ: Question = {
+          ...q,
+          id,
+          packageId: normalizePackageId(q.packageId),
+        };
         let questions = exists
           ? prev.questions.map((item) => (item.id === id ? nextQ : item))
           : [...prev.questions, nextQ];
@@ -3057,16 +3234,66 @@ export function CBTProvider({
           return { ok: true, message: skipMsg };
         }
 
+        if (!isManual && serverHydrationPromiseRef.current) {
+          await serverHydrationPromiseRef.current.catch(() => false);
+        }
+
+        const explicitRemoteTs =
+          typeof data.updatedAt === 'string' && data.updatedAt.trim()
+            ? Date.parse(data.updatedAt)
+            : NaN;
         const syncedAt = data.updatedAt || new Date().toISOString();
-        const normalized = normalizeDB(data.database);
+        if (
+          !isManual &&
+          serverLastUpdatedAtRef.current > 0 &&
+          (!Number.isFinite(explicitRemoteTs) || serverLastUpdatedAtRef.current >= explicitRemoteTs)
+        ) {
+          const skipServerMsg =
+            'Data server sekolah lebih baru dari salinan Spreadsheet; data terbaru dipertahankan.';
+          setSyncRuntime({ status: 'synced', message: skipServerMsg });
+          return { ok: true, message: skipServerMsg };
+        }
+
+        const normalized = normalizeDB(
+          data.database,
+          buildTenantSeed(school, externalAdminSession),
+          tenantKeys.answersBackupKey
+        );
         commitDb(
           (prev) => {
             const mergedResetMap = mergeAttemptResetMaps(
               prev.attemptResetMap,
               normalized.attemptResetMap
             );
+            // Non-destructive per-package question safeguard on background pull:
+            // if a remote package arrives with 0 questions while local already has questions
+            // for that exact packageId, keep those local questions so students never see 0 soal.
+            let preservedQuestions = normalized.questions;
+            if (!isManual && prev.questions.length > 0) {
+              const normalizedPkgIds = new Set(
+                normalized.packages.map((p) => normalizePackageId(p.id))
+              );
+              const extraFromPrev: Question[] = [];
+              for (const pkgId of normalizedPkgIds) {
+                const remoteCount = normalized.questions.filter(
+                  (q) => normalizePackageId(q.packageId) === pkgId
+                ).length;
+                if (remoteCount === 0) {
+                  const localForPkg = prev.questions.filter(
+                    (q) => normalizePackageId(q.packageId) === pkgId
+                  );
+                  if (localForPkg.length > 0) {
+                    extraFromPrev.push(...localForPkg);
+                  }
+                }
+              }
+              if (extraFromPrev.length > 0) {
+                preservedQuestions = [...normalized.questions, ...extraFromPrev];
+              }
+            }
             return {
               ...normalized,
+              questions: preservedQuestions,
               attemptResetMap: mergedResetMap,
               attempts: isManual
                 ? normalized.attempts.filter(
@@ -3603,16 +3830,20 @@ export function CBTProvider({
 
   const bulkAddQuestions = useCallback(
     (questions: Question[]) => {
+      const normalizedQuestions = questions.map((q) => ({
+        ...q,
+        packageId: normalizePackageId(q.packageId),
+      }));
       commitDb((prev) => ({
         ...prev,
-        questions: [...prev.questions, ...questions],
+        questions: [...prev.questions, ...normalizedQuestions],
         auditLogs: [
           makeAudit(
             'teacher',
             session?.name || 'Guru',
             'Import Soal Massal',
             'exam',
-            `Menambahkan ${questions.length} butir soal ke bank soal.`
+            `Menambahkan ${normalizedQuestions.length} butir soal ke bank soal.`
           ),
           ...prev.auditLogs,
         ].slice(0, 200),
@@ -3931,6 +4162,25 @@ export function CBTProvider({
       if (!student || !rawPkg) return null;
       const pkg = sanitizeExamPackage(rawPkg);
 
+      const pkgQuestions = getQuestionsForPackage(latest.questions, packageId);
+      const seed = `${student.nisn}-${pkg.id}`;
+      const orderedQuestions = pkg.shuffleQuestions
+        ? seededShuffle(pkgQuestions, seed)
+        : pkgQuestions;
+
+      const buildOptionOrders = (qs: Question[]): Record<string, string[]> => {
+        const orders: Record<string, string[]> = {};
+        qs.forEach((q) => {
+          if (q.options && q.options.length > 0) {
+            const ids = q.options.map((o) => o.id);
+            orders[q.id] = pkg.shuffleOptions
+              ? seededShuffle(ids, `${seed}-${q.id}`)
+              : ids;
+          }
+        });
+        return orders;
+      };
+
       const existing = findStudentPackageAttempt(
         latest.attempts,
         student,
@@ -3938,16 +4188,36 @@ export function CBTProvider({
         latest.security.maxViolationTolerance
       );
       if (existing) {
+        const needsQuestionOrderRepair =
+          existing.status === 'in_progress' &&
+          (!Array.isArray(existing.questionOrder) || existing.questionOrder.length === 0) &&
+          orderedQuestions.length > 0;
+        const needsTimerRefresh = shouldRefreshExpiredZeroAnswerAttempt(
+          existing,
+          pkg.durationMinutes,
+          Date.now()
+        );
         // Protect students resuming an abandoned 0-answer in_progress attempt whose old startedAt expired
-        // or became corrupted so they are never auto-submitted on entry before answering anything.
-        if (shouldRefreshExpiredZeroAnswerAttempt(existing, pkg.durationMinutes, Date.now())) {
+        // or whose questionOrder was empty before teacher added questions.
+        if (needsTimerRefresh || needsQuestionOrderRepair) {
           const freshIso = new Date().toISOString();
+          const normExisting = normalizeExamAttempt(existing);
           const refreshed: ExamAttempt = {
-            ...normalizeExamAttempt(existing),
-            startedAt: freshIso,
+            ...normExisting,
+            ...(needsTimerRefresh
+              ? {
+                  startedAt: freshIso,
+                  extraMinutes: 0,
+                  autoSubmittedByTimeout: undefined,
+                }
+              : {}),
+            ...(needsQuestionOrderRepair
+              ? {
+                  questionOrder: orderedQuestions.map((q) => q.id),
+                  optionOrders: buildOptionOrders(orderedQuestions),
+                }
+              : {}),
             updatedAt: freshIso,
-            extraMinutes: 0,
-            autoSubmittedByTimeout: undefined,
           };
           commitDb((prev) => ({
             ...prev,
@@ -3962,21 +4232,7 @@ export function CBTProvider({
         return existing;
       }
 
-      const pkgQuestions = latest.questions.filter((q) => q.packageId === packageId);
-      const seed = `${student.nisn}-${pkg.id}`;
-      const orderedQuestions = pkg.shuffleQuestions
-        ? seededShuffle(pkgQuestions, seed)
-        : pkgQuestions;
-
-      const optionOrders: Record<string, string[]> = {};
-      orderedQuestions.forEach((q) => {
-        if (q.options && q.options.length > 0) {
-          const ids = q.options.map((o) => o.id);
-          optionOrders[q.id] = pkg.shuffleOptions
-            ? seededShuffle(ids, `${seed}-${q.id}`)
-            : ids;
-        }
-      });
+      const optionOrders = buildOptionOrders(orderedQuestions);
 
       const nowIso = new Date().toISOString();
       const newAttempt: ExamAttempt = {
@@ -4559,6 +4815,7 @@ export function CBTProvider({
         testSpreadsheetConnection,
         pushDatabaseToSpreadsheet,
         pullDatabaseFromSpreadsheet,
+        refreshSchoolDataFromServer,
         upsertExamPackage,
         importExamSchedulesBatch,
         togglePackagePublished,

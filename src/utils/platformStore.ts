@@ -27,15 +27,18 @@ import {
   validateSchoolRegistrationInput,
 } from './multiSchool.ts';
 import {
+  DEFAULT_BACKGROUND_ANIMATION,
   DEFAULT_THEME_ACCENT,
   DEFAULT_THEME_FONT,
   DEFAULT_THEME_MODE,
+  isValidBackgroundAnimation,
   isValidThemeAccent,
   isValidThemeFont,
   isValidThemeMode,
   REGULAR_LIMITS,
   validateQrisImageDataUrl,
 } from './proEntitlements.ts';
+import { getAuthorizedSuperAdminEmails } from './googleIdTokenVerifier.ts';
 
 const DEFAULT_SCHOOL_LOGO = '/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png';
 
@@ -64,6 +67,9 @@ export interface VerifiedBearerSession {
   role: 'super_admin' | 'school_admin';
   username: string;
   displayName: string;
+  email?: string;
+  photoUrl?: string;
+  authProvider?: 'google' | 'password';
   schoolId?: string;
   schoolSlug?: string;
   expiresAt: number;
@@ -171,6 +177,7 @@ function createInitialRegistry(): PlatformRegistryFile {
       platformThemeMode: DEFAULT_THEME_MODE,
       platformThemeAccent: DEFAULT_THEME_ACCENT,
       platformFontFamily: DEFAULT_THEME_FONT,
+      platformBackgroundAnimation: DEFAULT_BACKGROUND_ANIMATION,
     },
     schools: [
       {
@@ -389,7 +396,12 @@ export class PlatformRegistryStore {
     return {
       superAdminConfigured: Boolean(envCfg || this.data.superAdmin),
       superAdminEnvManaged: Boolean(envCfg),
-      settings: { ...this.data.settings },
+      superAdminGoogleAuthEnabled: true,
+      settings: {
+        ...this.data.settings,
+        platformBackgroundAnimation:
+          this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
+      },
       stats: {
         totalSchools: this.data.schools.length,
         approvedSchools,
@@ -539,6 +551,44 @@ export class PlatformRegistryStore {
       role: 'super_admin',
       username: stored.username,
       displayName: stored.displayName,
+      authProvider: 'password',
+    });
+    return { ok: true, session };
+  }
+
+  public loginSuperAdminWithGoogle(payload: {
+    email: string;
+    displayName?: string;
+    photoUrl?: string;
+  }):
+    | { ok: true; session: VerifiedBearerSession }
+    | { ok: false; status: number; error: string } {
+    const normalizedEmail = String(payload.email || '').trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      return { ok: false, status: 400, error: 'Email Akun Google tidak valid.' };
+    }
+    const displayName =
+      String(payload.displayName || '').trim().slice(0, 120) || 'Super Admin Pusat';
+    const photoUrl =
+      typeof payload.photoUrl === 'string' && /^https:\/\//i.test(payload.photoUrl.trim())
+        ? payload.photoUrl.trim().slice(0, 500)
+        : undefined;
+
+    this.addAudit(
+      'super_admin',
+      displayName,
+      'Login Super Admin Pusat (Akun Google)',
+      `Super Admin masuk ke Konsol Pusat menggunakan Akun Google terverifikasi (${normalizedEmail}).`
+    );
+    this.persist();
+
+    const session = this.issueSession({
+      role: 'super_admin',
+      username: normalizedEmail,
+      displayName,
+      email: normalizedEmail,
+      photoUrl,
+      authProvider: 'google',
     });
     return { ok: true, session };
   }
@@ -713,7 +763,7 @@ export class PlatformRegistryStore {
     };
   }
 
-  public getSuperAdminOverview(): SuperAdminOverviewPayload {
+  public getSuperAdminOverview(activeSession?: VerifiedBearerSession): SuperAdminOverviewPayload {
     this.reconcileExpiredProSubscriptions();
     const envCfg = this.getEnvSuperAdmin();
     const approvedSchools = this.data.schools.filter((s) => s.status === 'approved');
@@ -725,11 +775,27 @@ export class PlatformRegistryStore {
 
     return {
       superAdmin: {
-        username: envCfg?.username || this.data.superAdmin?.username || 'superadmin',
-        displayName: envCfg?.displayName || this.data.superAdmin?.displayName || 'Super Admin Pusat',
+        username:
+          activeSession?.username ||
+          envCfg?.username ||
+          this.data.superAdmin?.username ||
+          'superadmin',
+        displayName:
+          activeSession?.displayName ||
+          envCfg?.displayName ||
+          this.data.superAdmin?.displayName ||
+          'Super Admin Pusat',
+        email: activeSession?.email,
+        photoUrl: activeSession?.photoUrl,
+        authProvider: activeSession?.authProvider || 'google',
+        authorizedGoogleEmails: getAuthorizedSuperAdminEmails(),
         envManaged: Boolean(envCfg),
       },
-      settings: { ...this.data.settings },
+      settings: {
+        ...this.data.settings,
+        platformBackgroundAnimation:
+          this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
+      },
       schools: this.data.schools.map(toManagedSchoolRecord),
       proRequests: this.data.proRequests,
       auditLogs: this.data.auditLogs,
@@ -1275,13 +1341,16 @@ export class PlatformRegistryStore {
       platformFontFamily: isValidThemeFont(patch.platformFontFamily)
         ? patch.platformFontFamily
         : this.data.settings.platformFontFamily || DEFAULT_THEME_FONT,
+      platformBackgroundAnimation: isValidBackgroundAnimation(patch.platformBackgroundAnimation)
+        ? patch.platformBackgroundAnimation
+        : this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
     };
     this.data.settings = next;
     this.addAudit(
       'super_admin',
       actorName,
       'Perbarui Pengaturan Pusat Platform',
-      `Pendaftaran mandiri: ${next.allowSelfRegistration ? 'Dibuka' : 'Ditutup'} · Tema: ${next.platformThemeAccent}/${next.platformThemeMode} · Font: ${next.platformFontFamily}.`
+      `Pendaftaran mandiri: ${next.allowSelfRegistration ? 'Dibuka' : 'Ditutup'} · Tema: ${next.platformThemeAccent}/${next.platformThemeMode} · Font: ${next.platformFontFamily} · Animasi Latar: ${next.platformBackgroundAnimation}.`
     );
     this.persist();
     return { ok: true, settings: { ...next } };

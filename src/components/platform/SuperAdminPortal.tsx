@@ -37,7 +37,12 @@ import {
 } from 'lucide-react';
 import { CBTProvider } from '../../context/CBTContext';
 import { usePlatform } from '../../context/PlatformContext';
-import type { ThemeAccent, ThemeFont, ThemeMode } from '../../types/cbt';
+import type {
+  BackgroundAnimationStyle,
+  ThemeAccent,
+  ThemeFont,
+  ThemeMode,
+} from '../../types/cbt';
 import type {
   ManagedSchoolRecord,
   PlatformSettings,
@@ -57,6 +62,7 @@ import {
   formatIdr,
 } from '../../utils/multiSchool';
 import {
+  DEFAULT_BACKGROUND_ANIMATION,
   DEFAULT_THEME_ACCENT,
   DEFAULT_THEME_FONT,
   DEFAULT_THEME_MODE,
@@ -564,8 +570,18 @@ export function SuperAdminPortal() {
     mode: ThemeMode;
     accent: ThemeAccent;
     font: ThemeFont;
+    backgroundAnimation?: BackgroundAnimationStyle;
   }) => {
-    applyThemeAndFontToDocument(next);
+    const resolvedAnim =
+      next.backgroundAnimation ??
+      settingsForm?.platformBackgroundAnimation ??
+      DEFAULT_BACKGROUND_ANIMATION;
+    applyThemeAndFontToDocument({
+      mode: next.mode,
+      accent: next.accent,
+      font: next.font,
+      backgroundAnimation: resolvedAnim,
+    });
     setSettingsForm((prev) =>
       prev
         ? {
@@ -573,6 +589,7 @@ export function SuperAdminPortal() {
             platformThemeMode: next.mode,
             platformThemeAccent: next.accent,
             platformFontFamily: next.font,
+            platformBackgroundAnimation: resolvedAnim,
           }
         : prev
     );
@@ -585,13 +602,15 @@ export function SuperAdminPortal() {
       platformThemeMode: settingsForm.platformThemeMode || DEFAULT_THEME_MODE,
       platformThemeAccent: settingsForm.platformThemeAccent || DEFAULT_THEME_ACCENT,
       platformFontFamily: settingsForm.platformFontFamily || DEFAULT_THEME_FONT,
+      platformBackgroundAnimation:
+        settingsForm.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
     });
     setSavingSettings(false);
     if (!res.ok) {
-      showToast('error', res.error || 'Gagal menyimpan pengaturan Tema & Font.');
+      showToast('error', res.error || 'Gagal menyimpan pengaturan Tema, Font & Animasi Latar.');
       return;
     }
-    showToast('success', 'Pengaturan Tema & Font Super Admin berhasil disimpan.');
+    showToast('success', 'Pengaturan Tema, Font & Animasi Latar Super Admin berhasil disimpan.');
     await loadOverview();
   };
 
@@ -2562,12 +2581,15 @@ export function SuperAdminPortal() {
                       mode={settingsForm.platformThemeMode || DEFAULT_THEME_MODE}
                       accent={settingsForm.platformThemeAccent || DEFAULT_THEME_ACCENT}
                       font={settingsForm.platformFontFamily || DEFAULT_THEME_FONT}
+                      backgroundAnimation={
+                        settingsForm.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION
+                      }
                       canUsePro={true}
-                      scopeNote="Super Admin memiliki akses penuh ke seluruh 10 tema, Mode Gelap, dan 7 jenis font. Untuk sekolah Mode Reguler, hanya Terang — Indigo Profesional yang aktif; sisanya terkunci sebagai Fitur Pro."
+                      scopeNote="Super Admin memiliki akses penuh ke seluruh 10 tema, Mode Gelap, 7 jenis font, dan 6 animasi latar belakang bergerak. Untuk sekolah Mode Reguler, hanya tampilan statis Terang — Indigo Profesional yang aktif; sisanya terkunci sebagai Fitur Pro."
                       onChange={handlePlatformThemeFontChange}
                       saving={savingSettings}
                       onSaveClick={() => void handleSaveThemeFontOnly()}
-                      saveButtonLabel="Simpan Tema & Font Pusat"
+                      saveButtonLabel="Simpan Tema, Font & Animasi Pusat"
                     />
                   </section>
                 )}
@@ -2578,7 +2600,73 @@ export function SuperAdminPortal() {
                     <h2 className="text-sm font-bold text-slate-900 dark:text-white">
                       Akun Master Admin (Super Admin Pusat)
                     </h2>
-                    {overview?.superAdmin.envManaged ? (
+                    {(superAdminSession?.authProvider === 'google' ||
+                      overview?.superAdmin.authProvider === 'google') ? (
+                      <div className="mt-4 space-y-4">
+                        <div className="flex items-center gap-3.5 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
+                          {superAdminSession?.photoUrl || overview?.superAdmin.photoUrl ? (
+                            <img
+                              src={
+                                superAdminSession?.photoUrl ||
+                                overview?.superAdmin.photoUrl ||
+                                undefined
+                              }
+                              alt={superAdminSession?.displayName || 'Super Admin'}
+                              referrerPolicy="no-referrer"
+                              className="h-12 w-12 rounded-full border border-slate-200 object-cover dark:border-slate-700"
+                            />
+                          ) : (
+                            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-600 text-base font-bold text-white">
+                              {(superAdminSession?.displayName || 'SA').slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                              {superAdminSession?.displayName || overview?.superAdmin.displayName}
+                            </div>
+                            <div className="truncate text-xs text-slate-600 dark:text-slate-400">
+                              {superAdminSession?.email ||
+                                overview?.superAdmin.email ||
+                                overview?.superAdmin.username}
+                            </div>
+                            <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              <span>Terautentikasi via Akun Google (OAuth 2.0 Terverifikasi Server)</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-slate-200 bg-white p-3.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-400">
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            Daftar Email Super Admin Berwenang
+                          </div>
+                          <div className="mt-1.5 flex flex-wrap gap-2">
+                            {(overview?.superAdmin.authorizedGoogleEmails || []).map((em) => (
+                              <code
+                                key={em}
+                                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                {em}
+                              </code>
+                            ))}
+                          </div>
+                          <p className="mt-2 text-[11px] leading-relaxed">
+                            Untuk mengubah atau menambah email Google Super Admin Pusat, atur variabel{' '}
+                            <code className="font-mono">SUPER_ADMIN_EMAIL</code> pada Secrets/Env server
+                            (pisahkan dengan koma bila lebih dari satu email).
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => void logoutSuperAdmin()}
+                          className="inline-flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
+                        >
+                          <LogOut className="h-3.5 w-3.5" />
+                          <span>Keluar dari Sesi Akun Google</span>
+                        </button>
+                      </div>
+                    ) : overview?.superAdmin.envManaged ? (
                       <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
                         <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white">
                           <AlertCircle className="h-4 w-4 text-indigo-600" />

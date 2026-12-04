@@ -24,6 +24,7 @@ import type {
 } from '../../types/cbt';
 import {
   generateQuestionsCSVTemplate,
+  getQuestionsForPackage,
   MAX_ESSAY_QUESTIONS,
   MIN_ESSAY_QUESTIONS,
   parseQuestionsBulkText,
@@ -76,7 +77,7 @@ export function QuestionBankEditor({
   const currentPkg =
     myPackages.find((p) => p.id === selectedPackageId) || myPackages[0];
   const pkgQuestions = currentPkg
-    ? db.questions.filter((q) => q.packageId === currentPkg.id)
+    ? getQuestionsForPackage(db.questions, currentPkg.id)
     : [];
 
   const [showEditor, setShowEditor] = useState(false);
@@ -231,7 +232,41 @@ export function QuestionBankEditor({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') setImageUrl(reader.result);
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) return;
+      // Compress large raster images automatically so localStorage & sync payloads never overflow
+      if (file.size > 180_000 && /^data:image\/(jpeg|png|webp)/i.test(rawDataUrl)) {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const maxDim = 1280;
+            let width = img.naturalWidth || img.width;
+            let height = img.naturalHeight || img.height;
+            if (width > maxDim || height > maxDim) {
+              const ratio = Math.min(maxDim / width, maxDim / height);
+              width = Math.max(1, Math.round(width * ratio));
+              height = Math.max(1, Math.round(height * ratio));
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, width, height);
+              const compressed = canvas.toDataURL('image/jpeg', 0.82);
+              setImageUrl(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+              return;
+            }
+          } catch {
+            // fallback to original dataUrl
+          }
+          setImageUrl(rawDataUrl);
+        };
+        img.onerror = () => setImageUrl(rawDataUrl);
+        img.src = rawDataUrl;
+      } else {
+        setImageUrl(rawDataUrl);
+      }
     };
     reader.readAsDataURL(file);
   };

@@ -1,4 +1,5 @@
 import type {
+  BackgroundAnimationStyle,
   CBTDatabase,
   ExamPackage,
   GlobalSecurityConfig,
@@ -28,6 +29,7 @@ export const REGULAR_LIMITS = {
 export const DEFAULT_THEME_MODE: ThemeMode = 'light';
 export const DEFAULT_THEME_ACCENT: ThemeAccent = 'indigo';
 export const DEFAULT_THEME_FONT: ThemeFont = 'plus-jakarta';
+export const DEFAULT_BACKGROUND_ANIMATION: BackgroundAnimationStyle = 'none';
 
 export interface ThemePalettePreset {
   id: ThemeAccent;
@@ -46,6 +48,14 @@ export interface FontPreset {
   category: 'Sans Modern' | 'Geometris' | 'Editorial' | 'Ramah Baca' | 'Serif Akademik';
   description: string;
   sampleText: string;
+  isPro: boolean;
+}
+
+export interface BackgroundAnimationPreset {
+  id: BackgroundAnimationStyle;
+  label: string;
+  tagline: string;
+  description: string;
   isPro: boolean;
 }
 
@@ -208,6 +218,51 @@ export const CURATED_FONTS: FontPreset[] = [
   },
 ];
 
+export const CURATED_BACKGROUND_ANIMATIONS: BackgroundAnimationPreset[] = [
+  {
+    id: 'none',
+    label: 'Statis (Default)',
+    tagline: 'Batik lembut tanpa animasi gerak',
+    description: 'Latar belakang statis ringan standar untuk Mode Reguler.',
+    isPro: false,
+  },
+  {
+    id: 'aurora',
+    label: 'Aurora Sutra',
+    tagline: 'Pendaran gradien cahaya lembut mengalir',
+    description: 'Pita cahaya halus bergerak perlahan mengikuti palet warna tema.',
+    isPro: true,
+  },
+  {
+    id: 'particles',
+    label: 'Partikel Cahaya',
+    tagline: 'Bintik cahaya melayang organik',
+    description: 'Partikel lembut melayang tenang di latar untuk nuansa modern.',
+    isPro: true,
+  },
+  {
+    id: 'geometric',
+    label: 'Geometri Melayang',
+    tagline: 'Cincin & poligon tipis berotasi halus',
+    description: 'Bentuk geometris transparan berputar lambat bernuansa akademik.',
+    isPro: true,
+  },
+  {
+    id: 'waves',
+    label: 'Gelombang Harmoni',
+    tagline: 'Lapisan ombak SVG bergerak berirama',
+    description: 'Gelombang berlapis lembut mengalir di bagian bawah layar.',
+    isPro: true,
+  },
+  {
+    id: 'constellation',
+    label: 'Rasi Bintang',
+    tagline: 'Jaringan simpul & garis dinamis',
+    description: 'Konstelasi simpul digital terhubung bergerak lembut & futuristik.',
+    isPro: true,
+  },
+];
+
 export type ProFeatureKey =
   | 'print_and_export'
   | 'bulk_import'
@@ -267,9 +322,9 @@ export const PRO_COMPARISON_MATRIX: ProComparisonRow[] = [
     pro: 'Akses penuh pembagian kelas & ruang pengawas',
   },
   {
-    feature: 'Tema, Warna & Font',
-    regular: 'Hanya Terang, Indigo Profesional & Plus Jakarta',
-    pro: '10 Tema Keren, Mode Gelap & 7 Font Pilihan',
+    feature: 'Tema, Warna, Font & Animasi Latar',
+    regular: 'Hanya Terang, Indigo Profesional, Plus Jakarta & Statis',
+    pro: '10 Tema Keren, Mode Gelap, 7 Font & 5 Animasi Latar Bergerak',
   },
   {
     feature: 'Identitas Sekolah (Ubah Logo)',
@@ -293,6 +348,13 @@ export function isValidThemeFont(val: unknown): val is ThemeFont {
 
 export function isValidThemeMode(val: unknown): val is ThemeMode {
   return val === 'light' || val === 'dark';
+}
+
+export function isValidBackgroundAnimation(val: unknown): val is BackgroundAnimationStyle {
+  return (
+    typeof val === 'string' &&
+    CURATED_BACKGROUND_ANIMATIONS.some((item) => item.id === val)
+  );
 }
 
 export function isSchoolProActive(
@@ -352,7 +414,12 @@ export function sanitizeSecurityForMode(
 
 export function canUseThemeSelection(
   isPro: boolean,
-  selection: { mode?: ThemeMode; accent?: ThemeAccent; font?: ThemeFont }
+  selection: {
+    mode?: ThemeMode;
+    accent?: ThemeAccent;
+    font?: ThemeFont;
+    backgroundAnimation?: BackgroundAnimationStyle;
+  }
 ): { allowed: boolean; reason?: string } {
   if (isPro) return { allowed: true };
   if (selection.mode && selection.mode !== DEFAULT_THEME_MODE) {
@@ -375,6 +442,16 @@ export function canUseThemeSelection(
         'Pilihan font premium termasuk Fitur Mode Pro. Mode Reguler hanya menggunakan font Plus Jakarta Sans (Default).',
     };
   }
+  if (
+    selection.backgroundAnimation &&
+    selection.backgroundAnimation !== DEFAULT_BACKGROUND_ANIMATION
+  ) {
+    return {
+      allowed: false,
+      reason:
+        'Animasi latar belakang bergerak termasuk Fitur Mode Pro. Mode Reguler hanya menggunakan latar belakang Statis (Default).',
+    };
+  }
   return { allowed: true };
 }
 
@@ -387,12 +464,16 @@ export function resolveEffectiveTheme(
       mode: DEFAULT_THEME_MODE,
       accent: DEFAULT_THEME_ACCENT,
       font: DEFAULT_THEME_FONT,
+      backgroundAnimation: DEFAULT_BACKGROUND_ANIMATION,
     };
   }
   return {
     mode: isValidThemeMode(rawTheme?.mode) ? rawTheme.mode : DEFAULT_THEME_MODE,
     accent: isValidThemeAccent(rawTheme?.accent) ? rawTheme.accent : DEFAULT_THEME_ACCENT,
     font: isValidThemeFont(rawTheme?.font) ? rawTheme.font : DEFAULT_THEME_FONT,
+    backgroundAnimation: isValidBackgroundAnimation(rawTheme?.backgroundAnimation)
+      ? rawTheme.backgroundAnimation
+      : DEFAULT_BACKGROUND_ANIMATION,
   };
 }
 
@@ -517,19 +598,22 @@ export function enforceRegularModeDefaults(
 ): { nextDb: CBTDatabase; changed: boolean } {
   let changed = false;
 
-  // 1. Theme & Font -> Terang, Indigo Profesional, Plus Jakarta Sans
+  // 1. Theme, Font & Background Animation -> Terang, Indigo Profesional, Plus Jakarta Sans, Statis
   const curMode = db.theme?.mode || DEFAULT_THEME_MODE;
   const curAccent = db.theme?.accent || DEFAULT_THEME_ACCENT;
   const curFont = db.theme?.font || DEFAULT_THEME_FONT;
+  const curBgAnim = db.theme?.backgroundAnimation || DEFAULT_BACKGROUND_ANIMATION;
   const nextTheme: Required<ThemeConfig> = {
     mode: DEFAULT_THEME_MODE,
     accent: DEFAULT_THEME_ACCENT,
     font: DEFAULT_THEME_FONT,
+    backgroundAnimation: DEFAULT_BACKGROUND_ANIMATION,
   };
   if (
     curMode !== nextTheme.mode ||
     curAccent !== nextTheme.accent ||
-    curFont !== nextTheme.font
+    curFont !== nextTheme.font ||
+    curBgAnim !== nextTheme.backgroundAnimation
   ) {
     changed = true;
   }
@@ -614,9 +698,19 @@ export function applyThemeAndFontToDocument(theme: Required<ThemeConfig>): void 
   } else {
     root.setAttribute('data-font', theme.font);
   }
+  if (!theme.backgroundAnimation || theme.backgroundAnimation === 'none') {
+    root.removeAttribute('data-bg-anim');
+  } else {
+    root.setAttribute('data-bg-anim', theme.backgroundAnimation);
+  }
   if (theme.mode === 'dark') {
     root.classList.add('dark');
   } else {
     root.classList.remove('dark');
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('cbt-theme-updated', { detail: theme })
+    );
   }
 }

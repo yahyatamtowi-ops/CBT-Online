@@ -13,6 +13,12 @@ import {
 } from './src/utils/essayGradingServer.ts';
 import { DEFAULT_SCHOOL_ID } from './src/utils/multiSchool.ts';
 import { PlatformRegistryStore, type VerifiedBearerSession } from './src/utils/platformStore.ts';
+import { verifySuperAdminGoogleIdToken } from './src/utils/googleIdTokenVerifier.ts';
+import {
+  readSchoolCBTSnapshot,
+  sanitizeSchoolCbtId,
+  writeSchoolCBTSnapshot,
+} from './src/utils/schoolCbtStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -143,7 +149,40 @@ async function startServer() {
         token: result.session.token,
         username: result.session.username,
         displayName: result.session.displayName,
+        authProvider: 'password',
         envManaged: status.superAdminEnvManaged,
+      },
+    });
+  });
+
+  app.post('/api/platform/super-admin/google-login', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as { idToken?: unknown };
+    const idToken = typeof body.idToken === 'string' ? body.idToken : '';
+    const verified = await verifySuperAdminGoogleIdToken(idToken);
+    if (!verified.ok) {
+      res.status(verified.status).json({ ok: false, error: verified.error });
+      return;
+    }
+    const result = platformStore.loginSuperAdminWithGoogle({
+      email: verified.identity.email,
+      displayName: verified.identity.displayName,
+      photoUrl: verified.identity.photoUrl,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      session: {
+        token: result.session.token,
+        username: result.session.username,
+        displayName: result.session.displayName,
+        email: result.session.email,
+        photoUrl: result.session.photoUrl,
+        authProvider: 'google',
+        envManaged: false,
       },
     });
   });
@@ -245,7 +284,7 @@ async function startServer() {
     const session = requireSuperAdmin(req, res);
     if (!session) return;
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, overview: platformStore.getSuperAdminOverview() });
+    res.json({ ok: true, overview: platformStore.getSuperAdminOverview(session) });
   });
 
   app.patch('/api/platform/admin/pro-requests/:id', (req, res) => {
@@ -615,6 +654,80 @@ async function startServer() {
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, delivered: hub.sseClients.size });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tenant-Isolated School CBT Content & Progress Persistence (/api/school-cbt/:schoolId)
+  // Guarantees teacher-authored packages & questions sync reliably across student devices.
+  // ---------------------------------------------------------------------------
+  app.get('/api/school-cbt/:schoolId', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const safeId = sanitizeSchoolCbtId(req.params.schoolId || '');
+    if (!safeId) {
+      res.status(400).json({ ok: false, error: 'ID sekolah tidak valid.' });
+      return;
+    }
+    const snapshot = readSchoolCBTSnapshot(safeId);
+    if (!snapshot) {
+      res.json({ ok: true, found: false, snapshot: null });
+      return;
+    }
+    res.json({ ok: true, found: true, snapshot });
+  });
+
+  app.put('/api/school-cbt/:schoolId', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const safeId = sanitizeSchoolCbtId(req.params.schoolId || '');
+    if (!safeId) {
+      res.status(400).json({ ok: false, error: 'ID sekolah tidak valid.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      data?: Record<string, unknown>;
+      forceOverwrite?: boolean;
+      clientUpdatedAt?: number;
+    };
+    const payloadData =
+      body.data && typeof body.data === 'object' && !Array.isArray(body.data) ? body.data : null;
+    if (!payloadData) {
+      res.status(400).json({ ok: false, error: 'Payload data CBT sekolah tidak valid.' });
+      return;
+    }
+    const saved = writeSchoolCBTSnapshot(safeId, payloadData, {
+      forceOverwrite: Boolean(body.forceOverwrite),
+      clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
+    });
+    if (!saved) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' });
+      return;
+    }
+
+    // Notify connected SSE clients for this school so student browsers immediately pull new questions
+    const hub = getSchoolLiveHub(safeId);
+    if (hub.sseClients.size > 0) {
+      const broadcastEvent: LiveHubEvent = {
+        eventId: `cbt-sync-${saved.updatedAt}-${saved.version}`,
+        senderId: 'server-cbt-store',
+        sentAt: new Date(saved.updatedAt).toISOString(),
+        schoolId: safeId,
+        kind: 'cbt_content_updated',
+      };
+      const frame = `data: ${JSON.stringify({ type: 'live_event', event: broadcastEvent })}\n\n`;
+      for (const client of hub.sseClients) {
+        try {
+          client.write(frame);
+        } catch {
+          hub.sseClients.delete(client);
+        }
+      }
+    }
+
+    res.json({
+      ok: true,
+      schoolId: saved.schoolId,
+      updatedAt: saved.updatedAt,
+      version: saved.version,
+    });
   });
 
   // Reports whether server/Netlify environment variables are pre-configured for zero-touch sync.

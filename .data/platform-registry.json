@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "superAdmin": null,
+  "settings": {
+    "platformName": "CerdasExam CBT",
+    "tagline": "Platform Ujian Berbasis Komputer Multi-Sekolah Terpadu",
+    "allowSelfRegistration": true,
+    "defaultMaxStudents": 72,
+    "announcementActive": true,
+    "announcementTitle": "Informasi Layanan Pusat",
+    "announcementText": "Sekolah baru wajib mendaftar terlebih dahulu dan menunggu konfirmasi Super Admin Pusat sebelum dapat mengakses portal Admin Sekolah dan portal ujian.",
+    "proPriceMonthlyIdr": 130000,
+    "proPriceSemesterIdr": 550000,
+    "proPriceAnnualIdr": 1000000,
+    "proPaymentBankEnabled": true,
+    "proPaymentBankName": "Bank BRK Syariah",
+    "proPaymentAccountNumber": "1234-01-009876-50-1",
+    "proPaymentAccountHolder": "TAMTOWI YAHYA",
+    "proPaymentQrisEnabled": true,
+    "proPaymentQrisMerchantName": "CerdasExam CBT Nusantara",
+    "proPaymentQrisNmid": "ID102026000891234",
+    "proPaymentQrisImageUrl": "",
+    "proPaymentQrisNote": "Scan kode QRIS melalui aplikasi bank atau e-wallet (DANA, GoPay, OVO, ShopeePay, LinkAja).",
+    "proPaymentDanaEnabled": true,
+    "proPaymentDanaNumber": "0812-3456-7890",
+    "proPaymentDanaHolder": "Pengelola Pusat CerdasExam CBT",
+    "proPaymentInstruction": "Pilih metode pembayaran (Rekening Bank, QRIS, atau DANA) sesuai nominal paket Mode Pro, lalu unggah bukti transfer (JPEG, PNG, atau PDF maks. 5 MB) untuk diverifikasi Super Admin Pusat.",
+    "platformThemeMode": "light",
+    "platformThemeAccent": "cyan",
+    "platformFontFamily": "manrope",
+    "platformBackgroundAnimation": "none"
+  },
+  "schools": [
+    {
+      "id": "school-sma-negeri-1-kabun",
+      "slug": "sma-negeri-1-kabun",
+      "npsn": "10402923",
+      "schoolName": "SMA Negeri 1 Kabun",
+      "level": "SMA / MA",
+      "city": "Kabupaten Rokan Hulu",
+      "province": "Riau",
+      "academicYear": "2026/2027 — Semester Ganjil",
+      "logoUrl": "/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png",
+      "status": "approved",
+      "maxStudents": 72,
+      "principalName": "Kepala SMA Negeri 1 Kabun",
+      "contactEmail": "admin@sman1kabun.sch.id",
+      "contactPhone": "081200000001",
+      "adminUsername": "smansakabun",
+      "adminDisplayName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "adminPasswordHash": "scrypt$e8523da7f803bb50c98b20c1ad6fd25e$1f0c6f70f97c6a323c3510f96b621a86afb1de4f3c7d66d0b3cec769041f76ee683136d1d4fc63fda5add083ab2d02ca7b30d631dcdeb438d2c8fd287cc847e9",
+      "notes": "Sekolah bawaan awal (Mode Reguler aktif).",
+      "createdAt": "2026-12-04T05:44:30.259Z",
+      "approvedAt": "2026-12-04T05:44:30.259Z",
+      "updatedAt": "2026-12-04T06:10:37.828Z",
+      "isDefaultSchool": true,
+      "proStatus": "free"
+    }
+  ],
+  "proRequests": [],
+  "auditLogs": [
+    {
+      "id": "paud-1796373852295-2a736e",
+      "timestamp": "2026-12-04T08:44:12.295Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796373753038-33cc85",
+      "timestamp": "2026-12-04T08:42:33.039Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796365623011-946bc0",
+      "timestamp": "2026-12-04T06:27:03.011Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: cyan/light · Font: manrope."
+    },
+    {
+      "id": "paud-1796365598424-b6bf75",
+      "timestamp": "2026-12-04T06:26:38.424Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: indigo/light · Font: plus-jakarta."
+    },
+    {
+      "id": "paud-1796365558636-db5410",
+      "timestamp": "2026-12-04T06:25:58.636Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: indigo/light · Font: plus-jakarta."
+    },
+    {
+      "id": "paud-1796365399456-7ec19f",
+      "timestamp": "2026-12-04T06:23:19.456Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: indigo/light · Font: plus-jakarta."
+    },
+    {
+      "id": "paud-1796364637828-49e63d",
+      "timestamp": "2026-12-04T06:10:37.829Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Perbarui Profil Sekolah",
+      "detail": "Detail & kuota SMA Negeri 1 Kabun diperbarui (NPSN: 10402923 · Kuota: 72 siswa).",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796364619790-747347",
+      "timestamp": "2026-12-04T06:10:19.790Z",
+      "actorRole": "super_admin",
+      "actorName": "Super Admin Pusat",
+      "action": "Login Super Admin Pusat",
+      "detail": "Super Admin (tamtowiyahya) masuk ke Konsol Pusat Aplikasi."
+    },
+    {
+      "id": "paud-1796364101810-3a83ae",
+      "timestamp": "2026-12-04T06:01:41.810Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-init",
+      "timestamp": "2026-12-04T05:44:30.259Z",
+      "actorRole": "super_admin",
+      "actorName": "Sistem Pusat",
+      "action": "Inisialisasi Platform Multi-Sekolah",
+      "detail": "SMA Negeri 1 Kabun terdaftar sebagai sekolah aktif bawaan (Admin Sekolah: smansakabun).",
+      "schoolId": "school-sma-negeri-1-kabun"
+    }
+  ]
+}

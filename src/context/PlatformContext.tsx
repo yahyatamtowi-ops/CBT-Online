@@ -29,6 +29,7 @@ import {
   applyThemeAndFontToDocument,
   resolveEffectiveTheme,
 } from '../utils/proEntitlements';
+import { googleSignOut } from '../lib/firebase';
 
 const PUBLIC_SCHOOLS_MIRROR_KEY = 'cerdasexam_platform_schools_mirror_v1';
 
@@ -61,6 +62,7 @@ interface PlatformContextValue {
     username: string;
     password: string;
   }) => Promise<ApiResult<SuperAdminAuthSession>>;
+  loginSuperAdminWithGoogle: (idToken: string) => Promise<ApiResult<SuperAdminAuthSession>>;
   logoutSuperAdmin: () => Promise<void>;
   loginSchoolAdmin: (payload: {
     schoolIdentifier: string;
@@ -256,6 +258,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         mode: settings?.platformThemeMode,
         accent: settings?.platformThemeAccent,
         font: settings?.platformFontFamily,
+        backgroundAnimation: settings?.platformBackgroundAnimation,
       },
       true
     );
@@ -266,6 +269,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     publicStatus?.settings?.platformThemeMode,
     publicStatus?.settings?.platformThemeAccent,
     publicStatus?.settings?.platformFontFamily,
+    publicStatus?.settings?.platformBackgroundAnimation,
   ]);
 
   const navigate = useCallback((path: string, options?: { replace?: boolean }) => {
@@ -293,6 +297,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           setPublicStatus({
             superAdminConfigured: Boolean(statusJson.superAdminConfigured),
             superAdminEnvManaged: Boolean(statusJson.superAdminEnvManaged),
+            superAdminGoogleAuthEnabled:
+              statusJson.superAdminGoogleAuthEnabled !== false,
             settings: statusJson.settings as PlatformSettings,
             stats: statusJson.stats as PlatformPublicStatus['stats'],
           });
@@ -446,8 +452,37 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const loginSuperAdminWithGoogle = useCallback(
+    async (idToken: string): Promise<ApiResult<SuperAdminAuthSession>> => {
+      try {
+        const res = await fetch('/api/platform/super-admin/google-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ idToken }),
+        });
+        const { isJson, data: json } = await parseJsonSafe(res);
+        if (!res.ok || !isJson || !json.ok || !json.session) {
+          return {
+            ok: false,
+            error: String(
+              json.error ||
+                'Akun Google tidak memiliki izin akses Super Admin Pusat atau verifikasi gagal.'
+            ),
+          };
+        }
+        const sess = json.session as SuperAdminAuthSession;
+        setSuperAdminSession(sess);
+        return { ok: true, data: sess };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat saat memverifikasi Akun Google.' };
+      }
+    },
+    []
+  );
+
   const logoutSuperAdmin = useCallback(async () => {
     const token = superAdminSession?.token;
+    const usedGoogle = superAdminSession?.authProvider === 'google';
     setSuperAdminSession(null);
     if (token) {
       try {
@@ -459,7 +494,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         // ignore network error on logout
       }
     }
-  }, [superAdminSession?.token]);
+    if (usedGoogle) {
+      await googleSignOut().catch(() => {
+        // ignore firebase sign-out errors
+      });
+    }
+  }, [superAdminSession?.authProvider, superAdminSession?.token]);
 
   const loginSchoolAdmin = useCallback(
     async (payload: {
@@ -950,6 +990,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         registerSchool,
         bootstrapSuperAdmin,
         loginSuperAdmin,
+        loginSuperAdminWithGoogle,
         logoutSuperAdmin,
         loginSchoolAdmin,
         logoutSchoolAdmin,

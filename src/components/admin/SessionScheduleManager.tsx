@@ -212,7 +212,7 @@ export function SessionScheduleManager({
     }
     const parsedClasses = manualClasses
       .split(/[,;|]/)
-      .map((c) => c.trim())
+      .map((c) => c.replace(/\s+/g, ' ').trim().toUpperCase())
       .filter(Boolean);
     const cleanedToken =
       manualToken.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) ||

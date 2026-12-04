@@ -18,6 +18,36 @@ import type {
 export const MIN_ESSAY_QUESTIONS = 5;
 export const MAX_ESSAY_QUESTIONS = 10;
 
+export function normalizeClassLabel(raw: string | undefined | null): string {
+  return String(raw ?? '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+}
+
+export function normalizePackageId(raw: string | undefined | null): string {
+  return String(raw ?? '').trim();
+}
+
+export function classMatchesTarget(
+  studentClass: string | undefined | null,
+  targetClasses: readonly string[] | undefined | null
+): boolean {
+  if (!Array.isArray(targetClasses) || targetClasses.length === 0) return true;
+  const normalizedStudent = normalizeClassLabel(studentClass);
+  if (!normalizedStudent) return false;
+  return targetClasses.some((c) => normalizeClassLabel(c) === normalizedStudent);
+}
+
+export function getQuestionsForPackage(
+  questions: readonly Question[] | undefined | null,
+  packageId: string | undefined | null
+): Question[] {
+  const targetId = normalizePackageId(packageId);
+  if (!targetId || !Array.isArray(questions)) return [];
+  return questions.filter((q) => normalizePackageId(q.packageId) === targetId);
+}
+
 /**
  * Deterministic PRNG (Mulberry32) so question/option shuffling stays stable per attempt.
  */
@@ -974,10 +1004,7 @@ export function lookupStudentAvailableTokens(params: {
   const scheduleCheck = isWithinScheduleWindow(params.schedule, params.now);
 
   const classPackages = params.packages.filter(
-    (p) =>
-      p.isPublished &&
-      (p.targetClasses.length === 0 ||
-        p.targetClasses.includes(student.className))
+    (p) => p.isPublished && classMatchesTarget(student.className, p.targetClasses)
   );
 
   // Packages explicitly activated by subject teacher (`allowIndependentAccess: true`) remain accessible
@@ -1024,7 +1051,7 @@ export function validateStudentLogin(params: {
     };
   }
 
-  const student = params.students.find((s) => s.nisn === cleanNisn);
+  const student = params.students.find((s) => s.nisn.trim() === cleanNisn);
   if (!student) {
     return {
       ok: false,
@@ -1041,7 +1068,10 @@ export function validateStudentLogin(params: {
     };
   }
 
-  if (cleanClass && student.className.toLowerCase() !== cleanClass.toLowerCase()) {
+  if (
+    cleanClass &&
+    normalizeClassLabel(student.className) !== normalizeClassLabel(cleanClass)
+  ) {
     return {
       ok: false,
       error: `Kelas yang dipilih (${cleanClass}) tidak sesuai dengan data siswa terdaftar (${student.className}).`,
@@ -1049,22 +1079,29 @@ export function validateStudentLogin(params: {
   }
 
   const matchingPackages = params.packages.filter(
-    (p) => p.token.toUpperCase() === cleanToken && p.isPublished
+    (p) => p.token.trim().toUpperCase() === cleanToken && p.isPublished
   );
   const questionCountByPkg = new Map<string, number>();
   if (Array.isArray(params.questions)) {
     for (const q of params.questions) {
-      questionCountByPkg.set(q.packageId, (questionCountByPkg.get(q.packageId) || 0) + 1);
+      const pid = normalizePackageId(q.packageId);
+      if (pid) {
+        questionCountByPkg.set(pid, (questionCountByPkg.get(pid) || 0) + 1);
+      }
     }
   }
-  const classMatches = matchingPackages.filter(
-    (p) => p.targetClasses.length === 0 || p.targetClasses.includes(student.className)
+  const classMatches = matchingPackages.filter((p) =>
+    classMatchesTarget(student.className, p.targetClasses)
   );
   const pickBestPackage = (candidates: ExamPackage[]): ExamPackage | undefined => {
     if (candidates.length === 0) return undefined;
     if (!Array.isArray(params.questions)) return candidates[0];
-    const withQuestions = candidates.filter((p) => (questionCountByPkg.get(p.id) || 0) > 0);
-    return withQuestions[0] || candidates[0];
+    const sorted = [...candidates].sort(
+      (a, b) =>
+        (questionCountByPkg.get(normalizePackageId(b.id)) || 0) -
+        (questionCountByPkg.get(normalizePackageId(a.id)) || 0)
+    );
+    return sorted[0];
   };
   const examPackage = pickBestPackage(classMatches) || pickBestPackage(matchingPackages);
   const scheduleCheck = isWithinScheduleWindow(params.schedule, params.now);
@@ -1083,10 +1120,7 @@ export function validateStudentLogin(params: {
     return { ok: false, error: scheduleCheck.reason };
   }
 
-  if (
-    examPackage.targetClasses.length > 0 &&
-    !examPackage.targetClasses.includes(student.className)
-  ) {
+  if (!classMatchesTarget(student.className, examPackage.targetClasses)) {
     return {
       ok: false,
       error: `Paket ujian "${examPackage.title}" tidak ditujukan untuk kelas ${student.className}.`,
@@ -2885,31 +2919,37 @@ export function computeStudentExamProgress(params: {
 
   const studentAttemptsByPkg = new Map<string, ExamAttempt>();
   for (const attempt of attempts) {
-    if (attempt.studentId === student.id || attempt.studentNisn === student.nisn) {
-      studentAttemptsByPkg.set(attempt.packageId, attempt);
+    if (
+      attempt.studentId === student.id ||
+      (student.nisn.trim().length > 0 &&
+        attempt.studentNisn.trim() === student.nisn.trim())
+    ) {
+      studentAttemptsByPkg.set(normalizePackageId(attempt.packageId), attempt);
     }
   }
 
   const assignedPackages = packages.filter((pkg) => {
     const matchesClass =
-      pkg.isPublished &&
-      (pkg.targetClasses.length === 0 || pkg.targetClasses.includes(student.className));
-    return matchesClass || studentAttemptsByPkg.has(pkg.id);
+      pkg.isPublished && classMatchesTarget(student.className, pkg.targetClasses);
+    return matchesClass || studentAttemptsByPkg.has(normalizePackageId(pkg.id));
   });
 
   const questionsByPkg = new Map<string, Question[]>();
   for (const q of questions) {
-    const list = questionsByPkg.get(q.packageId);
+    const pid = normalizePackageId(q.packageId);
+    if (!pid) continue;
+    const list = questionsByPkg.get(pid);
     if (list) {
       list.push(q);
     } else {
-      questionsByPkg.set(q.packageId, [q]);
+      questionsByPkg.set(pid, [q]);
     }
   }
 
   const items: AssignedExamProgressItem[] = assignedPackages.map((examPackage) => {
-    const attempt = studentAttemptsByPkg.get(examPackage.id);
-    const pkgQuestions = questionsByPkg.get(examPackage.id) || [];
+    const pid = normalizePackageId(examPackage.id);
+    const attempt = studentAttemptsByPkg.get(pid);
+    const pkgQuestions = questionsByPkg.get(pid) || [];
     const totalQuestions = pkgQuestions.length;
 
     let answeredCount = 0;
@@ -3565,6 +3605,64 @@ export function parseBulkClassNames(
   }
 
   return { toAdd, duplicates };
+}
+
+/**
+ * Safely merges a remote school CBT snapshot into the current local state so
+ * teacher-authored packages and questions propagate cleanly to student browsers
+ * without ever losing in-flight student answers or accidentally wiping questions.
+ */
+export function mergeSchoolCBTDatabases<T extends {
+  packages: ExamPackage[];
+  questions: Question[];
+  attempts: ExamAttempt[];
+  attemptResetMap?: Record<string, string>;
+  security: GlobalSecurityConfig;
+}>(local: T, remote: Partial<T>): T {
+  const mergedResetMap = mergeAttemptResetMaps(
+    local.attemptResetMap,
+    remote.attemptResetMap
+  );
+  const remotePackages = Array.isArray(remote.packages)
+    ? remote.packages.map((p) => sanitizeExamPackage(p))
+    : null;
+  const remoteQuestions = Array.isArray(remote.questions)
+    ? remote.questions.map((q) => ({
+        ...q,
+        packageId: normalizePackageId(q.packageId),
+      }))
+    : null;
+  const remoteAttempts = Array.isArray(remote.attempts) ? remote.attempts : [];
+  const nextSecurity = remote.security
+    ? { ...local.security, ...remote.security }
+    : local.security;
+
+  const mergedAttempts = mergeExamAttempts(
+    local.attempts,
+    remoteAttempts,
+    nextSecurity.maxViolationTolerance,
+    mergedResetMap
+  );
+
+  const nextPackages = remotePackages ?? local.packages;
+  const nextQuestions =
+    remoteQuestions !== null
+      ? remoteQuestions.length > 0 || local.questions.length === 0
+        ? remoteQuestions
+        : local.questions.filter((q) =>
+            nextPackages.some((p) => normalizePackageId(p.id) === normalizePackageId(q.packageId))
+          )
+      : local.questions;
+
+  return {
+    ...local,
+    ...remote,
+    security: nextSecurity,
+    packages: nextPackages,
+    questions: nextQuestions,
+    attemptResetMap: mergedResetMap,
+    attempts: mergedAttempts,
+  };
 }
 
 

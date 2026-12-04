@@ -1,8 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CURATED_BACKGROUND_ANIMATIONS,
   CURATED_FONTS,
   CURATED_THEMES,
+  DEFAULT_BACKGROUND_ANIMATION,
   DEFAULT_THEME_ACCENT,
   DEFAULT_THEME_FONT,
   DEFAULT_THEME_MODE,
@@ -45,10 +47,12 @@ describe('Mode Pro vs Mode Reguler entitlements & Theme/Font gating', () => {
     );
   });
 
-  it('restricts Theme, Dark Mode, and Font selection to Terang — Indigo Profesional in Mode Reguler', () => {
+  it('restricts Theme, Dark Mode, Font, and Background Animation to defaults in Mode Reguler', () => {
     assert.equal(CURATED_THEMES.length, 10);
     assert.equal(CURATED_THEMES[0].label, 'Indigo Profesional');
     assert.equal(CURATED_FONTS.length, 7);
+    assert.equal(CURATED_BACKGROUND_ANIMATIONS.length, 6);
+    assert.equal(CURATED_BACKGROUND_ANIMATIONS[0].id, DEFAULT_BACKGROUND_ANIMATION);
 
     // Default allowed in Mode Reguler
     assert.equal(
@@ -56,14 +60,17 @@ describe('Mode Pro vs Mode Reguler entitlements & Theme/Font gating', () => {
         mode: DEFAULT_THEME_MODE,
         accent: DEFAULT_THEME_ACCENT,
         font: DEFAULT_THEME_FONT,
+        backgroundAnimation: DEFAULT_BACKGROUND_ANIMATION,
       }).allowed,
       true
     );
 
-    // Non-default blocked in Mode Reguler
+    // Non-default blocked in Mode Reguler (including animated backgrounds)
     assert.equal(canUseThemeSelection(false, { mode: 'dark' }).allowed, false);
     assert.equal(canUseThemeSelection(false, { accent: 'emerald' }).allowed, false);
     assert.equal(canUseThemeSelection(false, { font: 'outfit' }).allowed, false);
+    assert.equal(canUseThemeSelection(false, { backgroundAnimation: 'aurora' }).allowed, false);
+    assert.equal(canUseThemeSelection(false, { backgroundAnimation: 'particles' }).allowed, false);
 
     // Everything allowed in Mode Pro
     assert.equal(
@@ -71,29 +78,32 @@ describe('Mode Pro vs Mode Reguler entitlements & Theme/Font gating', () => {
         mode: 'dark',
         accent: 'violet',
         font: 'bricolage',
+        backgroundAnimation: 'constellation',
       }).allowed,
       true
     );
 
     // resolveEffectiveTheme forces default in Mode Reguler even if DB had custom values
     const forced = resolveEffectiveTheme(
-      { mode: 'dark', accent: 'crimson', font: 'lora' },
+      { mode: 'dark', accent: 'crimson', font: 'lora', backgroundAnimation: 'waves' },
       false
     );
     assert.deepEqual(forced, {
       mode: 'light',
       accent: 'indigo',
       font: 'plus-jakarta',
+      backgroundAnimation: 'none',
     });
 
     const proResolved = resolveEffectiveTheme(
-      { mode: 'dark', accent: 'crimson', font: 'lora' },
+      { mode: 'dark', accent: 'crimson', font: 'lora', backgroundAnimation: 'waves' },
       true
     );
     assert.deepEqual(proResolved, {
       mode: 'dark',
       accent: 'crimson',
       font: 'lora',
+      backgroundAnimation: 'waves',
     });
   });
 
@@ -231,7 +241,7 @@ describe('Mode Pro vs Mode Reguler entitlements & Theme/Font gating', () => {
     // Auto-rollback when Pro expires
     const db = createInitialSeedDatabase();
     const defaultLogo = db.school.logoUrl;
-    db.theme = { mode: 'dark', accent: 'emerald', font: 'outfit' };
+    db.theme = { mode: 'dark', accent: 'emerald', font: 'outfit', backgroundAnimation: 'aurora' };
     db.security = {
       requireFullscreen: true,
       requireCameraMonitoring: true,
@@ -256,6 +266,7 @@ describe('Mode Pro vs Mode Reguler entitlements & Theme/Font gating', () => {
       mode: 'light',
       accent: 'indigo',
       font: 'plus-jakarta',
+      backgroundAnimation: 'none',
     });
     assert.equal(rolled.nextDb.security.requireCameraMonitoring, false);
     assert.equal(rolled.nextDb.security.enableDynamicWatermark, false);

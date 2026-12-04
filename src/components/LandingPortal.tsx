@@ -12,6 +12,7 @@ import {
 import { useCBT } from '../context/CBTContext';
 import {
   computeStudentExamProgress,
+  getQuestionsForPackage,
   lookupStudentAvailableTokens,
 } from '../utils/cbtLogic';
 import { StaffLoginPage, type StaffRole } from './StaffLoginPage';
@@ -79,7 +80,7 @@ export function LandingPortal({
 }: {
   initialStaffRole?: StaffRole | null;
 }) {
-  const { db, loginStudent, isProActive } = useCBT();
+  const { db, loginStudent, isProActive, refreshSchoolDataFromServer } = useCBT();
 
   // Separate full-screen page state for Guru & Pengawas login (Admin Sekolah uses /admin-sekolah)
   const [staffLoginRole, setStaffLoginRole] = useState<StaffRole | null>(initialStaffRole);
@@ -301,31 +302,59 @@ export function LandingPortal({
                     )}
 
                     <div className="space-y-2">
-                      {tokenLookup.packages.map((pkg) => (
-                        <div
-                          key={pkg.id}
-                          className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200/80 dark:border-emerald-800/80 bg-white dark:bg-slate-900 px-3 py-2"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
-                              {pkg.subject}
+                      {tokenLookup.packages.map((pkg) => {
+                        const qCount = getQuestionsForPackage(db.questions, pkg.id).length;
+                        return (
+                          <div
+                            key={pkg.id}
+                            className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200/80 dark:border-emerald-800/80 bg-white dark:bg-slate-900 px-3 py-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+                                {pkg.subject} ·{' '}
+                                <span
+                                  className={
+                                    qCount > 0
+                                      ? 'font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums'
+                                      : 'font-semibold text-amber-600 dark:text-amber-400 tabular-nums'
+                                  }
+                                >
+                                  {qCount} soal
+                                </span>{' '}
+                                · {pkg.durationMinutes} mnt
+                              </div>
+                              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {pkg.title}
+                              </div>
                             </div>
-                            <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {pkg.title}
+                            <div className="text-right shrink-0">
+                              <span className="block text-[10px] uppercase tracking-wider text-slate-400">
+                                Token
+                              </span>
+                              <span className="inline-flex items-center gap-1 font-mono text-sm font-bold tracking-widest text-indigo-700 dark:text-indigo-400 select-all">
+                                <KeyRound className="h-3.5 w-3.5" />
+                                <span>{pkg.token}</span>
+                              </span>
                             </div>
                           </div>
-                          <div className="text-right shrink-0">
-                            <span className="block text-[10px] uppercase tracking-wider text-slate-400">
-                              Token
-                            </span>
-                            <span className="inline-flex items-center gap-1 font-mono text-sm font-bold tracking-widest text-indigo-700 dark:text-indigo-400 select-all">
-                              <KeyRound className="h-3.5 w-3.5" />
-                              <span>{pkg.token}</span>
-                            </span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
+
+                    {tokenLookup.packages.some(
+                      (pkg) => getQuestionsForPackage(db.questions, pkg.id).length === 0
+                    ) && (
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-300">
+                        <span>Soal baru diinput guru belum terlihat?</span>
+                        <button
+                          type="button"
+                          onClick={() => void refreshSchoolDataFromServer()}
+                          className="font-semibold underline hover:text-amber-900 dark:hover:text-amber-200"
+                        >
+                          Muat Ulang Data Soal
+                        </button>
+                      </div>
+                    )}
 
                     <p className="text-[11px] text-emerald-800 dark:text-emerald-300 leading-relaxed">
                       Ketikkan Token yang muncul di atas pada bilah <strong>Token Ujian</strong> di bawah.

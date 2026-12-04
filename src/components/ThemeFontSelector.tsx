@@ -1,9 +1,16 @@
 import React, { useState } from 'react';
-import { Check, Crown, Lock, Moon, Palette, Sun, Type } from 'lucide-react';
-import type { ThemeAccent, ThemeFont, ThemeMode } from '../types/cbt';
+import { Check, Crown, Lock, Moon, Palette, Sparkles, Sun, Type } from 'lucide-react';
+import type {
+  BackgroundAnimationStyle,
+  ThemeAccent,
+  ThemeFont,
+  ThemeMode,
+} from '../types/cbt';
 import {
+  CURATED_BACKGROUND_ANIMATIONS,
   CURATED_FONTS,
   CURATED_THEMES,
+  DEFAULT_BACKGROUND_ANIMATION,
   DEFAULT_THEME_ACCENT,
   DEFAULT_THEME_FONT,
   DEFAULT_THEME_MODE,
@@ -15,11 +22,17 @@ export interface ThemeFontSelectorProps {
   mode: ThemeMode;
   accent: ThemeAccent;
   font: ThemeFont;
+  backgroundAnimation?: BackgroundAnimationStyle;
   /** True for Super Admin Pusat and Schools with active Mode Pro */
   canUsePro: boolean;
   /** Optional context label explaining scope */
   scopeNote?: string;
-  onChange: (next: { mode: ThemeMode; accent: ThemeAccent; font: ThemeFont }) => void;
+  onChange: (next: {
+    mode: ThemeMode;
+    accent: ThemeAccent;
+    font: ThemeFont;
+    backgroundAnimation: BackgroundAnimationStyle;
+  }) => void;
   onRequestUpgrade?: () => void;
   saving?: boolean;
   onSaveClick?: () => void;
@@ -30,24 +43,31 @@ export function ThemeFontSelector({
   mode,
   accent,
   font,
+  backgroundAnimation = DEFAULT_BACKGROUND_ANIMATION,
   canUsePro,
   scopeNote,
   onChange,
   onRequestUpgrade,
   saving = false,
   onSaveClick,
-  saveButtonLabel = 'Simpan Pengaturan Tema & Font',
+  saveButtonLabel = 'Simpan Pengaturan Tema, Font & Animasi',
 }: ThemeFontSelectorProps) {
   const [lockedMessage, setLockedMessage] = useState<string | null>(null);
 
   const effectiveMode: ThemeMode = canUsePro ? mode : DEFAULT_THEME_MODE;
   const effectiveAccent: ThemeAccent = canUsePro ? accent : DEFAULT_THEME_ACCENT;
   const effectiveFont: ThemeFont = canUsePro ? font : DEFAULT_THEME_FONT;
+  const effectiveBgAnim: BackgroundAnimationStyle = canUsePro
+    ? backgroundAnimation
+    : DEFAULT_BACKGROUND_ANIMATION;
 
   const activeThemeMeta =
     CURATED_THEMES.find((t) => t.id === effectiveAccent) || CURATED_THEMES[0];
   const activeFontMeta =
     CURATED_FONTS.find((f) => f.id === effectiveFont) || CURATED_FONTS[0];
+  const activeBgAnimMeta =
+    CURATED_BACKGROUND_ANIMATIONS.find((b) => b.id === effectiveBgAnim) ||
+    CURATED_BACKGROUND_ANIMATIONS[0];
 
   const handleSelectMode = (nextMode: ThemeMode) => {
     const check = canUseThemeSelection(canUsePro, { mode: nextMode });
@@ -56,7 +76,12 @@ export function ThemeFontSelector({
       return;
     }
     setLockedMessage(null);
-    onChange({ mode: nextMode, accent: effectiveAccent, font: effectiveFont });
+    onChange({
+      mode: nextMode,
+      accent: effectiveAccent,
+      font: effectiveFont,
+      backgroundAnimation: effectiveBgAnim,
+    });
   };
 
   const handleSelectAccent = (nextAccent: ThemeAccent) => {
@@ -66,7 +91,12 @@ export function ThemeFontSelector({
       return;
     }
     setLockedMessage(null);
-    onChange({ mode: effectiveMode, accent: nextAccent, font: effectiveFont });
+    onChange({
+      mode: effectiveMode,
+      accent: nextAccent,
+      font: effectiveFont,
+      backgroundAnimation: effectiveBgAnim,
+    });
   };
 
   const handleSelectFont = (nextFont: ThemeFont) => {
@@ -76,7 +106,27 @@ export function ThemeFontSelector({
       return;
     }
     setLockedMessage(null);
-    onChange({ mode: effectiveMode, accent: effectiveAccent, font: nextFont });
+    onChange({
+      mode: effectiveMode,
+      accent: effectiveAccent,
+      font: nextFont,
+      backgroundAnimation: effectiveBgAnim,
+    });
+  };
+
+  const handleSelectBgAnim = (nextBgAnim: BackgroundAnimationStyle) => {
+    const check = canUseThemeSelection(canUsePro, { backgroundAnimation: nextBgAnim });
+    if (!check.allowed) {
+      setLockedMessage(check.reason || 'Animasi latar belakang bergerak khusus Mode Pro.');
+      return;
+    }
+    setLockedMessage(null);
+    onChange({
+      mode: effectiveMode,
+      accent: effectiveAccent,
+      font: effectiveFont,
+      backgroundAnimation: nextBgAnim,
+    });
   };
 
   return (
@@ -144,6 +194,8 @@ export function ThemeFontSelector({
             {effectiveMode === 'dark' ? 'Mode Gelap' : 'Mode Terang'}
             {' · '}
             <strong className="text-slate-800 dark:text-slate-200">{activeFontMeta.label}</strong>
+            {' · '}
+            <strong className="text-slate-800 dark:text-slate-200">{activeBgAnimMeta.label}</strong>
           </span>
           <span
             className="inline-flex h-5 items-center rounded-md px-2 text-[11px] font-semibold text-white"
@@ -337,6 +389,151 @@ export function ThemeFontSelector({
                   style={{ fontFamily: item.cssFamily }}
                 >
                   Aa Bb Cc 123 — {item.description}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* 4. Animasi Latar Belakang Bergerak (Mode Pro) */}
+      <div className="space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
+            <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            <span>
+              4. Animasi Latar Belakang Bergerak ({CURATED_BACKGROUND_ANIMATIONS.length} Pilihan)
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            1 Default · {CURATED_BACKGROUND_ANIMATIONS.length - 1} Animasi Pro
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+          {CURATED_BACKGROUND_ANIMATIONS.map((item) => {
+            const active = effectiveBgAnim === item.id;
+            const locked = item.isPro && !canUsePro;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`theme-bg-anim-${item.id}`}
+                onClick={() => handleSelectBgAnim(item.id)}
+                className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition ${
+                  active
+                    ? 'border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-500/30 dark:bg-indigo-950/50'
+                    : locked
+                      ? 'border-slate-200 bg-slate-50/60 opacity-85 hover:border-amber-300 dark:border-slate-800 dark:bg-slate-900/50'
+                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700'
+                }`}
+              >
+                {/* Mini Visual Preview */}
+                <div className="relative mb-2.5 h-12 w-full overflow-hidden rounded-lg border border-slate-200/80 bg-slate-100/80 dark:border-slate-700/80 dark:bg-slate-950/80">
+                  {item.id === 'none' && (
+                    <div className="flex h-full items-center justify-center text-[10px] font-medium text-slate-400 dark:text-slate-500">
+                      Statis · Tanpa Animasi Gerak
+                    </div>
+                  )}
+                  {item.id === 'aurora' && (
+                    <>
+                      <div
+                        className="bg-anim-aurora-a absolute -top-4 -left-4 h-16 w-20 rounded-full blur-md opacity-60"
+                        style={{ backgroundColor: activeThemeMeta.swatch }}
+                      />
+                      <div
+                        className="bg-anim-aurora-b absolute -bottom-4 -right-4 h-16 w-20 rounded-full blur-md opacity-50"
+                        style={{ backgroundColor: activeThemeMeta.accentSoft }}
+                      />
+                    </>
+                  )}
+                  {item.id === 'particles' && (
+                    <svg className="h-full w-full" viewBox="0 0 180 48" fill="none">
+                      <circle cx="24" cy="18" r="3" fill={activeThemeMeta.swatch} opacity="0.65" />
+                      <circle cx="62" cy="34" r="2.2" fill={activeThemeMeta.swatch} opacity="0.45" />
+                      <circle cx="96" cy="14" r="3.6" fill={activeThemeMeta.swatch} opacity="0.55" />
+                      <circle cx="134" cy="30" r="2.6" fill={activeThemeMeta.swatch} opacity="0.6" />
+                      <circle cx="162" cy="16" r="2" fill={activeThemeMeta.swatch} opacity="0.45" />
+                    </svg>
+                  )}
+                  {item.id === 'geometric' && (
+                    <svg className="h-full w-full" viewBox="0 0 180 48" fill="none">
+                      <polygon
+                        points="36,6 52,16 52,32 36,42 20,32 20,16"
+                        stroke={activeThemeMeta.swatch}
+                        strokeWidth="1.2"
+                        opacity="0.55"
+                      />
+                      <rect
+                        x="86"
+                        y="12"
+                        width="24"
+                        height="24"
+                        rx="4"
+                        stroke={activeThemeMeta.swatch}
+                        strokeWidth="1.2"
+                        opacity="0.45"
+                        transform="rotate(24 98 24)"
+                      />
+                      <circle
+                        cx="148"
+                        cy="24"
+                        r="14"
+                        stroke={activeThemeMeta.swatch}
+                        strokeWidth="1.1"
+                        strokeDasharray="4 3"
+                        opacity="0.55"
+                      />
+                    </svg>
+                  )}
+                  {item.id === 'waves' && (
+                    <svg className="h-full w-full" viewBox="0 0 180 48" preserveAspectRatio="none">
+                      <path
+                        d="M0,28 C35,12 70,42 105,26 C135,12 160,34 180,24 L180,48 L0,48 Z"
+                        fill={activeThemeMeta.swatch}
+                        opacity="0.32"
+                      />
+                      <path
+                        d="M0,34 C45,46 90,18 135,34 C155,40 170,32 180,30 L180,48 L0,48 Z"
+                        fill={activeThemeMeta.swatch}
+                        opacity="0.22"
+                      />
+                    </svg>
+                  )}
+                  {item.id === 'constellation' && (
+                    <svg className="h-full w-full" viewBox="0 0 180 48" fill="none">
+                      <line x1="22" y1="30" x2="64" y2="14" stroke={activeThemeMeta.swatch} strokeWidth="0.9" opacity="0.38" />
+                      <line x1="64" y1="14" x2="112" y2="32" stroke={activeThemeMeta.swatch} strokeWidth="0.9" opacity="0.38" />
+                      <line x1="112" y1="32" x2="156" y2="16" stroke={activeThemeMeta.swatch} strokeWidth="0.9" opacity="0.38" />
+                      <line x1="64" y1="14" x2="156" y2="16" stroke={activeThemeMeta.swatch} strokeWidth="0.8" opacity="0.22" />
+                      <circle cx="22" cy="30" r="2.4" fill={activeThemeMeta.swatch} opacity="0.7" />
+                      <circle cx="64" cy="14" r="2.8" fill={activeThemeMeta.swatch} opacity="0.75" />
+                      <circle cx="112" cy="32" r="2.4" fill={activeThemeMeta.swatch} opacity="0.7" />
+                      <circle cx="156" cy="16" r="2.6" fill={activeThemeMeta.swatch} opacity="0.75" />
+                    </svg>
+                  )}
+                </div>
+
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      {item.label}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      {item.tagline}
+                    </div>
+                  </div>
+                  {active ? (
+                    <Check className="h-4 w-4 shrink-0 text-indigo-600 dark:text-indigo-400" />
+                  ) : locked ? (
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  ) : item.isPro ? (
+                    <Crown className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+                  ) : null}
+                </div>
+
+                <div className="mt-2 text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                  {item.isPro ? (locked ? 'Terkunci · Pro' : 'Fitur Pro') : 'Default'}
                 </div>
               </button>
             );

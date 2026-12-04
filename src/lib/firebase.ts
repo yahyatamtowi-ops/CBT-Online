@@ -104,6 +104,11 @@ WORKSPACE_SCOPES.forEach((scope) => {
   googleAuthProvider.addScope(scope);
 });
 
+// Minimal-scope Google Auth provider dedicated to Super Admin Pusat sign-in
+// (requests only identity/email; does NOT ask for Google Drive or Sheets permissions)
+export const superAdminGoogleProvider = new GoogleAuthProvider();
+superAdminGoogleProvider.setCustomParameters({ prompt: 'select_account' });
+
 // Strictly in-memory OAuth access token cache (never persisted in localStorage/sessionStorage)
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
@@ -229,6 +234,52 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
       throw new Error('Jendela login Google ditutup sebelum selesai.');
     }
     throw err;
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export async function signInSuperAdminWithGoogle(): Promise<{
+  idToken: string;
+  email: string;
+  displayName: string;
+  photoURL: string | null;
+}> {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(firebaseAuth, superAdminGoogleProvider);
+    const idToken = await result.user.getIdToken(true);
+    return {
+      idToken,
+      email: result.user.email || '',
+      displayName: result.user.displayName || 'Super Admin Pusat',
+      photoURL: result.user.photoURL || null,
+    };
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'domain ini';
+      throw new Error(
+        `Domain "${host}" belum terdaftar di Firebase Authentication (Authorized domains). Tambahkan domain ini di Firebase Console terlebih dahulu.`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error(
+        'Popup login Google diblokir oleh browser. Izinkan popup untuk situs ini lalu klik tombol Masuk dengan Google kembali.'
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Jendela pemilihan Akun Google ditutup sebelum proses login selesai.');
+    }
+    if (code === 'auth/network-request-failed') {
+      throw new Error('Gagal terhubung ke layanan autentikasi Google. Periksa koneksi internet Anda.');
+    }
+    throw err instanceof Error
+      ? err
+      : new Error('Gagal masuk menggunakan Akun Google. Silakan coba lagi.');
   } finally {
     isSigningIn = false;
   }

@@ -171,6 +171,12 @@ export function ExamPackageManager({
       isPublished,
       allowIndependentAccess,
     });
+    if (!id) {
+      setFeedback(
+        `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian. Aktifkan Mode Pro untuk menambah paket.`
+      );
+      return;
+    }
     onSelectPackage(id);
     setShowForm(false);
     setFeedback(editingId ? 'Paket ujian berhasil diperbarui.' : 'Paket ujian baru berhasil dibuat.');

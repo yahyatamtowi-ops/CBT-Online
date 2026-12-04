@@ -430,11 +430,12 @@ export function GlobalSecuritySettings({
             mode={db.theme.mode}
             accent={db.theme.accent}
             font={db.theme.font || 'plus-jakarta'}
+            backgroundAnimation={db.theme.backgroundAnimation || 'none'}
             canUsePro={isProActive}
-            scopeNote="Tema warna, mode gelap, dan font langsung diterapkan ke seluruh portal sekolah (Admin, Guru, Pengawas, dan Siswa)."
+            scopeNote="Tema warna, mode gelap, jenis font, dan animasi latar belakang langsung diterapkan ke seluruh portal sekolah (Admin, Guru, Pengawas, dan Siswa)."
             onChange={(next) => {
               updateThemeConfig(next);
-              setNotice('Pengaturan tema dan font sekolah berhasil diterapkan.');
+              setNotice('Pengaturan tema, font, dan animasi latar sekolah berhasil diterapkan.');
             }}
             onRequestUpgrade={onOpenModePro}
           />

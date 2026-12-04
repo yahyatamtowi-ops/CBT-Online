@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useCBT } from '../../context/CBTContext';
 import {
   findStudentPackageAttempt,
+  getQuestionsForPackage,
   resolveEffectiveAttemptStatus,
 } from '../../utils/cbtLogic';
 import { ExamResultView } from './ExamResultView';
@@ -12,7 +13,7 @@ import { StudentExamDashboard } from './StudentExamDashboard';
 type StudentPortalView = 'dashboard' | 'preflight' | 'workspace' | 'result';
 
 export function StudentPortal() {
-  const { db, session, logout, startOrResumeAttempt } = useCBT();
+  const { db, session, logout, startOrResumeAttempt, refreshSchoolDataFromServer } = useCBT();
   const [view, setView] = useState<StudentPortalView>('dashboard');
   const [selectedPackageId, setSelectedPackageId] = useState<string | undefined>(
     session?.packageId
@@ -70,6 +71,16 @@ export function StudentPortal() {
     }
   }, [effectiveStatus, existingAttempt, view]);
 
+  const pkgQuestions = examPackage
+    ? getQuestionsForPackage(db.questions, examPackage.id)
+    : [];
+
+  useEffect(() => {
+    if (examPackage && pkgQuestions.length === 0) {
+      void refreshSchoolDataFromServer();
+    }
+  }, [examPackage?.id, pkgQuestions.length, refreshSchoolDataFromServer]);
+
   if (!student) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-center space-y-4">
@@ -104,8 +115,6 @@ export function StudentPortal() {
       />
     );
   }
-
-  const pkgQuestions = db.questions.filter((q) => q.packageId === examPackage.id);
 
   // If the selected exam is already completed or locked, show result view with option to return to dashboard
   if (
