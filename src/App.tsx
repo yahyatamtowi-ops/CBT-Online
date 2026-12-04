@@ -121,7 +121,7 @@ function SchoolPortalGate({
   slug: string;
   initialStaffRole?: 'teacher' | 'proctor' | null;
 }) {
-  const { publicSchools, lookupSchool, navigate } = usePlatform();
+  const { publicSchools, publicStatus, lookupSchool, navigate } = usePlatform();
   const [resolvedSchool, setResolvedSchool] = useState<PublicSchoolInfo | null>(() =>
     publicSchools.find((s) => s.slug.toLowerCase() === slug.toLowerCase()) || null
   );
@@ -239,7 +239,11 @@ function SchoolPortalGate({
   }
 
   return (
-    <CBTProvider key={resolvedSchool.id} school={resolvedSchool}>
+    <CBTProvider
+      key={resolvedSchool.id}
+      school={resolvedSchool}
+      platformSettings={publicStatus?.settings}
+    >
       <SchoolExamPortalRouter initialStaffRole={initialStaffRole ?? null} />
     </CBTProvider>
   );
@@ -308,6 +312,7 @@ function MultiSchoolRouter() {
   const {
     route,
     navigate,
+    publicStatus,
     superAdminSession,
     schoolAdminSession,
     activeSchoolAdminSchool,
@@ -336,6 +341,7 @@ function MultiSchoolRouter() {
       <CBTProvider
         key={`admin-${activeSchoolAdminSchool.id}`}
         school={activeSchoolAdminSchool}
+        platformSettings={publicStatus?.settings}
         externalAdminSession={schoolAdminSession}
         onExternalAdminLogout={() => {
           void logoutSchoolAdmin();

@@ -398,4 +398,85 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     assert.equal(afterSchool.maxStudents, 72);
     assert.equal(afterSchool.proExpiresAt, undefined);
   });
+
+  it('persists custom Pro & Regular quotas in Pengaturan Harga & Kuota, propagates them to plans, and reverts expired Pro to configured regularMaxStudents', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const quotaRes = store.updateSettings(
+      {
+        proPriceMonthlyIdr: 299000,
+        proPriceSemesterIdr: 1299000,
+        proPriceAnnualIdr: 2299000,
+        proQuotaMonthly: 2500,
+        proQuotaSemester: 4200,
+        proQuotaAnnual: 7500,
+        regularMaxStudents: 108,
+        regularMaxClasses: 3,
+        regularMaxTeachers: 4,
+        regularMaxSchedulesPerTeacher: 2,
+      },
+      'Super Admin Pusat'
+    );
+    assert.equal(quotaRes.ok, true);
+    if (!quotaRes.ok) return;
+    assert.equal(quotaRes.settings.proQuotaMonthly, 2500);
+    assert.equal(quotaRes.settings.proQuotaSemester, 4200);
+    assert.equal(quotaRes.settings.proQuotaAnnual, 7500);
+    assert.equal(quotaRes.settings.regularMaxStudents, 108);
+    assert.equal(quotaRes.settings.regularMaxClasses, 3);
+    assert.equal(quotaRes.settings.regularMaxTeachers, 4);
+    assert.equal(quotaRes.settings.regularMaxSchedulesPerTeacher, 2);
+
+    const proOverview = store.getSchoolProOverview(DEFAULT_SCHOOL_ID);
+    assert.equal(proOverview.ok, true);
+    if (!proOverview.ok) return;
+    const monthly = proOverview.payload.plans.find((p) => p.id === 'pro_monthly');
+    const semester = proOverview.payload.plans.find((p) => p.id === 'pro_semester');
+    const annual = proOverview.payload.plans.find((p) => p.id === 'pro_annual');
+    assert.equal(monthly?.maxStudentsQuota, 2500);
+    assert.equal(semester?.maxStudentsQuota, 4200);
+    assert.equal(annual?.maxStudentsQuota, 7500);
+    assert.ok(annual?.highlights.some((h) => h.includes('7.500')));
+
+    // Approve Pro Annual -> school receives custom 7500 quota
+    const pngBase64 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 3),
+    ]).toString('base64');
+    const req = store.submitProUpgradeRequest(
+      DEFAULT_SCHOOL_ID,
+      {
+        planId: 'pro_annual',
+        paymentMethod: 'Transfer Rekening Bank',
+        senderName: 'Bendahara Sekolah',
+        proof: {
+          fileName: 'bukti.png',
+          mimeType: 'image/png',
+          dataUrl: `data:image/png;base64,${pngBase64}`,
+        },
+      },
+      'Admin SMAN 1 Kabun'
+    );
+    assert.equal(req.ok, true);
+    if (!req.ok) return;
+
+    const approved = store.reviewProUpgradeRequest(
+      req.request.id,
+      { status: 'approved' },
+      'Super Admin Pusat'
+    );
+    assert.equal(approved.ok, true);
+    if (!approved.ok || !approved.school?.proExpiresAt) return;
+    assert.equal(approved.school.maxStudents, 7500);
+
+    // Expire subscription -> school reverts to custom regularMaxStudents (108)
+    const expiredAt = Date.parse(approved.school.proExpiresAt) + 60_000;
+    assert.equal(store.reconcileExpiredProSubscriptions(expiredAt), true);
+    const revertedSchool = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.equal(revertedSchool?.proStatus, 'free');
+    assert.equal(revertedSchool?.maxStudents, 108);
+  });
 });

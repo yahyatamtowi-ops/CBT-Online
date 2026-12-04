@@ -18,6 +18,7 @@ import {
   buildProPlanOptions,
   canSchoolAdminLogin,
   DEFAULT_PRO_PRICES,
+  DEFAULT_PRO_QUOTAS,
   DEFAULT_SCHOOL_ID,
   DEFAULT_SCHOOL_SLUG,
   ensureUniqueSchoolSlug,
@@ -160,6 +161,13 @@ function createInitialRegistry(): PlatformRegistryFile {
       proPriceMonthlyIdr: DEFAULT_PRO_PRICES.pro_monthly,
       proPriceSemesterIdr: DEFAULT_PRO_PRICES.pro_semester,
       proPriceAnnualIdr: DEFAULT_PRO_PRICES.pro_annual,
+      proQuotaMonthly: DEFAULT_PRO_QUOTAS.pro_monthly,
+      proQuotaSemester: DEFAULT_PRO_QUOTAS.pro_semester,
+      proQuotaAnnual: DEFAULT_PRO_QUOTAS.pro_annual,
+      regularMaxStudents: REGULAR_LIMITS.maxStudents,
+      regularMaxClasses: REGULAR_LIMITS.maxClasses,
+      regularMaxTeachers: REGULAR_LIMITS.maxTeachers,
+      regularMaxSchedulesPerTeacher: REGULAR_LIMITS.maxSchedulesPerTeacher,
       proPaymentBankEnabled: true,
       proPaymentBankName: 'Bank BRI / BSI / Mandiri',
       proPaymentAccountNumber: '1234-01-009876-50-1',
@@ -271,13 +279,19 @@ export class PlatformRegistryStore {
           school.proPlanName = undefined;
           school.proActivatedAt = undefined;
           school.proExpiresAt = undefined;
-          school.maxStudents = REGULAR_LIMITS.maxStudents;
+          const fallbackRegQuota =
+            typeof this.data.settings.regularMaxStudents === 'number' &&
+            Number.isFinite(this.data.settings.regularMaxStudents) &&
+            this.data.settings.regularMaxStudents >= 10
+              ? Math.round(this.data.settings.regularMaxStudents)
+              : REGULAR_LIMITS.maxStudents;
+          school.maxStudents = fallbackRegQuota;
           school.updatedAt = nowIso;
           this.addAudit(
             'super_admin',
             'Sistem Otomatis',
             'Masa Aktif Mode Pro Berakhir',
-            `${school.schoolName} (${prevPlan}) otomatis dikembalikan ke Mode Reguler (kuota ${REGULAR_LIMITS.maxStudents} siswa & pengaturan default).`,
+            `${school.schoolName} (${prevPlan}) otomatis dikembalikan ke Mode Reguler (kuota ${fallbackRegQuota} siswa & pengaturan default).`,
             school.id
           );
           changed = true;
@@ -1254,8 +1268,10 @@ export class PlatformRegistryStore {
           : this.data.settings.allowSelfRegistration,
       defaultMaxStudents:
         typeof patch.defaultMaxStudents === 'number' && Number.isFinite(patch.defaultMaxStudents)
-          ? Math.max(50, Math.min(50000, Math.round(patch.defaultMaxStudents)))
-          : this.data.settings.defaultMaxStudents,
+          ? Math.max(10, Math.min(50000, Math.round(patch.defaultMaxStudents)))
+          : typeof patch.regularMaxStudents === 'number' && Number.isFinite(patch.regularMaxStudents)
+            ? Math.max(10, Math.min(5000, Math.round(patch.regularMaxStudents)))
+            : this.data.settings.defaultMaxStudents,
       announcementActive:
         typeof patch.announcementActive === 'boolean'
           ? patch.announcementActive
@@ -1280,6 +1296,36 @@ export class PlatformRegistryStore {
         typeof patch.proPriceAnnualIdr === 'number' && Number.isFinite(patch.proPriceAnnualIdr)
           ? Math.max(1000, Math.min(100000000, Math.round(patch.proPriceAnnualIdr)))
           : this.data.settings.proPriceAnnualIdr ?? DEFAULT_PRO_PRICES.pro_annual,
+      proQuotaMonthly:
+        typeof patch.proQuotaMonthly === 'number' && Number.isFinite(patch.proQuotaMonthly)
+          ? Math.max(100, Math.min(50000, Math.round(patch.proQuotaMonthly)))
+          : this.data.settings.proQuotaMonthly ?? DEFAULT_PRO_QUOTAS.pro_monthly,
+      proQuotaSemester:
+        typeof patch.proQuotaSemester === 'number' && Number.isFinite(patch.proQuotaSemester)
+          ? Math.max(100, Math.min(50000, Math.round(patch.proQuotaSemester)))
+          : this.data.settings.proQuotaSemester ?? DEFAULT_PRO_QUOTAS.pro_semester,
+      proQuotaAnnual:
+        typeof patch.proQuotaAnnual === 'number' && Number.isFinite(patch.proQuotaAnnual)
+          ? Math.max(100, Math.min(50000, Math.round(patch.proQuotaAnnual)))
+          : this.data.settings.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual,
+      regularMaxStudents:
+        typeof patch.regularMaxStudents === 'number' && Number.isFinite(patch.regularMaxStudents)
+          ? Math.max(10, Math.min(5000, Math.round(patch.regularMaxStudents)))
+          : this.data.settings.regularMaxStudents ?? REGULAR_LIMITS.maxStudents,
+      regularMaxClasses:
+        typeof patch.regularMaxClasses === 'number' && Number.isFinite(patch.regularMaxClasses)
+          ? Math.max(1, Math.min(200, Math.round(patch.regularMaxClasses)))
+          : this.data.settings.regularMaxClasses ?? REGULAR_LIMITS.maxClasses,
+      regularMaxTeachers:
+        typeof patch.regularMaxTeachers === 'number' && Number.isFinite(patch.regularMaxTeachers)
+          ? Math.max(1, Math.min(200, Math.round(patch.regularMaxTeachers)))
+          : this.data.settings.regularMaxTeachers ?? REGULAR_LIMITS.maxTeachers,
+      regularMaxSchedulesPerTeacher:
+        typeof patch.regularMaxSchedulesPerTeacher === 'number' &&
+        Number.isFinite(patch.regularMaxSchedulesPerTeacher)
+          ? Math.max(1, Math.min(50, Math.round(patch.regularMaxSchedulesPerTeacher)))
+          : this.data.settings.regularMaxSchedulesPerTeacher ??
+            REGULAR_LIMITS.maxSchedulesPerTeacher,
       proPaymentBankEnabled:
         typeof patch.proPaymentBankEnabled === 'boolean'
           ? patch.proPaymentBankEnabled

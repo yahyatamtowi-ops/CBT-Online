@@ -31,6 +31,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  Users,
   Wallet,
   X,
   XCircle,
@@ -55,6 +56,7 @@ import type {
 } from '../../types/platform';
 import {
   DEFAULT_PRO_PRICES,
+  DEFAULT_PRO_QUOTAS,
   buildAbsoluteUrl,
   buildSchoolAdminLoginPath,
   buildSchoolPortalPath,
@@ -66,6 +68,7 @@ import {
   DEFAULT_THEME_ACCENT,
   DEFAULT_THEME_FONT,
   DEFAULT_THEME_MODE,
+  REGULAR_LIMITS,
   applyThemeAndFontToDocument,
   validateQrisImageDataUrl,
 } from '../../utils/proEntitlements';
@@ -257,6 +260,41 @@ export function SuperAdminPortal() {
         res.data.settings.proPriceAnnualIdr >= 1000
           ? res.data.settings.proPriceAnnualIdr
           : DEFAULT_PRO_PRICES.pro_annual,
+      proQuotaMonthly:
+        typeof res.data.settings.proQuotaMonthly === 'number' &&
+        res.data.settings.proQuotaMonthly >= 100
+          ? res.data.settings.proQuotaMonthly
+          : DEFAULT_PRO_QUOTAS.pro_monthly,
+      proQuotaSemester:
+        typeof res.data.settings.proQuotaSemester === 'number' &&
+        res.data.settings.proQuotaSemester >= 100
+          ? res.data.settings.proQuotaSemester
+          : DEFAULT_PRO_QUOTAS.pro_semester,
+      proQuotaAnnual:
+        typeof res.data.settings.proQuotaAnnual === 'number' &&
+        res.data.settings.proQuotaAnnual >= 100
+          ? res.data.settings.proQuotaAnnual
+          : DEFAULT_PRO_QUOTAS.pro_annual,
+      regularMaxStudents:
+        typeof res.data.settings.regularMaxStudents === 'number' &&
+        res.data.settings.regularMaxStudents >= 10
+          ? res.data.settings.regularMaxStudents
+          : REGULAR_LIMITS.maxStudents,
+      regularMaxClasses:
+        typeof res.data.settings.regularMaxClasses === 'number' &&
+        res.data.settings.regularMaxClasses >= 1
+          ? res.data.settings.regularMaxClasses
+          : REGULAR_LIMITS.maxClasses,
+      regularMaxTeachers:
+        typeof res.data.settings.regularMaxTeachers === 'number' &&
+        res.data.settings.regularMaxTeachers >= 1
+          ? res.data.settings.regularMaxTeachers
+          : REGULAR_LIMITS.maxTeachers,
+      regularMaxSchedulesPerTeacher:
+        typeof res.data.settings.regularMaxSchedulesPerTeacher === 'number' &&
+        res.data.settings.regularMaxSchedulesPerTeacher >= 1
+          ? res.data.settings.regularMaxSchedulesPerTeacher
+          : REGULAR_LIMITS.maxSchedulesPerTeacher,
     });
     setSaPassForm((prev) => ({
       ...prev,
@@ -511,6 +549,16 @@ export function SuperAdminPortal() {
     const monthly = Math.round(Number(settingsForm.proPriceMonthlyIdr ?? DEFAULT_PRO_PRICES.pro_monthly));
     const semester = Math.round(Number(settingsForm.proPriceSemesterIdr ?? DEFAULT_PRO_PRICES.pro_semester));
     const annual = Math.round(Number(settingsForm.proPriceAnnualIdr ?? DEFAULT_PRO_PRICES.pro_annual));
+    const quotaMonthly = Math.round(Number(settingsForm.proQuotaMonthly ?? DEFAULT_PRO_QUOTAS.pro_monthly));
+    const quotaSemester = Math.round(Number(settingsForm.proQuotaSemester ?? DEFAULT_PRO_QUOTAS.pro_semester));
+    const quotaAnnual = Math.round(Number(settingsForm.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual));
+    const regStudents = Math.round(Number(settingsForm.regularMaxStudents ?? REGULAR_LIMITS.maxStudents));
+    const regClasses = Math.round(Number(settingsForm.regularMaxClasses ?? REGULAR_LIMITS.maxClasses));
+    const regTeachers = Math.round(Number(settingsForm.regularMaxTeachers ?? REGULAR_LIMITS.maxTeachers));
+    const regSchedules = Math.round(
+      Number(settingsForm.regularMaxSchedulesPerTeacher ?? REGULAR_LIMITS.maxSchedulesPerTeacher)
+    );
+
     if (
       !Number.isFinite(monthly) || monthly < 1000 || monthly > 100_000_000 ||
       !Number.isFinite(semester) || semester < 1000 || semester > 100_000_000 ||
@@ -519,18 +567,44 @@ export function SuperAdminPortal() {
       showToast('error', 'Harga setiap paket Mode Pro harus berada di antara Rp 1.000 hingga Rp 100.000.000.');
       return;
     }
+    if (
+      !Number.isFinite(quotaMonthly) || quotaMonthly < 100 || quotaMonthly > 50_000 ||
+      !Number.isFinite(quotaSemester) || quotaSemester < 100 || quotaSemester > 50_000 ||
+      !Number.isFinite(quotaAnnual) || quotaAnnual < 100 || quotaAnnual > 50_000
+    ) {
+      showToast('error', 'Kuota siswa paket Mode Pro harus berada di antara 100 hingga 50.000 siswa.');
+      return;
+    }
+    if (
+      !Number.isFinite(regStudents) || regStudents < 10 || regStudents > 5_000 ||
+      !Number.isFinite(regClasses) || regClasses < 1 || regClasses > 200 ||
+      !Number.isFinite(regTeachers) || regTeachers < 1 || regTeachers > 200 ||
+      !Number.isFinite(regSchedules) || regSchedules < 1 || regSchedules > 50
+    ) {
+      showToast('error', 'Nilai pengatur kuota Mode Reguler berada di luar batas yang diperbolehkan.');
+      return;
+    }
+
     setSavingSettings(true);
     const res = await updatePlatformSettings({
       proPriceMonthlyIdr: monthly,
       proPriceSemesterIdr: semester,
       proPriceAnnualIdr: annual,
+      proQuotaMonthly: quotaMonthly,
+      proQuotaSemester: quotaSemester,
+      proQuotaAnnual: quotaAnnual,
+      regularMaxStudents: regStudents,
+      regularMaxClasses: regClasses,
+      regularMaxTeachers: regTeachers,
+      regularMaxSchedulesPerTeacher: regSchedules,
+      defaultMaxStudents: regStudents,
     });
     setSavingSettings(false);
     if (!res.ok) {
-      showToast('error', res.error || 'Gagal menyimpan harga paket Mode Pro.');
+      showToast('error', res.error || 'Gagal menyimpan pengaturan harga & kuota.');
       return;
     }
-    showToast('success', 'Pengaturan harga Mode Pro berhasil diperbarui untuk seluruh sekolah.');
+    showToast('success', 'Pengaturan harga & kuota berhasil diperbarui untuk seluruh sekolah.');
     await loadOverview();
   };
 
@@ -1506,7 +1580,7 @@ export function SuperAdminPortal() {
                       },
                       {
                         id: 'pricing',
-                        label: 'Pengaturan Harga',
+                        label: 'Pengaturan Harga & Kuota',
                         icon: Tag,
                       },
                       {
@@ -1790,32 +1864,38 @@ export function SuperAdminPortal() {
                   </div>
                 )}
 
-                {/* SUB-TAB 4B: PENGATURAN HARGA MODE PRO */}
+                {/* SUB-TAB 4B: PENGATURAN HARGA & KUOTA */}
                 {proSubTab === 'pricing' && settingsForm && (
                   <form
                     onSubmit={handleSaveProPricing}
                     data-testid="superadmin-pro-pricing-form"
-                    className="space-y-5 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+                    className="space-y-6 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
                   >
                     <div className="border-b border-slate-100 pb-3.5 dark:border-slate-800">
                       <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
                         <Tag className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                        <span>Pengaturan Harga Paket Mode Pro</span>
+                        <span>Pengaturan Harga & Kuota Paket Mode Pro</span>
                       </h3>
                       <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                        Nominal di bawah ini langsung tampil pada halaman aktivasi Mode Pro seluruh
-                        Admin Sekolah dan menjadi acuan tagihan saat pengajuan baru dikirim.
+                        Nominal harga dan kuota maksimal siswa di bawah ini langsung tampil pada
+                        halaman Mode Pro seluruh Admin Sekolah dan diterapkan otomatis saat paket
+                        disetujui.
                       </p>
                     </div>
 
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+                      <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-950/50">
                         <div>
                           <div className="text-xs font-bold text-slate-900 dark:text-white">
                             Mode Pro Bulanan
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Masa aktif 1 bulan · Kuota s.d. 2.000 siswa
+                            Masa aktif 1 bulan · Kuota s.d.{' '}
+                            {(
+                              Number(settingsForm.proQuotaMonthly ?? DEFAULT_PRO_QUOTAS.pro_monthly) ||
+                              DEFAULT_PRO_QUOTAS.pro_monthly
+                            ).toLocaleString('id-ID')}{' '}
+                            siswa
                           </div>
                         </div>
                         <div>
@@ -1839,6 +1919,27 @@ export function SuperAdminPortal() {
                             className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
                           />
                         </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            Kuota Maksimal Siswa
+                          </label>
+                          <input
+                            type="number"
+                            min={100}
+                            max={50000}
+                            step={50}
+                            required
+                            data-testid="pro-quota-monthly-input"
+                            value={settingsForm.proQuotaMonthly ?? DEFAULT_PRO_QUOTAS.pro_monthly}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                proQuotaMonthly: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                        </div>
                         <div className="rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
                           <div className="text-[10px] text-slate-500">Pratinjau Tampil</div>
                           <div className="font-mono text-base font-extrabold text-indigo-700 tabular-nums dark:text-indigo-300">
@@ -1846,16 +1947,30 @@ export function SuperAdminPortal() {
                               Number(settingsForm.proPriceMonthlyIdr ?? DEFAULT_PRO_PRICES.pro_monthly) || 0
                             )}
                           </div>
+                          <div className="mt-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Maks.{' '}
+                            <span className="font-mono font-semibold tabular-nums">
+                              {(
+                                Number(settingsForm.proQuotaMonthly ?? DEFAULT_PRO_QUOTAS.pro_monthly) || 0
+                              ).toLocaleString('id-ID')}
+                            </span>{' '}
+                            siswa
+                          </div>
                         </div>
                       </div>
 
-                      <div className="space-y-2.5 rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/20">
+                      <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/30 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/20">
                         <div>
                           <div className="text-xs font-bold text-slate-900 dark:text-white">
                             Mode Pro Semester
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Masa aktif 6 bulan · Kuota s.d. 3.500 siswa
+                            Masa aktif 6 bulan · Kuota s.d.{' '}
+                            {(
+                              Number(settingsForm.proQuotaSemester ?? DEFAULT_PRO_QUOTAS.pro_semester) ||
+                              DEFAULT_PRO_QUOTAS.pro_semester
+                            ).toLocaleString('id-ID')}{' '}
+                            siswa
                           </div>
                         </div>
                         <div>
@@ -1874,6 +1989,27 @@ export function SuperAdminPortal() {
                               setSettingsForm({
                                 ...settingsForm,
                                 proPriceSemesterIdr: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            Kuota Maksimal Siswa
+                          </label>
+                          <input
+                            type="number"
+                            min={100}
+                            max={50000}
+                            step={50}
+                            required
+                            data-testid="pro-quota-semester-input"
+                            value={settingsForm.proQuotaSemester ?? DEFAULT_PRO_QUOTAS.pro_semester}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                proQuotaSemester: Number(e.target.value) || 0,
                               })
                             }
                             className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
@@ -1898,16 +2034,30 @@ export function SuperAdminPortal() {
                               ) || 0
                             )}
                           </div>
+                          <div className="mt-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Maks.{' '}
+                            <span className="font-mono font-semibold tabular-nums">
+                              {(
+                                Number(settingsForm.proQuotaSemester ?? DEFAULT_PRO_QUOTAS.pro_semester) || 0
+                              ).toLocaleString('id-ID')}
+                            </span>{' '}
+                            siswa
+                          </div>
                         </div>
                       </div>
 
-                      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-950/50">
+                      <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/50 p-4 dark:border-slate-800 dark:bg-slate-950/50">
                         <div>
                           <div className="text-xs font-bold text-slate-900 dark:text-white">
                             Mode Pro Tahunan
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Masa aktif 12 bulan · Kuota s.d. 5.000 siswa
+                            Masa aktif 12 bulan · Kuota s.d.{' '}
+                            {(
+                              Number(settingsForm.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual) ||
+                              DEFAULT_PRO_QUOTAS.pro_annual
+                            ).toLocaleString('id-ID')}{' '}
+                            siswa
                           </div>
                         </div>
                         <div>
@@ -1931,6 +2081,27 @@ export function SuperAdminPortal() {
                             className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
                           />
                         </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            Kuota Maksimal Siswa
+                          </label>
+                          <input
+                            type="number"
+                            min={100}
+                            max={50000}
+                            step={50}
+                            required
+                            data-testid="pro-quota-annual-input"
+                            value={settingsForm.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                proQuotaAnnual: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                        </div>
                         <div className="rounded-lg border border-slate-200/80 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
                           <div className="text-[10px] text-slate-500">
                             Pratinjau Tampil (≈{' '}
@@ -1948,6 +2119,147 @@ export function SuperAdminPortal() {
                               Number(settingsForm.proPriceAnnualIdr ?? DEFAULT_PRO_PRICES.pro_annual) || 0
                             )}
                           </div>
+                          <div className="mt-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                            Maks.{' '}
+                            <span className="font-mono font-semibold tabular-nums">
+                              {(
+                                Number(settingsForm.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual) || 0
+                              ).toLocaleString('id-ID')}
+                            </span>{' '}
+                            siswa
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Pengatur Kuota Mode Reguler */}
+                    <div
+                      data-testid="regular-quota-settings-section"
+                      className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h4 className="flex items-center gap-2 text-xs font-bold text-slate-900 dark:text-white">
+                            <Users className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                            <span>Pengatur Kuota Mode Reguler (Bawaan Sekolah Gratis)</span>
+                          </h4>
+                          <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            Atur batas kapasitas siswa, kelas, guru, dan jadwal untuk sekolah dengan
+                            Mode Reguler serta batas otomatis saat masa aktif Mode Pro habis.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="reset-default-quotas-btn"
+                          onClick={() =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              proQuotaMonthly: DEFAULT_PRO_QUOTAS.pro_monthly,
+                              proQuotaSemester: DEFAULT_PRO_QUOTAS.pro_semester,
+                              proQuotaAnnual: DEFAULT_PRO_QUOTAS.pro_annual,
+                              regularMaxStudents: REGULAR_LIMITS.maxStudents,
+                              regularMaxClasses: REGULAR_LIMITS.maxClasses,
+                              regularMaxTeachers: REGULAR_LIMITS.maxTeachers,
+                              regularMaxSchedulesPerTeacher: REGULAR_LIMITS.maxSchedulesPerTeacher,
+                            })
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                        >
+                          Kembalikan Default Kuota
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Maks. Siswa (Reguler)
+                          </label>
+                          <input
+                            type="number"
+                            min={10}
+                            max={5000}
+                            step={1}
+                            required
+                            data-testid="regular-quota-students-input"
+                            value={settingsForm.regularMaxStudents ?? REGULAR_LIMITS.maxStudents}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                regularMaxStudents: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                          <div className="mt-1 text-[10px] text-slate-500">Default: 72 siswa</div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Maks. Kelas (Reguler)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            step={1}
+                            required
+                            data-testid="regular-quota-classes-input"
+                            value={settingsForm.regularMaxClasses ?? REGULAR_LIMITS.maxClasses}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                regularMaxClasses: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                          <div className="mt-1 text-[10px] text-slate-500">Default: 2 kelas</div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Maks. Guru (Reguler)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            step={1}
+                            required
+                            data-testid="regular-quota-teachers-input"
+                            value={settingsForm.regularMaxTeachers ?? REGULAR_LIMITS.maxTeachers}
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                regularMaxTeachers: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                          <div className="mt-1 text-[10px] text-slate-500">Default: 2 guru</div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                            Maks. Jadwal / Guru
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={50}
+                            step={1}
+                            required
+                            data-testid="regular-quota-schedules-input"
+                            value={
+                              settingsForm.regularMaxSchedulesPerTeacher ??
+                              REGULAR_LIMITS.maxSchedulesPerTeacher
+                            }
+                            onChange={(e) =>
+                              setSettingsForm({
+                                ...settingsForm,
+                                regularMaxSchedulesPerTeacher: Number(e.target.value) || 0,
+                              })
+                            }
+                            className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm font-semibold tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                          />
+                          <div className="mt-1 text-[10px] text-slate-500">Default: 1 jadwal/guru</div>
                         </div>
                       </div>
                     </div>
@@ -1955,7 +2267,15 @@ export function SuperAdminPortal() {
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         Saat masa aktif Mode Pro berakhir, sistem otomatis mengembalikan sekolah ke
-                        Mode Reguler (72 siswa / 2 kelas) dan mengatur ulang pengaturan Pro ke bawaan.
+                        Mode Reguler (
+                        {(
+                          Number(settingsForm.regularMaxStudents ?? REGULAR_LIMITS.maxStudents) ||
+                          REGULAR_LIMITS.maxStudents
+                        ).toLocaleString('id-ID')}{' '}
+                        siswa /{' '}
+                        {Number(settingsForm.regularMaxClasses ?? REGULAR_LIMITS.maxClasses) ||
+                          REGULAR_LIMITS.maxClasses}{' '}
+                        kelas) dan mengatur ulang pengaturan Pro ke bawaan.
                       </p>
                       <button
                         type="submit"
@@ -1963,7 +2283,7 @@ export function SuperAdminPortal() {
                         disabled={savingSettings}
                         className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
                       >
-                        {savingSettings ? 'Menyimpan...' : 'Simpan Harga Mode Pro'}
+                        {savingSettings ? 'Menyimpan...' : 'Simpan Harga & Kuota'}
                       </button>
                     </div>
                   </form>

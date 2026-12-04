@@ -46,6 +46,12 @@ export const DEFAULT_PRO_PRICES = {
   pro_annual: 1499000,
 } as const;
 
+export const DEFAULT_PRO_QUOTAS = {
+  pro_monthly: 2000,
+  pro_semester: 3500,
+  pro_annual: 5000,
+} as const;
+
 export const PRO_PLAN_OPTIONS: readonly ProPlanOption[] = [
   {
     id: 'pro_monthly',
@@ -110,7 +116,12 @@ export function isValidNpsn(npsn: string): boolean {
 export function buildProPlanOptions(
   settings?: Pick<
     PlatformSettings,
-    'proPriceMonthlyIdr' | 'proPriceSemesterIdr' | 'proPriceAnnualIdr'
+    | 'proPriceMonthlyIdr'
+    | 'proPriceSemesterIdr'
+    | 'proPriceAnnualIdr'
+    | 'proQuotaMonthly'
+    | 'proQuotaSemester'
+    | 'proQuotaAnnual'
   > | null
 ): ProPlanOption[] {
   const monthly =
@@ -132,23 +143,63 @@ export function buildProPlanOptions(
       ? Math.round(settings.proPriceAnnualIdr)
       : DEFAULT_PRO_PRICES.pro_annual;
 
+  const quotaMonthly =
+    typeof settings?.proQuotaMonthly === 'number' &&
+    Number.isFinite(settings.proQuotaMonthly) &&
+    settings.proQuotaMonthly >= 100
+      ? Math.min(50000, Math.round(settings.proQuotaMonthly))
+      : DEFAULT_PRO_QUOTAS.pro_monthly;
+  const quotaSemester =
+    typeof settings?.proQuotaSemester === 'number' &&
+    Number.isFinite(settings.proQuotaSemester) &&
+    settings.proQuotaSemester >= 100
+      ? Math.min(50000, Math.round(settings.proQuotaSemester))
+      : DEFAULT_PRO_QUOTAS.pro_semester;
+  const quotaAnnual =
+    typeof settings?.proQuotaAnnual === 'number' &&
+    Number.isFinite(settings.proQuotaAnnual) &&
+    settings.proQuotaAnnual >= 100
+      ? Math.min(50000, Math.round(settings.proQuotaAnnual))
+      : DEFAULT_PRO_QUOTAS.pro_annual;
+
   const priceMap: Record<ProPlanTier, number> = {
     pro_monthly: monthly,
     pro_semester: semester,
     pro_annual: annual,
   };
+  const quotaMap: Record<ProPlanTier, number> = {
+    pro_monthly: quotaMonthly,
+    pro_semester: quotaSemester,
+    pro_annual: quotaAnnual,
+  };
 
-  return PRO_PLAN_OPTIONS.map((plan) => ({
-    ...plan,
-    priceIdr: priceMap[plan.id] ?? plan.priceIdr,
-  }));
+  return PRO_PLAN_OPTIONS.map((plan) => {
+    const resolvedQuota = quotaMap[plan.id] ?? plan.maxStudentsQuota;
+    const formattedQuota = resolvedQuota.toLocaleString('id-ID');
+    const updatedHighlights = plan.highlights.map((item, idx) =>
+      idx === 0
+        ? item.replace(/Kuota hingga [0-9.,]+ siswa/i, `Kuota hingga ${formattedQuota} siswa`)
+        : item
+    );
+    return {
+      ...plan,
+      priceIdr: priceMap[plan.id] ?? plan.priceIdr,
+      maxStudentsQuota: resolvedQuota,
+      highlights: updatedHighlights,
+    };
+  });
 }
 
 export function getProPlanById(
   planId: string,
   settings?: Pick<
     PlatformSettings,
-    'proPriceMonthlyIdr' | 'proPriceSemesterIdr' | 'proPriceAnnualIdr'
+    | 'proPriceMonthlyIdr'
+    | 'proPriceSemesterIdr'
+    | 'proPriceAnnualIdr'
+    | 'proQuotaMonthly'
+    | 'proQuotaSemester'
+    | 'proQuotaAnnual'
   > | null
 ): ProPlanOption | null {
   const plans = buildProPlanOptions(settings);

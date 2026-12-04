@@ -19,6 +19,16 @@ import {
   sanitizeSchoolCbtId,
   writeSchoolCBTSnapshot,
 } from './src/utils/schoolCbtStore.ts';
+import {
+  applyLiveEventToHubState,
+  createEmptyLiveHubState,
+  getDeltaEventsSince,
+  isValidLiveEventPayload,
+  normalizeLiveSchoolId,
+  toLiveHubSnapshot,
+  type LiveHubEventPayload,
+  type LiveHubPersistedState,
+} from './src/utils/liveHubStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -448,93 +458,80 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // Real-Time Live Proctoring Event Hub (SSE + Buffered Snapshot)
+  // Real-Time Live Proctoring Event Hub (SSE + Delta Poll + Buffered Snapshot)
   // Isolated per schoolId so multi-school exam monitoring never leaks across tenants.
   // ---------------------------------------------------------------------------
-  interface LiveHubEvent {
-    eventId: string;
-    senderId: string;
-    sentAt: string;
-    schoolId?: string;
-    kind: string;
-    violation?: Record<string, unknown> & { id?: string };
-    toiletRequest?: Record<string, unknown> & { id?: string };
-    attempt?: Record<string, unknown> & { id?: string };
-    deletedAttemptId?: string;
-    deletedAttemptKey?: string;
-    clearedAt?: string;
-  }
-
   interface SchoolLiveHub {
     sseClients: Set<express.Response>;
-    liveViolations: Map<string, Record<string, unknown>>;
-    liveToiletRequests: Map<string, Record<string, unknown>>;
-    liveAttempts: Map<string, Record<string, unknown>>;
-    liveDeletedAttemptIds: Set<string>;
-    liveDeletedAttemptKeys: Map<string, string>;
-    liveAttemptsClearedAt: string | null;
+    state: LiveHubPersistedState;
   }
 
   const schoolLiveHubs = new Map<string, SchoolLiveHub>();
 
-  const normalizeHubSchoolId = (raw: unknown): string => {
-    const clean = typeof raw === 'string' ? raw.trim() : '';
-    return clean && clean.length <= 120 ? clean : DEFAULT_SCHOOL_ID;
-  };
-
-  const getSchoolLiveHub = (schoolId: string): SchoolLiveHub => {
+  const getSchoolLiveHub = (rawSchoolId: unknown): SchoolLiveHub => {
+    const schoolId = normalizeLiveSchoolId(rawSchoolId);
     let hub = schoolLiveHubs.get(schoolId);
     if (!hub) {
       hub = {
         sseClients: new Set<express.Response>(),
-        liveViolations: new Map<string, Record<string, unknown>>(),
-        liveToiletRequests: new Map<string, Record<string, unknown>>(),
-        liveAttempts: new Map<string, Record<string, unknown>>(),
-        liveDeletedAttemptIds: new Set<string>(),
-        liveDeletedAttemptKeys: new Map<string, string>(),
-        liveAttemptsClearedAt: null,
+        state: createEmptyLiveHubState(schoolId),
       };
       schoolLiveHubs.set(schoolId, hub);
     }
     return hub;
   };
 
-  const getRawAttemptKey = (attempt: Record<string, unknown>): string => {
-    const pkgId = String(attempt.packageId || '');
-    const nisn = String(attempt.studentNisn || '').trim();
-    const stuId = String(attempt.studentId || '');
-    return `${pkgId}::${nisn || stuId}`;
-  };
-
-  const getRawAttemptTs = (attempt: Record<string, unknown>): number => {
-    const fields = [attempt.updatedAt, attempt.unlockedAt, attempt.submittedAt, attempt.startedAt];
-    let best = 0;
-    for (const val of fields) {
-      if (typeof val !== 'string' || !val) continue;
-      const ms = Date.parse(val);
-      if (Number.isFinite(ms) && ms > best) best = ms;
-    }
-    return best;
-  };
-
-  const trimMap = (map: Map<string, Record<string, unknown>>, maxSize: number) => {
-    while (map.size > maxSize) {
-      const oldestKey = map.keys().next().value;
-      if (!oldestKey) break;
-      map.delete(oldestKey);
+  const broadcastToSchoolHub = (hub: SchoolLiveHub, seq: number, event: LiveHubEventPayload) => {
+    if (hub.sseClients.size === 0) return;
+    const frame = `id: ${seq}\ndata: ${JSON.stringify({ type: 'live_event', seq, event })}\n\n`;
+    for (const client of hub.sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        hub.sseClients.delete(client);
+      }
     }
   };
 
   app.get('/api/live-events', (req, res) => {
-    const schoolId = normalizeHubSchoolId(req.query.schoolId);
+    const schoolId = normalizeLiveSchoolId(req.query.schoolId);
     const hub = getSchoolLiveHub(schoolId);
+    const headerLastId = Number(req.headers['last-event-id'] || '0');
+    const querySince = Number(req.query.sinceSeq || '0');
+    const sinceSeq =
+      Number.isFinite(headerLastId) && headerLastId > 0
+        ? Math.floor(headerLastId)
+        : Number.isFinite(querySince) && querySince > 0
+          ? Math.floor(querySince)
+          : 0;
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
-    res.write(`data: ${JSON.stringify({ type: 'connected', schoolId, ts: Date.now() })}\n\n`);
+    res.write(
+      `data: ${JSON.stringify({
+        type: 'connected',
+        mode: 'persistent_sse',
+        schoolId,
+        seq: hub.state.seq,
+        ts: Date.now(),
+      })}\n\n`
+    );
+
+    if (sinceSeq > 0 && sinceSeq < hub.state.seq) {
+      const missed = getDeltaEventsSince(hub.state, sinceSeq);
+      for (const item of missed.events) {
+        res.write(
+          `id: ${item.seq}\ndata: ${JSON.stringify({
+            type: 'live_event',
+            seq: item.seq,
+            event: item.event,
+          })}\n\n`
+        );
+      }
+    }
 
     hub.sseClients.add(res);
 
@@ -554,106 +551,59 @@ async function startServer() {
   });
 
   app.get('/api/live-events/snapshot', (req, res) => {
-    const schoolId = normalizeHubSchoolId(req.query.schoolId);
+    const schoolId = normalizeLiveSchoolId(req.query.schoolId);
     const hub = getSchoolLiveHub(schoolId);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       schoolId,
-      snapshot: {
-        violations: Array.from(hub.liveViolations.values()),
-        toiletRequests: Array.from(hub.liveToiletRequests.values()),
-        attempts: Array.from(hub.liveAttempts.values()),
-        deletedAttemptIds: Array.from(hub.liveDeletedAttemptIds),
-        deletedAttemptKeys: Object.fromEntries(hub.liveDeletedAttemptKeys.entries()),
-        clearedAt: hub.liveAttemptsClearedAt,
-      },
+      seq: hub.state.seq,
+      snapshot: toLiveHubSnapshot(hub.state),
+    });
+  });
+
+  app.get('/api/live-events/poll', (req, res) => {
+    const schoolId = normalizeLiveSchoolId(req.query.schoolId);
+    const hub = getSchoolLiveHub(schoolId);
+    const sinceRaw = Number(req.query.sinceSeq || '0');
+    const sinceSeq = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+    const delta = getDeltaEventsSince(hub.state, sinceSeq);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      schoolId,
+      seq: delta.seq,
+      events: delta.events,
+      resetRequired: delta.resetRequired,
+      snapshot: delta.resetRequired ? toLiveHubSnapshot(hub.state) : undefined,
     });
   });
 
   app.post('/api/live-events', (req, res) => {
-    const event = req.body as LiveHubEvent | null;
-    if (!event || typeof event !== 'object' || !event.eventId || !event.kind) {
+    const rawEvent = req.body;
+    if (!isValidLiveEventPayload(rawEvent)) {
       res.status(400).json({ ok: false, error: 'Payload live event tidak valid.' });
       return;
     }
 
-    const schoolId = normalizeHubSchoolId(event.schoolId || req.query.schoolId);
+    const schoolId = normalizeLiveSchoolId(rawEvent.schoolId || req.query.schoolId);
     const hub = getSchoolLiveHub(schoolId);
-    const scopedEvent: LiveHubEvent = { ...event, schoolId };
+    const applied = applyLiveEventToHubState(hub.state, { ...rawEvent, schoolId });
+    hub.state = applied.state;
 
-    if (scopedEvent.kind === 'attempts_cleared') {
-      const clearIso =
-        typeof scopedEvent.clearedAt === 'string' && Number.isFinite(Date.parse(scopedEvent.clearedAt))
-          ? scopedEvent.clearedAt
-          : scopedEvent.sentAt || new Date().toISOString();
-      hub.liveAttemptsClearedAt = clearIso;
-      hub.liveAttempts.clear();
-      hub.liveToiletRequests.clear();
-      hub.liveDeletedAttemptIds.clear();
-      hub.liveDeletedAttemptKeys.clear();
-    }
-
-    if (scopedEvent.violation && typeof scopedEvent.violation.id === 'string') {
-      hub.liveViolations.set(scopedEvent.violation.id, scopedEvent.violation);
-      trimMap(hub.liveViolations, 150);
-    }
-    if (scopedEvent.toiletRequest && typeof scopedEvent.toiletRequest.id === 'string') {
-      hub.liveToiletRequests.set(scopedEvent.toiletRequest.id, scopedEvent.toiletRequest);
-      trimMap(hub.liveToiletRequests, 100);
-    }
-    if (scopedEvent.attempt && typeof scopedEvent.attempt.id === 'string') {
-      const attemptKey = getRawAttemptKey(scopedEvent.attempt);
-      const attemptTs = getRawAttemptTs(scopedEvent.attempt);
-      const existingResetIso = hub.liveDeletedAttemptKeys.get(attemptKey);
-      const existingResetMs = existingResetIso ? Date.parse(existingResetIso) : NaN;
-      const clearedMs = hub.liveAttemptsClearedAt ? Date.parse(hub.liveAttemptsClearedAt) : NaN;
-      const supersededByReset =
-        (Number.isFinite(existingResetMs) && attemptTs > 0 && attemptTs <= existingResetMs) ||
-        (Number.isFinite(clearedMs) && attemptTs > 0 && attemptTs <= clearedMs);
-
-      if (!supersededByReset) {
-        hub.liveDeletedAttemptIds.delete(scopedEvent.attempt.id);
-        for (const [id, existing] of hub.liveAttempts.entries()) {
-          if (id !== scopedEvent.attempt.id && getRawAttemptKey(existing) === attemptKey) {
-            hub.liveAttempts.delete(id);
-          }
-        }
-        hub.liveAttempts.set(scopedEvent.attempt.id, scopedEvent.attempt);
-        trimMap(hub.liveAttempts, 200);
-      }
-    }
-    if (typeof scopedEvent.deletedAttemptId === 'string' && scopedEvent.deletedAttemptId) {
-      const existingById = hub.liveAttempts.get(scopedEvent.deletedAttemptId);
-      hub.liveAttempts.delete(scopedEvent.deletedAttemptId);
-      hub.liveDeletedAttemptIds.add(scopedEvent.deletedAttemptId);
-      if (existingById) {
-        const key = getRawAttemptKey(existingById);
-        hub.liveDeletedAttemptKeys.set(key, scopedEvent.sentAt || new Date().toISOString());
-      }
-    }
-    if (typeof scopedEvent.deletedAttemptKey === 'string' && scopedEvent.deletedAttemptKey) {
-      const resetIso = scopedEvent.sentAt || new Date().toISOString();
-      hub.liveDeletedAttemptKeys.set(scopedEvent.deletedAttemptKey, resetIso);
-      for (const [id, existing] of hub.liveAttempts.entries()) {
-        if (getRawAttemptKey(existing) === scopedEvent.deletedAttemptKey) {
-          hub.liveAttempts.delete(id);
-          hub.liveDeletedAttemptIds.add(id);
-        }
-      }
-    }
-
-    const frame = `data: ${JSON.stringify({ type: 'live_event', event: scopedEvent })}\n\n`;
-    for (const client of hub.sseClients) {
-      try {
-        client.write(frame);
-      } catch {
-        hub.sseClients.delete(client);
-      }
+    if (applied.accepted) {
+      broadcastToSchoolHub(hub, applied.seq, applied.scopedEvent);
     }
 
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, delivered: hub.sseClients.size });
+    res.json({
+      ok: true,
+      schoolId,
+      seq: applied.seq,
+      accepted: applied.accepted,
+      delivered: hub.sseClients.size,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -702,24 +652,18 @@ async function startServer() {
       return;
     }
 
-    // Notify connected SSE clients for this school so student browsers immediately pull new questions
+    // Notify connected SSE & delta-poll clients for this school so student browsers immediately pull new questions
     const hub = getSchoolLiveHub(safeId);
-    if (hub.sseClients.size > 0) {
-      const broadcastEvent: LiveHubEvent = {
-        eventId: `cbt-sync-${saved.updatedAt}-${saved.version}`,
-        senderId: 'server-cbt-store',
-        sentAt: new Date(saved.updatedAt).toISOString(),
-        schoolId: safeId,
-        kind: 'cbt_content_updated',
-      };
-      const frame = `data: ${JSON.stringify({ type: 'live_event', event: broadcastEvent })}\n\n`;
-      for (const client of hub.sseClients) {
-        try {
-          client.write(frame);
-        } catch {
-          hub.sseClients.delete(client);
-        }
-      }
+    const broadcastApplied = applyLiveEventToHubState(hub.state, {
+      eventId: `cbt-sync-${saved.updatedAt}-${saved.version}`,
+      senderId: 'server-cbt-store',
+      sentAt: new Date(saved.updatedAt).toISOString(),
+      schoolId: safeId,
+      kind: 'cbt_content_updated',
+    });
+    hub.state = broadcastApplied.state;
+    if (broadcastApplied.accepted) {
+      broadcastToSchoolHub(hub, broadcastApplied.seq, broadcastApplied.scopedEvent);
     }
 
     res.json({

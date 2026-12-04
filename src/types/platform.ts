@@ -97,6 +97,15 @@ export interface PlatformSettings {
   proPriceMonthlyIdr?: number;
   proPriceSemesterIdr?: number;
   proPriceAnnualIdr?: number;
+  // Pengatur Kuota Siswa Paket Mode Pro
+  proQuotaMonthly?: number;
+  proQuotaSemester?: number;
+  proQuotaAnnual?: number;
+  // Pengatur Kuota Mode Reguler (Bawaan)
+  regularMaxStudents?: number;
+  regularMaxClasses?: number;
+  regularMaxTeachers?: number;
+  regularMaxSchedulesPerTeacher?: number;
   // Cara Pembayaran Mode Pro — Rekening Bank
   proPaymentBankEnabled?: boolean;
   proPaymentBankName?: string;

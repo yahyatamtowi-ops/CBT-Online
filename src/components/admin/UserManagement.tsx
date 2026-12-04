@@ -22,7 +22,6 @@ import {
   parseTeachersCSV,
 } from '../../utils/cbtLogic';
 import {
-  REGULAR_LIMITS,
   checkClassAdditionAllowed,
   checkTeacherAdditionAllowed,
 } from '../../utils/proEntitlements';
@@ -50,6 +49,7 @@ export function UserManagement({
   const {
     db,
     isProActive,
+    regularLimits,
     upsertTeacher,
     importTeachersBatch,
     toggleTeacherActive,
@@ -252,6 +252,7 @@ export function UserManagement({
         isPro: isProActive,
         currentCount: db.teachers.length,
         addingCount: 1,
+        regularLimits,
       });
       if (!check.allowed) {
         setFeedback({ type: 'err', text: check.reason || 'Batas akun guru Mode Reguler tercapai.' });
@@ -583,8 +584,8 @@ export function UserManagement({
             <ProFeatureBanner
               compact
               testId="students-pro-limit-banner"
-              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxStudents} Siswa / Setara ${REGULAR_LIMITS.maxClasses} Kelas (${db.students.length}/${REGULAR_LIMITS.maxStudents})`}
-              description={`Pada Mode Reguler, manajemen pengguna dibatasi maksimal ${REGULAR_LIMITS.maxStudents} siswa (setara ${REGULAR_LIMITS.maxClasses} kelas) dan Import Massal CSV/XLSX terkunci. Aktifkan Mode Pro untuk kuota hingga 5.000 siswa.`}
+              title={`Mode Reguler: Maks. ${regularLimits.maxStudents.toLocaleString('id-ID')} Siswa / Setara ${regularLimits.maxClasses} Kelas (${db.students.length}/${regularLimits.maxStudents})`}
+              description={`Pada Mode Reguler, manajemen pengguna dibatasi maksimal ${regularLimits.maxStudents.toLocaleString('id-ID')} siswa (setara ${regularLimits.maxClasses} kelas) dan Import Massal CSV/XLSX terkunci. Aktifkan Mode Pro untuk kuota lebih besar.`}
               onUpgradeClick={onOpenModePro}
             />
           )}
@@ -702,7 +703,7 @@ export function UserManagement({
                   const studentLimitLocked =
                     !isProActive &&
                     !editingStudentId &&
-                    db.students.length >= REGULAR_LIMITS.maxStudents;
+                    db.students.length >= regularLimits.maxStudents;
                   return (
                     <button
                       type="submit"
@@ -1060,8 +1061,8 @@ export function UserManagement({
             <ProFeatureBanner
               compact
               testId="teachers-pro-limit-banner"
-              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxTeachers} Guru (${db.teachers.length}/${REGULAR_LIMITS.maxTeachers})`}
-              description={`Pada Mode Reguler, sekolah hanya dapat mendaftarkan maksimal ${REGULAR_LIMITS.maxTeachers} akun guru (dan masing-masing guru maks. ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal). Aktifkan Mode Pro untuk guru tanpa batas & Import Massal CSV/XLSX.`}
+              title={`Mode Reguler: Maks. ${regularLimits.maxTeachers} Guru (${db.teachers.length}/${regularLimits.maxTeachers})`}
+              description={`Pada Mode Reguler, sekolah hanya dapat mendaftarkan maksimal ${regularLimits.maxTeachers} akun guru (dan masing-masing guru maks. ${regularLimits.maxSchedulesPerTeacher} jadwal). Aktifkan Mode Pro untuk guru tanpa batas & Import Massal CSV/XLSX.`}
               onUpgradeClick={onOpenModePro}
             />
           )}
@@ -1223,7 +1224,7 @@ export function UserManagement({
                 const teacherLimitLocked =
                   !isProActive &&
                   !editingTeacherId &&
-                  db.teachers.length >= REGULAR_LIMITS.maxTeachers;
+                  db.teachers.length >= regularLimits.maxTeachers;
                 return (
                   <button
                     type="submit"
@@ -1239,7 +1240,7 @@ export function UserManagement({
                       {editingTeacherId
                         ? 'Simpan Perubahan Guru'
                         : teacherLimitLocked
-                          ? `Batas ${REGULAR_LIMITS.maxTeachers} Guru Tercapai (Mode Pro)`
+                          ? `Batas ${regularLimits.maxTeachers} Guru Tercapai (Mode Pro)`
                           : 'Simpan Akun Guru'}
                     </span>
                   </button>
@@ -1543,8 +1544,8 @@ export function UserManagement({
             <ProFeatureBanner
               compact
               testId="classes-pro-limit-banner"
-              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxClasses} Kelas / Setara ${REGULAR_LIMITS.maxStudents} Siswa (${db.classes.length}/${REGULAR_LIMITS.maxClasses} Kelas)`}
-              description={`Pada Mode Reguler, jumlah kelas dibatasi maksimal ${REGULAR_LIMITS.maxClasses} kelas (setara ${REGULAR_LIMITS.maxStudents} siswa). Aktifkan Mode Pro untuk menambah kelas tanpa batas.`}
+              title={`Mode Reguler: Maks. ${regularLimits.maxClasses} Kelas / Setara ${regularLimits.maxStudents.toLocaleString('id-ID')} Siswa (${db.classes.length}/${regularLimits.maxClasses} Kelas)`}
+              description={`Pada Mode Reguler, jumlah kelas dibatasi maksimal ${regularLimits.maxClasses} kelas (setara ${regularLimits.maxStudents.toLocaleString('id-ID')} siswa). Aktifkan Mode Pro untuk menambah kelas tanpa batas.`}
               onUpgradeClick={onOpenModePro}
             />
           )}
@@ -1602,6 +1603,7 @@ export function UserManagement({
                 isPro: isProActive,
                 currentCount: db.classes.length,
                 addingCount: Math.max(1, bulkClassPreview.toAdd.length),
+                regularLimits,
               });
               const lockedClassBtn = !classLimitCheck.allowed;
               return (
@@ -1621,7 +1623,7 @@ export function UserManagement({
                   )}
                   <span>
                     {lockedClassBtn
-                      ? `Batas ${REGULAR_LIMITS.maxClasses} Kelas Tercapai (Mode Pro)`
+                      ? `Batas ${regularLimits.maxClasses} Kelas Tercapai (Mode Pro)`
                       : bulkClassPreview.toAdd.length > 1
                         ? `Tambahkan ${bulkClassPreview.toAdd.length} Kelas`
                         : 'Tambahkan Kelas'}

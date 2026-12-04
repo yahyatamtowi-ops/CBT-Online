@@ -3556,16 +3556,21 @@ export function filterActiveToiletRequests(params: {
   allowedClasses?: string[];
 }): ToiletPermissionRequest[] {
   const { requests, role, allowedPackageIds, allowedClasses } = params;
-  const pkgSet = allowedPackageIds ? new Set(allowedPackageIds) : null;
+  const norm = (val: unknown) => String(val ?? '').trim().toLowerCase();
+  const pkgSet = allowedPackageIds
+    ? new Set(allowedPackageIds.map(norm).filter(Boolean))
+    : null;
   const clsSet =
-    allowedClasses && allowedClasses.length > 0 ? new Set(allowedClasses) : null;
+    allowedClasses && allowedClasses.length > 0
+      ? new Set(allowedClasses.map(norm).filter(Boolean))
+      : null;
 
   return requests
     .filter((req) => req.status === 'pending' || req.status === 'confirmed')
     .filter((req) => {
       if (role === 'admin') return true;
-      if (pkgSet && !pkgSet.has(req.packageId)) return false;
-      if (clsSet && !clsSet.has(req.className)) return false;
+      if (pkgSet && !pkgSet.has(norm(req.packageId))) return false;
+      if (clsSet && !clsSet.has(norm(req.className))) return false;
       return true;
     })
     .sort((a, b) => {

@@ -32,8 +32,8 @@ import {
 } from '../../utils/multiSchool';
 import {
   PRO_COMPARISON_MATRIX,
-  REGULAR_LIMITS,
   isSchoolProActive,
+  resolveRegularLimits,
 } from '../../utils/proEntitlements';
 import { ProProofPreviewModal } from '../platform/ProProofPreviewModal';
 
@@ -53,7 +53,8 @@ function formatBytes(bytes: number): string {
 }
 
 export function ProUpgradePanel() {
-  const { fetchSchoolProOverview, submitProUpgradeRequest } = usePlatform();
+  const { publicStatus, fetchSchoolProOverview, submitProUpgradeRequest } = usePlatform();
+  const regularLimits = resolveRegularLimits(publicStatus?.settings);
 
   const [overview, setOverview] = useState<SchoolProOverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
@@ -220,7 +221,7 @@ export function ProUpgradePanel() {
   const proIsActive = isSchoolProActive(school || undefined);
   const effectiveQuota = proIsActive
     ? school?.maxStudents || 5000
-    : REGULAR_LIMITS.maxStudents;
+    : regularLimits.maxStudents;
   const requests = overview?.requests || [];
   const payInfo = overview?.paymentInfo;
 
@@ -378,25 +379,43 @@ export function ProUpgradePanel() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {PRO_COMPARISON_MATRIX.map((row) => (
-                <tr key={row.feature} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">
-                    {row.feature}
-                  </td>
-                  <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Lock className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-                      <span>{row.regular}</span>
-                    </span>
-                  </td>
-                  <td className="px-4 py-2.5 font-semibold text-emerald-700 dark:text-emerald-400">
-                    <span className="inline-flex items-center gap-1.5">
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                      <span>{row.pro}</span>
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {PRO_COMPARISON_MATRIX.map((row) => {
+                const proQuotas = plans.map((p) => p.maxStudentsQuota).filter((q) => q > 0);
+                const minProQuota = proQuotas.length > 0 ? Math.min(...proQuotas) : 2000;
+                const maxProQuota = proQuotas.length > 0 ? Math.max(...proQuotas) : 5000;
+                let regularText = row.regular;
+                let proText = row.pro;
+                if (row.feature === 'Manajemen Siswa & Kelas') {
+                  regularText = `Maks. ${regularLimits.maxStudents.toLocaleString('id-ID')} Siswa (setara ${regularLimits.maxClasses} Kelas)`;
+                  proText =
+                    minProQuota === maxProQuota
+                      ? `Hingga ${maxProQuota.toLocaleString('id-ID')} Siswa & kelas tanpa batas`
+                      : `Hingga ${minProQuota.toLocaleString('id-ID')} – ${maxProQuota.toLocaleString('id-ID')}+ Siswa & kelas tanpa batas`;
+                } else if (row.feature === 'Manajemen Akun Guru') {
+                  regularText = `Maks. ${regularLimits.maxTeachers} Guru`;
+                } else if (row.feature === 'Sesi & Jadwal Ujian') {
+                  regularText = `Maks. ${regularLimits.maxSchedulesPerTeacher} Jadwal per Guru`;
+                }
+                return (
+                  <tr key={row.feature} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">
+                      {row.feature}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Lock className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>{regularText}</span>
+                      </span>
+                    </td>
+                    <td className="px-4 py-2.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>{proText}</span>
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

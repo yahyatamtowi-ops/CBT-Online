@@ -22,10 +22,7 @@ import {
   generateExamScheduleCSVTemplate,
   parseExamSchedulesCSV,
 } from '../../utils/examScheduleImport';
-import {
-  REGULAR_LIMITS,
-  checkTeacherScheduleAllowed,
-} from '../../utils/proEntitlements';
+import { checkTeacherScheduleAllowed } from '../../utils/proEntitlements';
 import {
   downloadXlsxFromCsv,
   readTabularImportFile,
@@ -54,6 +51,7 @@ export function SessionScheduleManager({
   const {
     db,
     isProActive,
+    regularLimits,
     updateScheduleConfig,
     forceFinishAllExams,
     togglePackagePublished,
@@ -191,13 +189,14 @@ export function SessionScheduleManager({
       isPro: isProActive,
       teacherId: resolvedTeacherId,
       packages: db.packages,
+      regularLimits,
     });
     if (!schedCheck.allowed) {
       setStatusNotice({
         type: 'err',
         text:
           schedCheck.reason ||
-          `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian.`,
+          `Mode Reguler membatasi masing-masing guru maksimal ${regularLimits.maxSchedulesPerTeacher} jadwal ujian.`,
       });
       return;
     }
@@ -647,8 +646,8 @@ export function SessionScheduleManager({
             <ProFeatureBanner
               compact
               testId="schedule-regular-limit-banner"
-              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxSchedulesPerTeacher} Jadwal Ujian per Guru`}
-              description={`Pada Mode Reguler, masing-masing guru hanya dapat mendaftarkan maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian dan Impor Massal CSV/XLSX terkunci. Aktifkan Mode Pro untuk jadwal tanpa batas.`}
+              title={`Mode Reguler: Maks. ${regularLimits.maxSchedulesPerTeacher} Jadwal Ujian per Guru`}
+              description={`Pada Mode Reguler, masing-masing guru hanya dapat mendaftarkan maksimal ${regularLimits.maxSchedulesPerTeacher} jadwal ujian dan Impor Massal CSV/XLSX terkunci. Aktifkan Mode Pro untuk jadwal tanpa batas.`}
               onUpgradeClick={onOpenModePro}
             />
           )}
@@ -673,7 +672,7 @@ export function SessionScheduleManager({
                   {db.teachers.length > 0 ? (
                     db.teachers.map((t) => {
                       const count = db.packages.filter((p) => p.teacherId === t.id).length;
-                      const atLimit = !isProActive && count >= REGULAR_LIMITS.maxSchedulesPerTeacher;
+                      const atLimit = !isProActive && count >= regularLimits.maxSchedulesPerTeacher;
                       return (
                         <option key={t.id} value={t.id}>
                           {t.name} ({count} jadwal{atLimit ? ' · Batas Reguler' : ''})
@@ -923,7 +922,7 @@ export function SessionScheduleManager({
                 Impor Jadwal Ujian Massal (Khusus Mode Pro)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Pada Mode Reguler, masing-masing guru hanya dapat mendaftarkan maksimal {REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian manual. Aktifkan Mode Pro untuk jadwal tanpa batas &amp; impor massal via CSV/Excel.
+                Pada Mode Reguler, masing-masing guru hanya dapat mendaftarkan maksimal {regularLimits.maxSchedulesPerTeacher} jadwal ujian manual. Aktifkan Mode Pro untuk jadwal tanpa batas &amp; impor massal via CSV/Excel.
               </p>
             </div>
           </div>

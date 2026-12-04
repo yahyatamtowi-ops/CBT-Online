@@ -265,6 +265,10 @@ export function applyLiveEventToSlices(
   };
 }
 
+function normalizeScopeToken(val: unknown): string {
+  return String(val ?? '').trim().toLowerCase();
+}
+
 /**
  * Pure scope filter returning currently violation-locked attempts visible to a given staff role.
  */
@@ -277,21 +281,21 @@ export function filterScopedLockedAttempts(params: {
 }): ExamAttempt[] {
   const pkgSet =
     params.allowedPackageIds && params.allowedPackageIds.length > 0
-      ? new Set(params.allowedPackageIds)
+      ? new Set(params.allowedPackageIds.map(normalizeScopeToken).filter(Boolean))
       : params.role === 'admin'
-      ? null
-      : new Set<string>();
+        ? null
+        : new Set<string>();
   const classSet =
     params.allowedClasses && params.allowedClasses.length > 0
-      ? new Set(params.allowedClasses)
+      ? new Set(params.allowedClasses.map(normalizeScopeToken).filter(Boolean))
       : null;
 
   return params.attempts
     .filter((a) => {
       if (!isAttemptViolationLocked(a, params.maxViolationTolerance)) return false;
       if (params.role === 'admin') return true;
-      if (pkgSet && !pkgSet.has(a.packageId)) return false;
-      if (classSet && !classSet.has(a.className)) return false;
+      if (pkgSet && !pkgSet.has(normalizeScopeToken(a.packageId))) return false;
+      if (classSet && !classSet.has(normalizeScopeToken(a.className))) return false;
       return true;
     })
     .sort((a, b) => {
@@ -312,20 +316,20 @@ export function filterScopedViolations(params: {
 }): ViolationLog[] {
   const pkgSet =
     params.allowedPackageIds && params.allowedPackageIds.length > 0
-      ? new Set(params.allowedPackageIds)
+      ? new Set(params.allowedPackageIds.map(normalizeScopeToken).filter(Boolean))
       : params.role === 'admin'
-      ? null
-      : new Set<string>();
+        ? null
+        : new Set<string>();
   const classSet =
     params.allowedClasses && params.allowedClasses.length > 0
-      ? new Set(params.allowedClasses)
+      ? new Set(params.allowedClasses.map(normalizeScopeToken).filter(Boolean))
       : null;
 
   return params.violations
     .filter((v) => {
       if (params.role === 'admin') return true;
-      if (pkgSet && !pkgSet.has(v.packageId)) return false;
-      if (classSet && !classSet.has(v.className)) return false;
+      if (pkgSet && !pkgSet.has(normalizeScopeToken(v.packageId))) return false;
+      if (classSet && !classSet.has(normalizeScopeToken(v.className))) return false;
       return true;
     })
     .sort(
@@ -334,10 +338,37 @@ export function filterScopedViolations(params: {
     );
 }
 
+async function postLiveEventWithRetry(event: LiveExamEvent): Promise<void> {
+  if (typeof fetch !== 'function') return;
+  const delays = [0, 450, 1200];
+  for (let attempt = 0; attempt < delays.length; attempt += 1) {
+    if (delays[attempt] > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+    }
+    try {
+      const resp = await fetch('/api/live-events', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(event),
+        keepalive: true,
+      });
+      if (resp.ok) {
+        const ct = resp.headers.get('content-type') || '';
+        if (ct.includes('application/json')) return;
+      }
+      if (resp.status >= 400 && resp.status < 500) {
+        return; // Don't retry client validation errors
+      }
+    } catch {
+      // Transient offline / cold-start failure -> retry
+    }
+  }
+}
+
 /**
  * Publishes a live exam event across:
  * 1. Same-browser BroadcastChannel (instant cross-tab delivery)
- * 2. Express Server-Sent Events hub POST /api/live-events (instant cross-browser / cross-device delivery)
+ * 2. Express / Netlify Blobs live-events hub POST /api/live-events (instant cross-device delivery with retry)
  */
 export function publishLiveExamEvent(
   payload: Omit<LiveExamEvent, 'eventId' | 'senderId' | 'sentAt'>
@@ -360,24 +391,55 @@ export function publishLiveExamEvent(
     }
   }
 
-  // 2. Server-side live SSE broadcast (non-blocking)
-  if (typeof fetch === 'function') {
-    void fetch('/api/live-events', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(event),
-      keepalive: true,
-    }).catch(() => {
-      // Graceful fallback when running on static hosting or offline
-    });
-  }
+  // 2. Server / Netlify Blobs live hub broadcast (non-blocking with retry)
+  void postLiveEventWithRetry(event);
 
   return event;
 }
 
 /**
- * Subscribes to live exam events from both same-browser BroadcastChannel and server SSE (`/api/live-events`).
- * Automatically hydrates buffered recent events from `/api/live-events/snapshot` upon mount.
+ * Fetches the latest buffered live snapshot (violations, toilet requests, attempts) on demand.
+ */
+export async function fetchLiveExamSnapshotOnce(
+  schoolId?: string
+): Promise<{ seq: number; snapshot: LiveSnapshotPayload } | null> {
+  if (typeof fetch !== 'function') return null;
+  const targetSchoolId = typeof schoolId === 'string' ? schoolId.trim() : '';
+  const querySuffix = targetSchoolId
+    ? `?schoolId=${encodeURIComponent(targetSchoolId)}`
+    : '';
+  try {
+    const resp = await fetch(`/api/live-events/snapshot${querySuffix}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    const ct = resp.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    const data = (await resp.json()) as {
+      ok?: boolean;
+      seq?: number;
+      snapshot?: LiveSnapshotPayload;
+    };
+    if (data.ok && data.snapshot) {
+      return {
+        seq: typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : 0,
+        snapshot: data.snapshot,
+      };
+    }
+  } catch {
+    // Silent when offline
+  }
+  return null;
+}
+
+/**
+ * Subscribes to live exam events across:
+ * 1. Same-browser BroadcastChannel (0ms cross-tab)
+ * 2. Server-Sent Events (`/api/live-events` — persistent on Express, streaming on Netlify Functions)
+ * 3. Adaptive cursor delta polling (`/api/live-events/poll?sinceSeq=...`) for bulletproof real-time
+ *    delivery on Netlify serverless infrastructure even across Lambda cold starts or proxy buffering.
  */
 export function subscribeToLiveExamEvents(handlers: {
   schoolId?: string;
@@ -386,11 +448,26 @@ export function subscribeToLiveExamEvents(handlers: {
 }): () => void {
   const seenEventIds = new Set<string>();
   const targetSchoolId = typeof handlers.schoolId === 'string' ? handlers.schoolId.trim() : '';
-  const querySuffix = targetSchoolId
-    ? `?schoolId=${encodeURIComponent(targetSchoolId)}`
+  const baseQuery = targetSchoolId
+    ? `schoolId=${encodeURIComponent(targetSchoolId)}`
     : '';
+  const querySuffix = baseQuery ? `?${baseQuery}` : '';
 
-  const dispatch = (raw: unknown) => {
+  let cancelled = false;
+  let lastSeq = 0;
+  let sseMode: 'unknown' | 'persistent' | 'netlify_stream' | 'failed' = 'unknown';
+  let lastSseActivityAt = 0;
+  let pollInFlight = false;
+  let pollTimer: number | null = null;
+
+  const advanceSeq = (seq: unknown) => {
+    if (typeof seq === 'number' && Number.isFinite(seq) && seq > lastSeq) {
+      lastSeq = Math.floor(seq);
+    }
+  };
+
+  const dispatch = (raw: unknown, seq?: unknown) => {
+    advanceSeq(seq);
     if (!raw || typeof raw !== 'object') return;
     const evt = raw as Partial<LiveExamEvent>;
     if (!evt.eventId || !evt.kind) return;
@@ -403,6 +480,81 @@ export function subscribeToLiveExamEvents(handlers: {
       if (first) seenEventIds.delete(first);
     }
     handlers.onEvent(evt as LiveExamEvent);
+  };
+
+  const pollDeltaOnce = async (force = false) => {
+    if (cancelled || pollInFlight || typeof fetch !== 'function') return;
+    // Skip redundant frequent polling when Express persistent SSE is healthy and open
+    if (
+      !force &&
+      sseMode === 'persistent' &&
+      es &&
+      es.readyState === EventSource.OPEN &&
+      Date.now() - lastSseActivityAt < 25_000
+    ) {
+      return;
+    }
+    pollInFlight = true;
+    try {
+      const qs = baseQuery
+        ? `?${baseQuery}&sinceSeq=${lastSeq}`
+        : `?sinceSeq=${lastSeq}`;
+      const resp = await fetch(`/api/live-events/poll${qs}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!resp.ok || cancelled) return;
+      const ct = resp.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) return;
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        seq?: number;
+        events?: Array<{ seq?: number; event?: LiveExamEvent }>;
+        resetRequired?: boolean;
+        snapshot?: LiveSnapshotPayload;
+      };
+      if (!data.ok || cancelled) return;
+      if (data.resetRequired && data.snapshot && handlers.onSnapshot) {
+        handlers.onSnapshot(data.snapshot);
+      }
+      if (Array.isArray(data.events)) {
+        for (const entry of data.events) {
+          if (entry && entry.event) {
+            dispatch(entry.event, entry.seq);
+          }
+        }
+      }
+      advanceSeq(data.seq);
+    } catch {
+      // Silent when offline
+    } finally {
+      pollInFlight = false;
+    }
+  };
+
+  const scheduleNextPoll = () => {
+    if (cancelled || typeof window === 'undefined') return;
+    if (pollTimer !== null) {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    const isHidden =
+      typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const intervalMs =
+      sseMode === 'persistent'
+        ? isHidden
+          ? 30_000
+          : 15_000
+        : isHidden
+          ? 5_000
+          : 1_500;
+
+    pollTimer = window.setTimeout(() => {
+      void pollDeltaOnce(false).finally(() => {
+        if (!cancelled) scheduleNextPoll();
+      });
+    }, intervalMs);
   };
 
   let bc: BroadcastChannel | null = null;
@@ -422,49 +574,85 @@ export function subscribeToLiveExamEvents(handlers: {
     try {
       es = new EventSource(`/api/live-events${querySuffix}`);
       es.onmessage = (msg) => {
+        lastSseActivityAt = Date.now();
         try {
-          const parsed = JSON.parse(msg.data);
+          const parsed = JSON.parse(msg.data) as {
+            type?: string;
+            mode?: string;
+            seq?: number;
+            event?: LiveExamEvent;
+          };
+          if (parsed && parsed.type === 'connected') {
+            if (parsed.mode === 'persistent_sse') {
+              sseMode = 'persistent';
+            } else if (parsed.mode === 'netlify_stream') {
+              sseMode = 'netlify_stream';
+            }
+            // Only advance seq if we already hydrated snapshot, otherwise snapshot will capture state
+            if (lastSeq > 0) {
+              advanceSeq(parsed.seq);
+            }
+            return;
+          }
           if (parsed && parsed.type === 'live_event' && parsed.event) {
-            dispatch(parsed.event);
+            dispatch(parsed.event, parsed.seq);
           }
         } catch {
           // Ignore keepalive or malformed frame
         }
       };
       es.onerror = () => {
-        // EventSource automatically reconnects; stay silent on static hosting
+        // On Netlify serverless functions or proxies where SSE rotates/closes,
+        // immediately pull any missed delta events via cursor poll so nothing is delayed.
+        if (sseMode === 'unknown') {
+          sseMode = 'failed';
+        }
+        void pollDeltaOnce(true);
       };
     } catch {
       es = null;
+      sseMode = 'failed';
     }
+  } else {
+    sseMode = 'failed';
   }
 
-  // Hydrate buffered live events from server on initial connect
-  let cancelled = false;
-  if (handlers.onSnapshot && typeof fetch === 'function') {
-    void fetch(`/api/live-events/snapshot${querySuffix}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    })
-      .then(async (resp) => {
-        if (!resp.ok || cancelled) return;
-        const ct = resp.headers.get('content-type') || '';
-        if (!ct.includes('application/json')) return;
-        const data = (await resp.json()) as {
-          ok?: boolean;
-          snapshot?: LiveSnapshotPayload;
-        };
-        if (data.ok && data.snapshot && !cancelled) {
-          handlers.onSnapshot?.(data.snapshot);
-        }
-      })
-      .catch(() => {
-        // Silent on pure static hosting or offline
-      });
+  // Hydrate buffered live events from server on initial connect, then start adaptive poll loop
+  void fetchLiveExamSnapshotOnce(targetSchoolId || undefined).then((hydrated) => {
+    if (cancelled) return;
+    if (hydrated) {
+      advanceSeq(hydrated.seq);
+      handlers.onSnapshot?.(hydrated.snapshot);
+    }
+    scheduleNextPoll();
+  });
+
+  // Immediately sync on focus / visibility return / network reconnect
+  const handleImmediateSync = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    void pollDeltaOnce(true);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleImmediateSync);
+    window.addEventListener('online', handleImmediateSync);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleImmediateSync);
   }
 
   return () => {
     cancelled = true;
+    if (pollTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleImmediateSync);
+      window.removeEventListener('online', handleImmediateSync);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleImmediateSync);
+    }
     if (bc) {
       try {
         bc.close();

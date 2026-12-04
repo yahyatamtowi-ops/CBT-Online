@@ -11,7 +11,11 @@ import {
   createInitialSeedDatabase,
   DEFAULT_SCHOOL_LOGO,
 } from '../data/seedData';
-import type { PublicSchoolInfo, SchoolAdminAuthSession } from '../types/platform';
+import type {
+  PlatformSettings,
+  PublicSchoolInfo,
+  SchoolAdminAuthSession,
+} from '../types/platform';
 import { DEFAULT_SCHOOL_ID, getTenantStorageKeys } from '../utils/multiSchool';
 import {
   applyThemeAndFontToDocument,
@@ -23,9 +27,10 @@ import {
   checkTeacherScheduleAllowed,
   enforceRegularModeDefaults,
   isSchoolProActive,
-  REGULAR_LIMITS,
   resolveEffectiveTheme,
+  resolveRegularLimits,
   sanitizeSecurityForMode,
+  type ResolvedRegularLimits,
 } from '../utils/proEntitlements';
 import type {
   ActiveSession,
@@ -94,11 +99,13 @@ import {
 } from '../utils/offlineExamCache';
 import {
   applyLiveEventToSlices,
+  fetchLiveExamSnapshotOnce,
   mergeLiveAttempts,
   mergeLiveToiletRequests,
   mergeLiveViolations,
   publishLiveExamEvent,
   subscribeToLiveExamEvents,
+  type LiveSnapshotPayload,
 } from '../utils/realtimeSync';
 import type { ParsedExamScheduleRow } from '../utils/examScheduleImport';
 import { onAuthStateChanged, type User } from 'firebase/auth';
@@ -282,6 +289,7 @@ interface CBTContextValue {
   db: CBTDatabase;
   schoolInfo?: PublicSchoolInfo;
   isProActive: boolean;
+  regularLimits: ResolvedRegularLimits;
   session: ActiveSession | null;
   transitionOverlay: TransitionOverlayState | null;
   // Auth
@@ -407,6 +415,7 @@ interface CBTContextValue {
   requestToiletLeave: (attemptId: string, reason?: string) => ToiletPermissionRequest | null;
   confirmToiletLeave: (requestId: string) => boolean;
   returnFromToiletLeave: (requestId: string) => boolean;
+  refreshLiveMonitoringSnapshot: () => Promise<boolean>;
   submitStudentExam: (
     attemptId: string,
     lockReason?: string,
@@ -603,6 +612,7 @@ function makeAudit(
 export interface CBTProviderProps {
   children: React.ReactNode;
   school?: PublicSchoolInfo;
+  platformSettings?: PlatformSettings | null;
   externalAdminSession?: SchoolAdminAuthSession | null;
   onExternalAdminLogout?: () => void;
   onSyncSchoolAdminCredentials?: (payload: {
@@ -615,6 +625,7 @@ export interface CBTProviderProps {
 export function CBTProvider({
   children,
   school,
+  platformSettings = null,
   externalAdminSession = null,
   onExternalAdminLogout,
   onSyncSchoolAdminCredentials,
@@ -623,6 +634,7 @@ export function CBTProvider({
   const isDefaultTenant = tenantSchoolId === DEFAULT_SCHOOL_ID;
   const [proClockMs, setProClockMs] = useState<number>(() => Date.now());
   const isProActive = isSchoolProActive(school, proClockMs);
+  const regularLimits = resolveRegularLimits(platformSettings);
   const tenantKeys = getTenantStorageKeys(tenantSchoolId);
   const defaultSchoolLogoUrl = isDefaultTenant
     ? DEFAULT_SCHOOL_LOGO
@@ -983,6 +995,68 @@ export function CBTProvider({
     }
   }, [externalAdminSession]);
 
+  const applyLiveSnapshotToDb = useCallback(
+    (snapshot: LiveSnapshotPayload) => {
+      const hasResetKeys = Boolean(
+        snapshot.deletedAttemptKeys && Object.keys(snapshot.deletedAttemptKeys).length > 0
+      );
+      if (
+        snapshot.violations.length === 0 &&
+        snapshot.toiletRequests.length === 0 &&
+        snapshot.attempts.length === 0 &&
+        snapshot.deletedAttemptIds.length === 0 &&
+        !hasResetKeys &&
+        !snapshot.clearedAt
+      ) {
+        return;
+      }
+      commitDb(
+        (prev) => {
+          const mergedResetMap = mergeAttemptResetMaps(
+            prev.attemptResetMap,
+            snapshot.deletedAttemptKeys
+          );
+          const nextViolations = mergeLiveViolations(prev.violations, snapshot.violations);
+          const nextToilets = mergeLiveToiletRequests(
+            prev.toiletRequests,
+            snapshot.toiletRequests
+          );
+          const nextAttempts = mergeLiveAttempts(
+            prev.attempts,
+            snapshot.attempts,
+            prev.security.maxViolationTolerance,
+            snapshot.deletedAttemptIds,
+            mergedResetMap,
+            snapshot.clearedAt
+          );
+          if (
+            nextViolations === prev.violations &&
+            nextToilets === prev.toiletRequests &&
+            nextAttempts === prev.attempts
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            violations: nextViolations,
+            toiletRequests: nextToilets,
+            attempts: nextAttempts,
+            attemptResetMap: mergedResetMap,
+          };
+        },
+        { triggerAutoSync: false }
+      );
+    },
+    [commitDb]
+  );
+
+  const refreshLiveMonitoringSnapshot = useCallback(async (): Promise<boolean> => {
+    const hydrated = await fetchLiveExamSnapshotOnce(tenantSchoolId);
+    if (!hydrated) return false;
+    applyLiveSnapshotToDb(hydrated.snapshot);
+    return true;
+  }, [applyLiveSnapshotToDb, tenantSchoolId]);
+
   // Cross-tab localStorage sync + Real-Time BroadcastChannel & Server-Sent Events (/api/live-events)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
@@ -1039,58 +1113,7 @@ export function CBTProvider({
         );
       },
       onSnapshot: (snapshot) => {
-        const hasResetKeys = Boolean(
-          snapshot.deletedAttemptKeys && Object.keys(snapshot.deletedAttemptKeys).length > 0
-        );
-        if (
-          snapshot.violations.length === 0 &&
-          snapshot.toiletRequests.length === 0 &&
-          snapshot.attempts.length === 0 &&
-          snapshot.deletedAttemptIds.length === 0 &&
-          !hasResetKeys &&
-          !snapshot.clearedAt
-        ) {
-          return;
-        }
-        commitDb(
-          (prev) => {
-            const mergedResetMap = mergeAttemptResetMaps(
-              prev.attemptResetMap,
-              snapshot.deletedAttemptKeys
-            );
-            const nextViolations = mergeLiveViolations(
-              prev.violations,
-              snapshot.violations
-            );
-            const nextToilets = mergeLiveToiletRequests(
-              prev.toiletRequests,
-              snapshot.toiletRequests
-            );
-            const nextAttempts = mergeLiveAttempts(
-              prev.attempts,
-              snapshot.attempts,
-              prev.security.maxViolationTolerance,
-              snapshot.deletedAttemptIds,
-              mergedResetMap,
-              snapshot.clearedAt
-            );
-            if (
-              nextViolations === prev.violations &&
-              nextToilets === prev.toiletRequests &&
-              nextAttempts === prev.attempts
-            ) {
-              return prev;
-            }
-            return {
-              ...prev,
-              violations: nextViolations,
-              toiletRequests: nextToilets,
-              attempts: nextAttempts,
-              attemptResetMap: mergedResetMap,
-            };
-          },
-          { triggerAutoSync: false }
-        );
+        applyLiveSnapshotToDb(snapshot);
       },
     });
 
@@ -1098,7 +1121,7 @@ export function CBTProvider({
       window.removeEventListener('storage', onStorage);
       unsubLive();
     };
-  }, [commitDb, externalAdminSession, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
+  }, [applyLiveSnapshotToDb, commitDb, externalAdminSession, refreshSchoolDataFromServer, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
 
   const loginAdmin = useCallback(
     (username: string, password: string) => {
@@ -1536,10 +1559,10 @@ export function CBTProvider({
               .filter((a) => a.packageId === pkg.id)
               .map((a) => a.studentNisn || a.studentId)
           );
-          if (distinctParticipants.size >= REGULAR_LIMITS.maxExamParticipantsPerPackage) {
+          if (distinctParticipants.size >= regularLimits.maxStudents) {
             return {
               ok: false,
-              error: `Kuota peserta ujian Mode Reguler (${REGULAR_LIMITS.maxExamParticipantsPerPackage} peserta per paket) telah penuh. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`,
+              error: `Kuota peserta ujian Mode Reguler (${regularLimits.maxStudents.toLocaleString('id-ID')} peserta per paket) telah penuh. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`,
             };
           }
         }
@@ -1822,6 +1845,7 @@ export function CBTProvider({
             isPro: isProActive,
             currentCount: prev.teachers.length,
             addingCount: 1,
+            regularLimits,
           });
           if (!check.allowed) {
             return prev;
@@ -2029,6 +2053,7 @@ export function CBTProvider({
           currentCount: db.students.length,
           addingCount: 1,
           proQuota: school?.maxStudents,
+          regularLimits,
         });
         if (!limitCheck.allowed) {
           return { ok: false, error: limitCheck.reason };
@@ -2042,7 +2067,7 @@ export function CBTProvider({
           ? prev.students.map((s) => (s.id === id ? record : s))
           : [...prev.students, record];
         const canGrowClass =
-          isProActive || prev.classes.length < REGULAR_LIMITS.maxClasses;
+          isProActive || prev.classes.length < regularLimits.maxClasses;
         const classes =
           prev.classes.includes(record.className) || !canGrowClass
             ? prev.classes
@@ -2249,6 +2274,7 @@ export function CBTProvider({
         isPro: isProActive,
         currentCount: db.classes.length,
         addingCount: 1,
+        regularLimits,
       });
       if (!classLimit.allowed) {
         return { ok: false, error: classLimit.reason };
@@ -2263,7 +2289,7 @@ export function CBTProvider({
       }));
       return { ok: true };
     },
-    [commitDb, db.classes, isProActive, session]
+    [commitDb, db.classes, isProActive, regularLimits, session]
   );
 
   const addClassRoomsBatch = useCallback(
@@ -2283,6 +2309,7 @@ export function CBTProvider({
         isPro: isProActive,
         currentCount: dbRef.current.classes.length,
         addingCount: toAdd.length,
+        regularLimits,
       });
       if (!classLimit.allowed) {
         return {
@@ -2535,6 +2562,7 @@ export function CBTProvider({
             teacherId: pkg.teacherId,
             packages: prev.packages,
             editingPackageId: pkg.id,
+            regularLimits,
           });
           if (!schedCheck.allowed) {
             return prev;
@@ -4769,6 +4797,7 @@ export function CBTProvider({
         db,
         schoolInfo: school,
         isProActive,
+        regularLimits,
         session,
         transitionOverlay,
         loginAdmin,
@@ -4838,6 +4867,7 @@ export function CBTProvider({
         requestToiletLeave,
         confirmToiletLeave,
         returnFromToiletLeave,
+        refreshLiveMonitoringSnapshot,
         submitStudentExam,
       }}
     >

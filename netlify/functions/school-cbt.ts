@@ -1,8 +1,19 @@
+import { getStore } from '@netlify/blobs';
 import {
   readSchoolCBTSnapshot,
   sanitizeSchoolCbtId,
   writeSchoolCBTSnapshot,
+  type SchoolCBTServerSnapshot,
 } from '../../src/utils/schoolCbtStore.ts';
+import {
+  applyLiveEventToHubState,
+  createEmptyLiveHubState,
+  normalizeLiveSchoolId,
+  sanitizeLiveHubState,
+} from '../../src/utils/liveHubStore.ts';
+
+const CBT_BLOB_STORE = 'cerdasexam-school-cbt-v1';
+const LIVE_BLOB_STORE = 'cerdasexam-live-events-v1';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -26,6 +37,54 @@ function extractSchoolIdFromUrl(urlStr: string): string {
   return url.searchParams.get('schoolId') || '';
 }
 
+function getCbtBlobStore() {
+  try {
+    return getStore({ name: CBT_BLOB_STORE, consistency: 'strong' });
+  } catch {
+    return null;
+  }
+}
+
+async function readSnapshotDurable(safeId: string): Promise<SchoolCBTServerSnapshot | null> {
+  const store = getCbtBlobStore();
+  if (store) {
+    try {
+      const parsed = (await store.get(`cbt_${safeId}`, {
+        type: 'json',
+      })) as SchoolCBTServerSnapshot | null;
+      if (parsed && typeof parsed === 'object' && parsed.data && typeof parsed.data === 'object') {
+        return parsed;
+      }
+    } catch {
+      // Fall through to local/tmp fallback
+    }
+  }
+  return readSchoolCBTSnapshot(safeId);
+}
+
+async function broadcastCbtContentUpdated(safeId: string, updatedAt: number, version: number): Promise<void> {
+  try {
+    const liveStore = getStore({ name: LIVE_BLOB_STORE, consistency: 'strong' });
+    const normId = normalizeLiveSchoolId(safeId);
+    const existingRaw = await liveStore.get(`hub_${normId}`, { type: 'json' });
+    const current = existingRaw
+      ? sanitizeLiveHubState(existingRaw, normId)
+      : createEmptyLiveHubState(normId);
+    const applied = applyLiveEventToHubState(current, {
+      eventId: `cbt-sync-${updatedAt}-${version}`,
+      senderId: 'netlify-cbt-store',
+      sentAt: new Date(updatedAt).toISOString(),
+      schoolId: normId,
+      kind: 'cbt_content_updated',
+    });
+    if (applied.accepted) {
+      await liveStore.setJSON(`hub_${normId}`, applied.state);
+    }
+  } catch {
+    // Non-critical live broadcast notification
+  }
+}
+
 export default async function handler(req: Request): Promise<Response> {
   const method = req.method.toUpperCase();
   if (method === 'OPTIONS') {
@@ -39,7 +98,7 @@ export default async function handler(req: Request): Promise<Response> {
   }
 
   if (method === 'GET') {
-    const snapshot = readSchoolCBTSnapshot(safeId);
+    const snapshot = await readSnapshotDurable(safeId);
     if (!snapshot) {
       return jsonResponse({ ok: true, found: false, snapshot: null });
     }
@@ -70,13 +129,57 @@ export default async function handler(req: Request): Promise<Response> {
       return jsonResponse({ ok: false, error: 'Payload data CBT sekolah tidak valid.' }, 400);
     }
 
-    const saved = writeSchoolCBTSnapshot(safeId, payloadData, {
-      forceOverwrite: Boolean(body.forceOverwrite),
-      clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
-    });
-    if (!saved) {
-      return jsonResponse({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' }, 500);
+    const existing = await readSnapshotDurable(safeId);
+    let dataToStore: Record<string, unknown> = { ...payloadData };
+    if (!body.forceOverwrite && existing?.data) {
+      const existingQuestions = Array.isArray(existing.data.questions) ? existing.data.questions : [];
+      const incomingQuestions = Array.isArray(payloadData.questions) ? payloadData.questions : [];
+      const incomingClientTs = typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : 0;
+      if (
+        existingQuestions.length > 0 &&
+        incomingQuestions.length === 0 &&
+        incomingClientTs < existing.updatedAt
+      ) {
+        dataToStore = {
+          ...dataToStore,
+          questions: existingQuestions,
+          packages:
+            Array.isArray(payloadData.packages) && payloadData.packages.length > 0
+              ? payloadData.packages
+              : existing.data.packages,
+        };
+      }
     }
+
+    const now = Date.now();
+    const saved: SchoolCBTServerSnapshot = {
+      schoolId: safeId,
+      updatedAt: Math.max(now, (existing?.updatedAt || 0) + 1),
+      version: (existing?.version || 0) + 1,
+      data: dataToStore,
+    };
+
+    const store = getCbtBlobStore();
+    if (store) {
+      try {
+        await store.setJSON(`cbt_${safeId}`, saved);
+      } catch {
+        writeSchoolCBTSnapshot(safeId, dataToStore, {
+          forceOverwrite: Boolean(body.forceOverwrite),
+          clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
+        });
+      }
+    } else {
+      const localSaved = writeSchoolCBTSnapshot(safeId, dataToStore, {
+        forceOverwrite: Boolean(body.forceOverwrite),
+        clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
+      });
+      if (!localSaved) {
+        return jsonResponse({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' }, 500);
+      }
+    }
+
+    await broadcastCbtContentUpdated(safeId, saved.updatedAt, saved.version);
 
     return jsonResponse({
       ok: true,

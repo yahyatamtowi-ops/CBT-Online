@@ -19,6 +19,18 @@
   force = true
 
 [[redirects]]
+  from = "/api/live-events"
+  to = "/.netlify/functions/live-events"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/live-events/*"
+  to = "/.netlify/functions/live-events/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/api/spreadsheet-sync"
   to = "/.netlify/functions/spreadsheet-sync"
   status = 200

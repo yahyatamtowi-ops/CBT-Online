@@ -8,7 +8,7 @@ import type {
   ThemeFont,
   ThemeMode,
 } from '../types/cbt.ts';
-import type { PublicSchoolInfo } from '../types/platform.ts';
+import type { PlatformSettings, PublicSchoolInfo } from '../types/platform.ts';
 
 /**
  * Pure domain rules & catalog for Mode Reguler vs Mode Pro feature gating,
@@ -25,6 +25,55 @@ export const REGULAR_LIMITS = {
   maxPackages: 2,
   maxQuestionsPerPackage: 25,
 } as const;
+
+export interface ResolvedRegularLimits {
+  maxStudents: number;
+  maxClasses: number;
+  maxTeachers: number;
+  maxSchedulesPerTeacher: number;
+}
+
+export function resolveRegularLimits(
+  settings?: Pick<
+    PlatformSettings,
+    | 'regularMaxStudents'
+    | 'regularMaxClasses'
+    | 'regularMaxTeachers'
+    | 'regularMaxSchedulesPerTeacher'
+  > | null
+): ResolvedRegularLimits {
+  const maxStudents =
+    typeof settings?.regularMaxStudents === 'number' &&
+    Number.isFinite(settings.regularMaxStudents) &&
+    settings.regularMaxStudents >= 10
+      ? Math.min(5000, Math.round(settings.regularMaxStudents))
+      : REGULAR_LIMITS.maxStudents;
+  const maxClasses =
+    typeof settings?.regularMaxClasses === 'number' &&
+    Number.isFinite(settings.regularMaxClasses) &&
+    settings.regularMaxClasses >= 1
+      ? Math.min(200, Math.round(settings.regularMaxClasses))
+      : REGULAR_LIMITS.maxClasses;
+  const maxTeachers =
+    typeof settings?.regularMaxTeachers === 'number' &&
+    Number.isFinite(settings.regularMaxTeachers) &&
+    settings.regularMaxTeachers >= 1
+      ? Math.min(200, Math.round(settings.regularMaxTeachers))
+      : REGULAR_LIMITS.maxTeachers;
+  const maxSchedulesPerTeacher =
+    typeof settings?.regularMaxSchedulesPerTeacher === 'number' &&
+    Number.isFinite(settings.regularMaxSchedulesPerTeacher) &&
+    settings.regularMaxSchedulesPerTeacher >= 1
+      ? Math.min(50, Math.round(settings.regularMaxSchedulesPerTeacher))
+      : REGULAR_LIMITS.maxSchedulesPerTeacher;
+
+  return {
+    maxStudents,
+    maxClasses,
+    maxTeachers,
+    maxSchedulesPerTeacher,
+  };
+}
 
 export const DEFAULT_THEME_MODE: ThemeMode = 'light';
 export const DEFAULT_THEME_ACCENT: ThemeAccent = 'indigo';
@@ -478,12 +527,13 @@ export function resolveEffectiveTheme(
 }
 
 export function getEffectiveStudentLimit(
-  school?: Pick<PublicSchoolInfo, 'proStatus' | 'proExpiresAt' | 'maxStudents'> | null
+  school?: Pick<PublicSchoolInfo, 'proStatus' | 'proExpiresAt' | 'maxStudents'> | null,
+  regularLimits?: Partial<ResolvedRegularLimits> | null
 ): number {
   if (isSchoolProActive(school)) {
     return Math.max(school?.maxStudents || 2000, 500);
   }
-  return REGULAR_LIMITS.maxStudents;
+  return regularLimits?.maxStudents ?? REGULAR_LIMITS.maxStudents;
 }
 
 export function checkStudentAdditionAllowed(params: {
@@ -491,10 +541,13 @@ export function checkStudentAdditionAllowed(params: {
   currentCount: number;
   addingCount: number;
   proQuota?: number;
+  regularLimits?: Partial<ResolvedRegularLimits> | null;
 }): { allowed: boolean; limit: number; remaining: number; reason?: string } {
+  const regMaxStudents = params.regularLimits?.maxStudents ?? REGULAR_LIMITS.maxStudents;
+  const regMaxClasses = params.regularLimits?.maxClasses ?? REGULAR_LIMITS.maxClasses;
   const limit = params.isPro
     ? Math.max(params.proQuota || 2000, 500)
-    : REGULAR_LIMITS.maxStudents;
+    : regMaxStudents;
   const remaining = Math.max(0, limit - params.currentCount);
   if (params.currentCount + params.addingCount > limit) {
     return {
@@ -503,7 +556,7 @@ export function checkStudentAdditionAllowed(params: {
       remaining,
       reason: params.isPro
         ? `Kuota peserta Mode Pro sekolah Anda (${limit.toLocaleString('id-ID')} peserta) telah tercapai. Hubungi Super Admin Pusat untuk perluasan kuota.`
-        : `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxStudents} Siswa (setara ${REGULAR_LIMITS.maxClasses} Kelas) telah tercapai (saat ini ${params.currentCount.toLocaleString('id-ID')} siswa). Aktifkan Mode Pro untuk kuota hingga 5.000 siswa.`,
+        : `Batas Mode Reguler maksimal ${regMaxStudents.toLocaleString('id-ID')} Siswa (setara ${regMaxClasses} Kelas) telah tercapai (saat ini ${params.currentCount.toLocaleString('id-ID')} siswa). Aktifkan Mode Pro untuk kuota lebih besar.`,
     };
   }
   return { allowed: true, limit, remaining };
@@ -513,36 +566,41 @@ export function checkClassAdditionAllowed(params: {
   isPro: boolean;
   currentCount: number;
   addingCount?: number;
+  regularLimits?: Partial<ResolvedRegularLimits> | null;
 }): { allowed: boolean; limit: number | null; remaining: number | null; reason?: string } {
   if (params.isPro) return { allowed: true, limit: null, remaining: null };
+  const regMaxClasses = params.regularLimits?.maxClasses ?? REGULAR_LIMITS.maxClasses;
+  const regMaxStudents = params.regularLimits?.maxStudents ?? REGULAR_LIMITS.maxStudents;
   const adding = params.addingCount ?? 1;
-  const remaining = Math.max(0, REGULAR_LIMITS.maxClasses - params.currentCount);
-  if (params.currentCount + adding > REGULAR_LIMITS.maxClasses) {
+  const remaining = Math.max(0, regMaxClasses - params.currentCount);
+  if (params.currentCount + adding > regMaxClasses) {
     return {
       allowed: false,
-      limit: REGULAR_LIMITS.maxClasses,
+      limit: regMaxClasses,
       remaining,
-      reason: `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxClasses} Kelas (setara ${REGULAR_LIMITS.maxStudents} Siswa) telah tercapai (saat ini ${params.currentCount} kelas). Aktifkan Mode Pro untuk jumlah kelas tanpa batas.`,
+      reason: `Batas Mode Reguler maksimal ${regMaxClasses} Kelas (setara ${regMaxStudents.toLocaleString('id-ID')} Siswa) telah tercapai (saat ini ${params.currentCount} kelas). Aktifkan Mode Pro untuk jumlah kelas tanpa batas.`,
     };
   }
-  return { allowed: true, limit: REGULAR_LIMITS.maxClasses, remaining };
+  return { allowed: true, limit: regMaxClasses, remaining };
 }
 
 export function checkTeacherAdditionAllowed(params: {
   isPro: boolean;
   currentCount: number;
   addingCount?: number;
+  regularLimits?: Partial<ResolvedRegularLimits> | null;
 }): { allowed: boolean; limit: number | null; reason?: string } {
   if (params.isPro) return { allowed: true, limit: null };
+  const regMaxTeachers = params.regularLimits?.maxTeachers ?? REGULAR_LIMITS.maxTeachers;
   const adding = params.addingCount ?? 1;
-  if (params.currentCount + adding > REGULAR_LIMITS.maxTeachers) {
+  if (params.currentCount + adding > regMaxTeachers) {
     return {
       allowed: false,
-      limit: REGULAR_LIMITS.maxTeachers,
-      reason: `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxTeachers} Guru telah tercapai (saat ini ${params.currentCount} guru). Aktifkan Mode Pro untuk akun guru tanpa batas.`,
+      limit: regMaxTeachers,
+      reason: `Batas Mode Reguler maksimal ${regMaxTeachers} Guru telah tercapai (saat ini ${params.currentCount} guru). Aktifkan Mode Pro untuk akun guru tanpa batas.`,
     };
   }
-  return { allowed: true, limit: REGULAR_LIMITS.maxTeachers };
+  return { allowed: true, limit: regMaxTeachers };
 }
 
 export function checkTeacherScheduleAllowed(params: {
@@ -550,6 +608,7 @@ export function checkTeacherScheduleAllowed(params: {
   teacherId: string;
   packages: readonly Pick<ExamPackage, 'id' | 'teacherId'>[];
   editingPackageId?: string;
+  regularLimits?: Partial<ResolvedRegularLimits> | null;
 }): { allowed: boolean; currentCount: number; limit: number | null; reason?: string } {
   const existingForTeacher = params.packages.filter(
     (p) => p.teacherId === params.teacherId && p.id !== params.editingPackageId
@@ -557,34 +616,39 @@ export function checkTeacherScheduleAllowed(params: {
   if (params.isPro) {
     return { allowed: true, currentCount: existingForTeacher.length, limit: null };
   }
-  if (existingForTeacher.length >= REGULAR_LIMITS.maxSchedulesPerTeacher) {
+  const regMaxSchedules =
+    params.regularLimits?.maxSchedulesPerTeacher ?? REGULAR_LIMITS.maxSchedulesPerTeacher;
+  if (existingForTeacher.length >= regMaxSchedules) {
     return {
       allowed: false,
       currentCount: existingForTeacher.length,
-      limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
-      reason: `Mode Reguler membatasi masing-masing guru hanya dapat mendaftarkan maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} Jadwal Ujian. Aktifkan Mode Pro untuk jadwal tanpa batas.`,
+      limit: regMaxSchedules,
+      reason: `Mode Reguler membatasi masing-masing guru hanya dapat mendaftarkan maksimal ${regMaxSchedules} Jadwal Ujian. Aktifkan Mode Pro untuk jadwal tanpa batas.`,
     };
   }
   return {
     allowed: true,
     currentCount: existingForTeacher.length,
-    limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
+    limit: regMaxSchedules,
   };
 }
 
 export function checkPackageCreationAllowed(params: {
   isPro: boolean;
   currentPackageCount: number;
+  regularLimits?: Partial<ResolvedRegularLimits> | null;
 }): { allowed: boolean; limit: number | null; reason?: string } {
   if (params.isPro) return { allowed: true, limit: null };
-  if (params.currentPackageCount >= REGULAR_LIMITS.maxSchedulesPerTeacher) {
+  const regMaxSchedules =
+    params.regularLimits?.maxSchedulesPerTeacher ?? REGULAR_LIMITS.maxSchedulesPerTeacher;
+  if (params.currentPackageCount >= regMaxSchedules) {
     return {
       allowed: false,
-      limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
-      reason: `Mode Reguler membatasi maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian per guru. Aktifkan Mode Pro untuk membuat jadwal tanpa batas.`,
+      limit: regMaxSchedules,
+      reason: `Mode Reguler membatasi maksimal ${regMaxSchedules} jadwal ujian per guru. Aktifkan Mode Pro untuk membuat jadwal tanpa batas.`,
     };
   }
-  return { allowed: true, limit: REGULAR_LIMITS.maxSchedulesPerTeacher };
+  return { allowed: true, limit: regMaxSchedules };
 }
 
 /**

@@ -43,6 +43,7 @@ export function ProctoringAnalytics({
     unlockOrResetAttempt,
     addExtraTimeToAttempt,
     pullDatabaseFromSpreadsheet,
+    refreshLiveMonitoringSnapshot,
     syncRuntime,
   } = useCBT();
   const [subView, setSubView] = useState<'proctoring' | 'analysis'>('proctoring');
@@ -121,12 +122,22 @@ export function ProctoringAnalytics({
   const handleRefreshLive = async () => {
     setIsRefreshing(true);
     try {
-      const res = await pullDatabaseFromSpreadsheet(undefined, { manual: true });
-      setNotice(
-        res.ok
-          ? 'Data Live Monitoring berhasil diperbarui dari server.'
-          : res.message
-      );
+      const liveOk = await refreshLiveMonitoringSnapshot();
+      const hasSheetUrl = Boolean((db.spreadsheetSync?.webAppUrl || '').trim());
+      if (hasSheetUrl) {
+        const res = await pullDatabaseFromSpreadsheet(undefined, { manual: true });
+        setNotice(
+          res.ok || liveOk
+            ? 'Data Live Monitoring & notifikasi real-time berhasil diperbarui.'
+            : res.message
+        );
+      } else {
+        setNotice(
+          liveOk
+            ? 'Data Live Monitoring & notifikasi real-time berhasil diperbarui.'
+            : 'Live Monitoring terhubung, belum ada perubahan baru.'
+        );
+      }
     } finally {
       setIsRefreshing(false);
     }

@@ -12,6 +12,13 @@
     "proPriceMonthlyIdr": 130000,
     "proPriceSemesterIdr": 550000,
     "proPriceAnnualIdr": 1000000,
+    "proQuotaMonthly": 2000,
+    "proQuotaSemester": 3500,
+    "proQuotaAnnual": 5000,
+    "regularMaxStudents": 72,
+    "regularMaxClasses": 2,
+    "regularMaxTeachers": 2,
+    "regularMaxSchedulesPerTeacher": 1,
     "proPaymentBankEnabled": true,
     "proPaymentBankName": "Bank BRK Syariah",
     "proPaymentAccountNumber": "1234-01-009876-50-1",
@@ -59,6 +66,15 @@
   ],
   "proRequests": [],
   "auditLogs": [
+    {
+      "id": "paud-1796378599307-2595fc",
+      "timestamp": "2026-12-04T10:03:19.308Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
     {
       "id": "paud-1796373852295-2a736e",
       "timestamp": "2026-12-04T08:44:12.295Z",

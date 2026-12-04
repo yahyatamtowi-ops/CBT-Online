@@ -24,7 +24,7 @@ import { UserManagement } from './UserManagement';
 type AdminTab = 'dashboard' | 'users' | 'schedule' | 'security' | 'audit' | 'pro';
 
 export function AdminPortal() {
-  const { db, session, logout, isProActive } = useCBT();
+  const { db, session, logout, isProActive, regularLimits } = useCBT();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [auditSubMenu, setAuditSubMenu] = useState<'backup' | 'violations' | 'audit'>('backup');
 
@@ -150,7 +150,7 @@ export function AdminPortal() {
             <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
               {isProActive
                 ? 'Seluruh fitur premium terbuka penuh.'
-                : 'Maks. 72 siswa (2 kelas) · 2 guru · 1 jadwal/guru.'}
+                : `Maks. ${regularLimits.maxStudents.toLocaleString('id-ID')} siswa (${regularLimits.maxClasses} kelas) · ${regularLimits.maxTeachers} guru · ${regularLimits.maxSchedulesPerTeacher} jadwal/guru.`}
             </p>
             {!isProActive && (
               <button

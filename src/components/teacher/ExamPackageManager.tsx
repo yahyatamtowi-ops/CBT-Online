@@ -12,10 +12,7 @@ import {
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
 import type { ExamCategory, ExamPackage, TeacherAccount } from '../../types/cbt';
-import {
-  REGULAR_LIMITS,
-  checkTeacherScheduleAllowed,
-} from '../../utils/proEntitlements';
+import { checkTeacherScheduleAllowed } from '../../utils/proEntitlements';
 import { ExamSummaryDashboard } from './ExamSummaryDashboard';
 
 export function ExamPackageManager({
@@ -31,7 +28,7 @@ export function ExamPackageManager({
   onOpenQuestions: (packageId: string) => void;
   onOpenProctoring: (packageId: string) => void;
 }) {
-  const { db, isProActive, upsertExamPackage, togglePackagePublished, deleteExamPackage } = useCBT();
+  const { db, isProActive, regularLimits, upsertExamPackage, togglePackagePublished, deleteExamPackage } = useCBT();
   const myPackages = db.packages.filter((p) => p.teacherId === teacher.id);
 
   const [showForm, setShowForm] = useState(false);
@@ -67,11 +64,12 @@ export function ExamPackageManager({
       isPro: isProActive,
       teacherId: teacher.id,
       packages: db.packages,
+      regularLimits,
     });
     if (!schedCheck.allowed) {
       setFeedback(
         schedCheck.reason ||
-          `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`
+          `Mode Reguler membatasi masing-masing guru maksimal ${regularLimits.maxSchedulesPerTeacher} jadwal ujian. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`
       );
       return;
     }
@@ -121,11 +119,12 @@ export function ExamPackageManager({
         isPro: isProActive,
         teacherId: teacher.id,
         packages: db.packages,
+        regularLimits,
       });
       if (!schedCheck.allowed) {
         setFeedback(
           schedCheck.reason ||
-            `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian.`
+            `Mode Reguler membatasi masing-masing guru maksimal ${regularLimits.maxSchedulesPerTeacher} jadwal ujian.`
         );
         return;
       }
@@ -173,7 +172,7 @@ export function ExamPackageManager({
     });
     if (!id) {
       setFeedback(
-        `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian. Aktifkan Mode Pro untuk menambah paket.`
+        `Mode Reguler membatasi masing-masing guru maksimal ${regularLimits.maxSchedulesPerTeacher} jadwal ujian. Aktifkan Mode Pro untuk menambah paket.`
       );
       return;
     }
@@ -197,7 +196,7 @@ export function ExamPackageManager({
             {teacher.classes.length > 0 ? ` · Kelas: ${teacher.classes.join(', ')}` : ''}
             {!isProActive && (
               <span className="ml-1.5 font-mono text-amber-700 dark:text-amber-400">
-                · Mode Reguler ({myPackages.length}/{REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal guru)
+                · Mode Reguler ({myPackages.length}/{regularLimits.maxSchedulesPerTeacher} jadwal guru)
               </span>
             )}
           </p>
@@ -205,7 +204,7 @@ export function ExamPackageManager({
 
         {(() => {
           const scheduleLocked =
-            !isProActive && myPackages.length >= REGULAR_LIMITS.maxSchedulesPerTeacher;
+            !isProActive && myPackages.length >= regularLimits.maxSchedulesPerTeacher;
           return (
             <button
               type="button"
