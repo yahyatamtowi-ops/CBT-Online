@@ -2,13 +2,13 @@ import React, { useEffect, useState } from 'react';
 import {
   Building2,
   Camera,
+  Crown,
   Edit3,
-  Moon,
+  Lock,
   Palette,
   Plus,
   Save,
   ShieldCheck,
-  Sun,
   Trash2,
   Upload,
   UserCheck,
@@ -16,21 +16,15 @@ import {
   X,
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
-import type { ProctorAccount, ThemeAccent, ThemeMode } from '../../types/cbt';
+import type { ProctorAccount } from '../../types/cbt';
 import { SchoolLogo } from '../LandingPortal';
-
-const THEME_ACCENTS: Array<{
-  id: ThemeAccent;
-  label: string;
-  swatch: string;
-}> = [
-  { id: 'indigo', label: 'Indigo Profesional', swatch: '#4f46e5' },
-  { id: 'blue', label: 'Biru Nusantara', swatch: '#2563eb' },
-  { id: 'emerald', label: 'Hijau Zamrud', swatch: '#059669' },
-  { id: 'amber', label: 'Emas Kabun', swatch: '#d97706' },
-  { id: 'teal', label: 'Teal Modern', swatch: '#0d9488' },
-  { id: 'rose', label: 'Merah Marun', swatch: '#e11d48' },
-];
+import { ProFeatureBanner } from '../ProFeatureGate';
+import { ThemeFontSelector } from '../ThemeFontSelector';
+import {
+  canChangeSchoolLogo,
+  canUseViolationTolerance,
+  REGULAR_LIMITS,
+} from '../../utils/proEntitlements';
 
 interface ProctorFormState {
   id?: string;
@@ -55,9 +49,14 @@ const EMPTY_PROCTOR_FORM: ProctorFormState = {
 
 type SettingsSubTab = 'security' | 'proctor' | 'theme' | 'identity';
 
-export function GlobalSecuritySettings() {
+export function GlobalSecuritySettings({
+  onOpenModePro,
+}: {
+  onOpenModePro?: () => void;
+} = {}) {
   const {
     db,
+    isProActive,
     updateSecurityConfig,
     updateSchoolIdentity,
     updateThemeConfig,
@@ -88,6 +87,17 @@ export function GlobalSecuritySettings() {
       | 'enableDynamicWatermark'
       | 'showScoreAndExplanationAuto'
   ) => {
+    if (
+      !isProActive &&
+      (key === 'requireCameraMonitoring' ||
+        key === 'enableDynamicWatermark' ||
+        key === 'showScoreAndExplanationAuto')
+    ) {
+      setNotice(
+        'Fitur ini terkunci pada Mode Reguler. Aktifkan Mode Pro di menu Mode Pro untuk membukanya.'
+      );
+      return;
+    }
     const currentVal =
       key === 'detectNotificationBarAndScreenshot'
         ? sec.detectNotificationBarAndScreenshot !== false
@@ -97,22 +107,22 @@ export function GlobalSecuritySettings() {
   };
 
   const handleToleranceChange = (value: number) => {
+    if (!canUseViolationTolerance(isProActive, value)) {
+      setNotice(
+        `Batas toleransi ${value}x merupakan Fitur Mode Pro. Pada Mode Reguler batas maksimal adalah ${REGULAR_LIMITS.maxViolationTolerance}x peringatan.`
+      );
+      return;
+    }
     updateSecurityConfig({ ...sec, maxViolationTolerance: value });
     setNotice(`Batas toleransi pelanggaran diubah menjadi ${value}x peringatan.`);
   };
 
-  const handleThemeMode = (mode: ThemeMode) => {
-    updateThemeConfig({ ...db.theme, mode });
-    setNotice(`Mode tampilan diubah ke ${mode === 'dark' ? 'Mode Gelap' : 'Mode Terang'}.`);
-  };
-
-  const handleThemeAccent = (accent: ThemeAccent) => {
-    updateThemeConfig({ ...db.theme, accent });
-    const label = THEME_ACCENTS.find((a) => a.id === accent)?.label || accent;
-    setNotice(`Warna tema utama diubah ke ${label}.`);
-  };
-
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canChangeSchoolLogo(isProActive)) {
+      setNotice('Mengubah logo sekolah merupakan Fitur Mode Pro. Aktifkan Mode Pro untuk mengganti logo.');
+      e.target.value = '';
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
@@ -143,6 +153,10 @@ export function GlobalSecuritySettings() {
   const allClassNames = db.classes || [];
 
   const handleToggleProctorMode = () => {
+    if (!isProActive) {
+      setNotice('Portal Pengawas Ujian khusus Mode Pro. Aktifkan Mode Pro terlebih dahulu.');
+      return;
+    }
     const nextEnabled = !proctorConfig.enabled;
     updateProctorConfig({ ...proctorConfig, enabled: nextEnabled });
     setNotice(
@@ -153,6 +167,10 @@ export function GlobalSecuritySettings() {
   };
 
   const handleToggleTeacherAsProctor = () => {
+    if (!isProActive) {
+      setNotice('Portal Pengawas Ujian khusus Mode Pro. Aktifkan Mode Pro terlebih dahulu.');
+      return;
+    }
     const nextAllow = !proctorConfig.allowTeacherAccountsAsProctor;
     updateProctorConfig({
       ...proctorConfig,
@@ -185,6 +203,10 @@ export function GlobalSecuritySettings() {
 
   const handleSaveProctor = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isProActive) {
+      setNotice('Menambah akun pengawas khusus hanya tersedia pada Mode Pro.');
+      return;
+    }
     const cleanName = proctorForm.name.trim();
     const cleanUsername = proctorForm.username.trim();
     const cleanPassword = proctorForm.password.trim();
@@ -270,6 +292,7 @@ export function GlobalSecuritySettings() {
     title: string;
     description: string;
     highlightCamera?: boolean;
+    proOnly?: boolean;
   }> = [
     {
       key: 'requireCameraMonitoring',
@@ -277,6 +300,7 @@ export function GlobalSecuritySettings() {
       description:
         'Pantau wajah keluar dari jangkauan kamera, >1 wajah, dan suara mengobrol (gerakan wajar di depan kamera tidak memicu pelanggaran). Teguran suara otomatis.',
       highlightCamera: true,
+      proOnly: true,
     },
     {
       key: 'requireFullscreen',
@@ -307,12 +331,14 @@ export function GlobalSecuritySettings() {
       title: 'Watermark Dinamis Anti-Foto Layar',
       description:
         'Teks transparan NISN, Nama, dan Waktu melayang di latar soal untuk mencegah pemotretan layar.',
+      proOnly: true,
     },
     {
       key: 'showScoreAndExplanationAuto',
       title: 'Tampilkan Nilai & Pembahasan Otomatis',
       description:
         'Nilai akhir, status KKM, dan pembahasan langsung tampil setelah ujian dikumpulkan.',
+      proOnly: true,
     },
   ];
 
@@ -321,10 +347,17 @@ export function GlobalSecuritySettings() {
     label: string;
     shortLabel: string;
     icon: React.ComponentType<{ className?: string }>;
+    proLocked?: boolean;
   }> = [
     { id: 'security', label: 'Keamanan Anti-Curang', shortLabel: 'Keamanan', icon: ShieldCheck },
-    { id: 'proctor', label: 'Pengawas Ujian', shortLabel: 'Pengawas', icon: UserCheck },
-    { id: 'theme', label: 'Tema & Warna', shortLabel: 'Tema', icon: Palette },
+    {
+      id: 'proctor',
+      label: 'Pengawas Ujian',
+      shortLabel: 'Pengawas',
+      icon: UserCheck,
+      proLocked: !isProActive,
+    },
+    { id: 'theme', label: 'Tema, Warna & Font', shortLabel: 'Tema & Font', icon: Palette },
     { id: 'identity', label: 'Identitas Sekolah', shortLabel: 'Identitas', icon: Building2 },
   ];
 
@@ -332,18 +365,18 @@ export function GlobalSecuritySettings() {
     <div className="space-y-3.5 sm:space-y-5">
       <div>
         <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          Keamanan, Tema & Identitas Sekolah
+          Pengaturan, Keamanan, Tema &amp; Identitas Sekolah
         </h1>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-          Pilih sub menu di bawah untuk mengatur keamanan, pengawas, tema, atau identitas sekolah secara ringkas.
+          Pilih sub menu di bawah untuk mengatur keamanan anti-curang, pengawas ujian, tema/warna/font, atau identitas sekolah.
         </p>
       </div>
 
       {/* Compact Sub-Menu Bar */}
       <div
         role="tablist"
-        aria-label="Sub Menu Keamanan, Tema & Identitas"
-        className="grid grid-cols-4 sm:inline-flex gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 w-full sm:w-auto"
+        aria-label="Sub Menu Pengaturan, Keamanan, Tema & Identitas"
+        className="grid grid-cols-2 sm:inline-flex gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 w-full sm:w-auto"
       >
         {settingsSubTabs.map((tab) => {
           const Icon = tab.icon;
@@ -365,6 +398,14 @@ export function GlobalSecuritySettings() {
               <Icon className="h-3.5 w-3.5 shrink-0" />
               <span className="sm:hidden truncate">{tab.shortLabel}</span>
               <span className="hidden sm:inline">{tab.label}</span>
+              {tab.proLocked && (
+                <Lock
+                  aria-label="Terkunci Mode Pro"
+                  className={`h-3 w-3 shrink-0 ${
+                    active ? 'text-amber-200' : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                />
+              )}
             </button>
           );
         })}
@@ -379,86 +420,24 @@ export function GlobalSecuritySettings() {
         </div>
       )}
 
-      {/* SUB-MENU 3: PENGATURAN TEMA APLIKASI */}
+      {/* SUB-MENU 3: PENGATURAN TEMA & FONT APLIKASI */}
       {activeSubTab === 'theme' && (
         <section
           data-testid="settings-panel-theme"
-          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-6 space-y-3.5 sm:space-y-5"
+          className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-6"
         >
-        <div className="flex items-start gap-2.5 pb-3 border-b border-slate-100 dark:border-slate-800">
-          <Palette className="h-4 w-4 sm:h-5 sm:w-5 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
-          <div>
-            <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
-              Tema & Warna Aplikasi
-            </h2>
-            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Mode terang/gelap dan warna aksen utama portal.
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-4 space-y-2.5">
-            <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Mode Tampilan
-            </span>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleThemeMode('light')}
-                className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-semibold transition-colors ${
-                  db.theme.mode === 'light'
-                    ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
-                }`}
-              >
-                <Sun className="h-4 w-4" />
-                <span>Terang</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleThemeMode('dark')}
-                className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2.5 text-xs font-semibold transition-colors ${
-                  db.theme.mode === 'dark'
-                    ? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
-                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
-                }`}
-              >
-                <Moon className="h-4 w-4" />
-                <span>Gelap</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="lg:col-span-8 space-y-2.5">
-            <span className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Warna Aksen Utama
-            </span>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {THEME_ACCENTS.map((item) => {
-                const selected = db.theme.accent === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => handleThemeAccent(item.id)}
-                    className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition-colors ${
-                      selected
-                        ? 'border-indigo-600 bg-indigo-50/70 dark:bg-indigo-950/50 text-slate-900 dark:text-slate-100 ring-1 ring-indigo-600/20'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    <span
-                      className="h-4 w-4 rounded-full shrink-0 border border-black/10"
-                      style={{ backgroundColor: item.swatch }}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
+          <ThemeFontSelector
+            mode={db.theme.mode}
+            accent={db.theme.accent}
+            font={db.theme.font || 'plus-jakarta'}
+            canUsePro={isProActive}
+            scopeNote="Tema warna, mode gelap, dan font langsung diterapkan ke seluruh portal sekolah (Admin, Guru, Pengawas, dan Siswa)."
+            onChange={(next) => {
+              updateThemeConfig(next);
+              setNotice('Pengaturan tema dan font sekolah berhasil diterapkan.');
+            }}
+            onRequestUpgrade={onOpenModePro}
+          />
         </section>
       )}
 
@@ -480,23 +459,47 @@ export function GlobalSecuritySettings() {
             </div>
           </div>
 
+          {!isProActive && (
+            <ProFeatureBanner
+              compact
+              testId="security-pro-banner"
+              title="Fitur Keamanan Lanjutan & Toleransi 4x–5x Khusus Mode Pro"
+              description="Pada Mode Reguler, Kamera & Deteksi Mengobrol, Watermark Dinamis, Nilai & Pembahasan Otomatis, serta toleransi 4x–5x terkunci (batas default maksimal 3x peringatan)."
+              onUpgradeClick={onOpenModePro}
+            />
+          )}
+
           <div className="divide-y divide-slate-100 dark:divide-slate-800">
             {toggles.map((item) => {
-              const checked =
-                item.key === 'detectNotificationBarAndScreenshot'
+              const locked = Boolean(item.proOnly && !isProActive);
+              const checked = locked
+                ? false
+                : item.key === 'detectNotificationBarAndScreenshot'
                   ? sec.detectNotificationBarAndScreenshot !== false
                   : Boolean(sec[item.key]);
               return (
                 <div
                   key={item.key}
-                  className="flex items-start justify-between gap-3 py-3 sm:py-4 first:pt-0 last:pb-0"
+                  className={`flex items-start justify-between gap-3 py-3 sm:py-4 first:pt-0 last:pb-0 ${
+                    locked ? 'opacity-75' : ''
+                  }`}
                 >
                   <div className="space-y-0.5 min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                       {item.highlightCamera && (
                         <Camera className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                       )}
                       <span>{item.title}</span>
+                      {item.proOnly && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                          {locked ? (
+                            <Lock className="h-3 w-3" />
+                          ) : (
+                            <Crown className="h-3 w-3" />
+                          )}
+                          <span>Mode Pro</span>
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 leading-snug sm:leading-relaxed">
                       {item.description}
@@ -509,7 +512,11 @@ export function GlobalSecuritySettings() {
                     aria-label={item.title}
                     onClick={() => toggleSecurityField(item.key)}
                     className={`relative mt-0.5 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
-                      checked ? 'bg-indigo-600' : 'bg-slate-300 dark:bg-slate-700'
+                      locked
+                        ? 'cursor-not-allowed bg-slate-200 dark:bg-slate-800'
+                        : checked
+                          ? 'bg-indigo-600'
+                          : 'bg-slate-300 dark:bg-slate-700'
                     }`}
                   >
                     <span
@@ -525,34 +532,49 @@ export function GlobalSecuritySettings() {
 
           {/* Violation Tolerance Selector */}
           <div className="border-t border-slate-200 dark:border-slate-800 pt-5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   Batas Toleransi Pelanggaran Global
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Ujian akan dikunci otomatis setelah pelanggaran melebihi jumlah peringatan ini.
+                  {isProActive
+                    ? 'Ujian akan dikunci otomatis setelah pelanggaran melebihi jumlah peringatan ini (1x–5x).'
+                    : 'Mode Reguler default maksimal 3x peringatan. Opsi 4x dan 5x merupakan Fitur Mode Pro.'}
                 </p>
               </div>
-              <span className="font-mono text-sm font-bold text-rose-700 dark:text-rose-400 tabular-nums">
+              <span className="font-mono text-sm font-bold text-rose-700 dark:text-rose-400 tabular-nums shrink-0">
                 {sec.maxViolationTolerance}x Peringatan
               </span>
             </div>
             <div className="grid grid-cols-5 gap-2">
-              {[1, 2, 3, 4, 5].map((num) => (
-                <button
-                  key={num}
-                  type="button"
-                  onClick={() => handleToleranceChange(num)}
-                  className={`rounded-lg border py-2 text-xs font-mono font-semibold transition-colors ${
-                    sec.maxViolationTolerance === num
-                      ? 'border-indigo-600 bg-indigo-600 text-white'
-                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  {num}x
-                </button>
-              ))}
+              {[1, 2, 3, 4, 5].map((num) => {
+                const lockedTolerance = !canUseViolationTolerance(isProActive, num);
+                const selected = sec.maxViolationTolerance === num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    data-testid={`tolerance-btn-${num}`}
+                    onClick={() => handleToleranceChange(num)}
+                    className={`inline-flex items-center justify-center gap-1 rounded-lg border py-2 text-xs font-mono font-semibold transition-colors ${
+                      selected
+                        ? 'border-indigo-600 bg-indigo-600 text-white'
+                        : lockedTolerance
+                          ? 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-400 dark:text-slate-500 hover:border-amber-300'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>{num}x</span>
+                    {lockedTolerance && (
+                      <Lock
+                        aria-label={`Toleransi ${num}x khusus Mode Pro`}
+                        className="h-3 w-3 text-amber-600 dark:text-amber-400"
+                      />
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </section>
@@ -569,41 +591,72 @@ export function GlobalSecuritySettings() {
             <Building2 className="h-4 w-4 sm:h-5 sm:w-5 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
             <div>
               <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
-                Identitas Sekolah & Pengumuman
+                Identitas Sekolah &amp; Pengumuman
               </h2>
               <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Tampil di halaman depan & kop laporan PDF.
+                Tampil di halaman depan &amp; kop laporan PDF.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <SchoolLogo
               src={schoolForm.logoUrl}
               schoolName={schoolForm.schoolName}
               size="lg"
             />
             <div className="flex-1 space-y-2">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50">
-                <Upload className="h-3.5 w-3.5" />
-                <span>Unggah Logo Baru</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleLogoUpload}
-                  className="hidden"
-                />
-              </label>
-              <input
-                type="text"
-                value={schoolForm.logoUrl}
-                onChange={(e) =>
-                  setSchoolForm((prev) => ({ ...prev, logoUrl: e.target.value }))
-                }
-                aria-label="URL Logo Sekolah"
-                placeholder="Atau tempel URL logo sekolah"
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono focus:border-indigo-600 focus:outline-none"
-              />
+              {canChangeSchoolLogo(isProActive) ? (
+                <>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Unggah Logo Baru</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      data-testid="school-logo-file-input"
+                      onChange={handleLogoUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  <input
+                    type="text"
+                    data-testid="school-logo-url-input"
+                    value={schoolForm.logoUrl}
+                    onChange={(e) =>
+                      setSchoolForm((prev) => ({ ...prev, logoUrl: e.target.value }))
+                    }
+                    aria-label="URL Logo Sekolah"
+                    placeholder="Atau tempel URL logo sekolah"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-mono focus:border-indigo-600 focus:outline-none"
+                  />
+                </>
+              ) : (
+                <div
+                  data-testid="school-logo-locked-box"
+                  className="rounded-lg border border-amber-200/80 bg-amber-50/70 dark:border-amber-900/50 dark:bg-amber-950/30 p-3 space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
+                      <Lock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>Ubah Logo Sekolah Terkunci (Khusus Mode Pro)</span>
+                    </span>
+                    {onOpenModePro && (
+                      <button
+                        type="button"
+                        onClick={onOpenModePro}
+                        className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+                      >
+                        <Crown className="h-3 w-3" />
+                        <span>Aktifkan Mode Pro</span>
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                    Pada Mode Reguler, logo sekolah menggunakan logo default aplikasi dan tidak dapat diganti. Anda tetap dapat memperbarui nama sekolah, tahun ajaran, dan pengumuman.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
 
@@ -705,7 +758,7 @@ export function GlobalSecuritySettings() {
         </form>
       )}
 
-      {/* SUB-MENU 2: PENGATURAN PENGAWAS UJIAN (OPSIONAL) */}
+      {/* SUB-MENU 2: PENGATURAN PENGAWAS UJIAN (KHUSUS MODE PRO) */}
       {activeSubTab === 'proctor' && (
         <section
           data-testid="admin-proctor-settings-section"
@@ -715,14 +768,44 @@ export function GlobalSecuritySettings() {
           <UserCheck className="h-4 w-4 sm:h-5 sm:w-5 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
           <div>
             <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
-              Pengaturan Pengawas Ujian (Opsional)
+              Pengaturan Pengawas Ujian Khusus
             </h2>
             <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Aktifkan portal pengawas saat ujian dilaksanakan serentak di banyak kelas. Pengawas memantau ujian & membuka kunci siswa tanpa melihat nilai.
+              Aktifkan portal pengawas saat ujian dilaksanakan serentak di banyak kelas. Pengawas memantau ujian &amp; membuka kunci siswa tanpa melihat nilai.
             </p>
           </div>
         </div>
 
+        {!isProActive ? (
+          <div
+            data-testid="proctor-pro-locked-gate"
+            className="rounded-xl border border-amber-200 bg-amber-50/70 dark:border-amber-900/50 dark:bg-amber-950/30 p-6 text-center space-y-3"
+          >
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300">
+              <Lock className="h-6 w-6" />
+            </div>
+            <div className="max-w-md mx-auto space-y-1">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Sub Menu Pengawas Ujian Terkunci (Khusus Mode Pro)
+              </h3>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Pada Mode Reguler, akses ke Sub Menu Pengawas Ujian, Portal Login Pengawas, dan pembagian ruang pengawas dinonaktifkan. Aktifkan Mode Pro untuk membuka seluruh fitur Pengawas Ujian.
+              </p>
+            </div>
+            {onOpenModePro && (
+              <button
+                type="button"
+                data-testid="proctor-locked-upgrade-btn"
+                onClick={onOpenModePro}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-700 transition"
+              >
+                <Crown className="h-3.5 w-3.5" />
+                <span>Aktifkan Mode Pro</span>
+              </button>
+            )}
+          </div>
+        ) : (
+        <>
         {/* Mode Switches */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 p-3.5">
@@ -1182,6 +1265,8 @@ export function GlobalSecuritySettings() {
               )}
           </div>
         </div>
+        </>
+        )}
         </section>
       )}
     </div>

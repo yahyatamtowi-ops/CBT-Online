@@ -11,6 +11,8 @@ import {
   gradeEssaysWithGemini,
   type EssayGradeRequestItem,
 } from './src/utils/essayGradingServer.ts';
+import { DEFAULT_SCHOOL_ID } from './src/utils/multiSchool.ts';
+import { PlatformRegistryStore, type VerifiedBearerSession } from './src/utils/platformStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,15 +26,397 @@ async function startServer() {
   app.use(express.json({ limit: '15mb' }));
 
   // ---------------------------------------------------------------------------
+  // Multi-School Platform Registry & Auth API (Super Admin Pusat + Admin Sekolah)
+  // ---------------------------------------------------------------------------
+  const platformStore = new PlatformRegistryStore({
+    dataFilePath: path.resolve(__dirname, '.data', 'platform-registry.json'),
+  });
+
+  const requireSuperAdmin = (
+    req: express.Request,
+    res: express.Response
+  ): VerifiedBearerSession | null => {
+    const session = platformStore.verifyBearerToken(req.headers.authorization);
+    if (!session || session.role !== 'super_admin') {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(401).json({
+        ok: false,
+        error: 'Sesi Super Admin Pusat tidak valid atau telah berakhir. Silakan masuk kembali.',
+      });
+      return null;
+    }
+    return session;
+  };
+
+  const requireSchoolAdmin = (
+    req: express.Request,
+    res: express.Response
+  ): VerifiedBearerSession | null => {
+    const session = platformStore.verifyBearerToken(req.headers.authorization);
+    if (!session || session.role !== 'school_admin' || !session.schoolId) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(401).json({
+        ok: false,
+        error: 'Sesi Admin Sekolah tidak valid atau telah berakhir. Silakan masuk kembali.',
+      });
+      return null;
+    }
+    return session;
+  };
+
+  app.get('/api/platform/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ...platformStore.getPublicStatus() });
+  });
+
+  app.get('/api/platform/schools/public', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, schools: platformStore.listPublicSchools() });
+  });
+
+  app.get('/api/platform/schools/lookup/:identifier', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const identifier = String(req.params.identifier || '').trim();
+    const school = platformStore.findPublicSchoolBySlugOrNpsn(identifier);
+    if (!school) {
+      res.status(404).json({
+        ok: false,
+        error: 'Sekolah tidak ditemukan. Pastikan NPSN atau kode portal sekolah sudah benar.',
+      });
+      return;
+    }
+    res.json({ ok: true, school });
+  });
+
+  app.post('/api/platform/schools/register', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const result = platformStore.registerSchool(req.body || {});
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, school: result.school });
+  });
+
+  app.post('/api/platform/bootstrap', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as {
+      username?: string;
+      password?: string;
+      displayName?: string;
+    };
+    const result = platformStore.bootstrapSuperAdmin({
+      username: body.username || '',
+      password: body.password || '',
+      displayName: body.displayName,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({
+      ok: true,
+      session: {
+        token: result.session.token,
+        username: result.session.username,
+        displayName: result.session.displayName,
+        envManaged: false,
+      },
+    });
+  });
+
+  app.post('/api/platform/super-admin/login', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as { username?: string; password?: string };
+    const result = platformStore.loginSuperAdmin({
+      username: body.username || '',
+      password: body.password || '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    const status = platformStore.getPublicStatus();
+    res.json({
+      ok: true,
+      session: {
+        token: result.session.token,
+        username: result.session.username,
+        displayName: result.session.displayName,
+        envManaged: status.superAdminEnvManaged,
+      },
+    });
+  });
+
+  app.post('/api/platform/school-admin/login', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as {
+      schoolIdentifier?: string;
+      username?: string;
+      password?: string;
+    };
+    const result = platformStore.loginSchoolAdmin({
+      schoolIdentifier: body.schoolIdentifier || '',
+      username: body.username || '',
+      password: body.password || '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      session: {
+        token: result.session.token,
+        schoolId: result.school.id,
+        schoolSlug: result.school.slug,
+        schoolName: result.school.schoolName,
+        username: result.session.username,
+        displayName: result.session.displayName,
+      },
+      school: result.school,
+    });
+  });
+
+  app.post('/api/platform/logout', (req, res) => {
+    platformStore.revokeBearerToken(req.headers.authorization);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  // Protected School Admin credential update (syncs password/username changes to server scrypt store)
+  app.patch('/api/platform/school-admin/credentials', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const body = (req.body || {}) as {
+      newUsername?: string;
+      newPassword?: string;
+      newDisplayName?: string;
+    };
+    const result = platformStore.resetSchoolAdminCredentials(
+      session.schoolId,
+      {
+        newUsername: body.newUsername,
+        newPassword: body.newPassword || '',
+        newDisplayName: body.newDisplayName,
+      },
+      session.displayName,
+      'school_admin'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, school: result.school });
+  });
+
+  // Protected School Admin Mode Pro overview & upgrade request submission
+  app.get('/api/platform/school-admin/pro', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const result = platformStore.getSchoolProOverview(session.schoolId);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, data: result.payload });
+  });
+
+  app.post('/api/platform/school-admin/pro/request', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const result = platformStore.submitProUpgradeRequest(
+      session.schoolId,
+      req.body || {},
+      session.displayName
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, request: result.request, school: result.school });
+  });
+
+  // Protected Super Admin Pusat (Master Admin) endpoints
+  app.get('/api/platform/admin/overview', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, overview: platformStore.getSuperAdminOverview() });
+  });
+
+  app.patch('/api/platform/admin/pro-requests/:id', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.reviewProUpgradeRequest(
+      req.params.id,
+      req.body || {},
+      session.displayName
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, request: result.request, school: result.school });
+  });
+
+  app.get('/api/platform/admin/backup', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const backupJson = platformStore.exportRegistryBackup();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="cerdasexam-platform-backup-${dateStamp}.json"`
+    );
+    res.send(backupJson);
+  });
+
+  app.post('/api/platform/admin/schools', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.registerSchool(req.body || {}, {
+      autoApproveBySuperAdmin: session.displayName,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.status(201).json({ ok: true, school: result.managedSchool });
+  });
+
+  app.patch('/api/platform/admin/schools/:id/status', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const body = (req.body || {}) as {
+      status?: 'pending' | 'approved' | 'rejected' | 'suspended';
+      rejectionReason?: string;
+      notes?: string;
+      maxStudents?: number;
+    };
+    const result = platformStore.updateSchoolStatus(
+      req.params.id,
+      body.status as 'pending' | 'approved' | 'rejected' | 'suspended',
+      session.displayName,
+      {
+        rejectionReason: body.rejectionReason,
+        notes: body.notes,
+        maxStudents: body.maxStudents,
+      }
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, school: result.school });
+  });
+
+  app.patch('/api/platform/admin/schools/:id', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.updateSchoolDetails(
+      req.params.id,
+      req.body || {},
+      session.displayName
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, school: result.school });
+  });
+
+  app.post('/api/platform/admin/schools/:id/reset-password', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const body = (req.body || {}) as {
+      newUsername?: string;
+      newPassword?: string;
+      newDisplayName?: string;
+    };
+    const result = platformStore.resetSchoolAdminCredentials(
+      req.params.id,
+      {
+        newUsername: body.newUsername,
+        newPassword: body.newPassword || '',
+        newDisplayName: body.newDisplayName,
+      },
+      session.displayName,
+      'super_admin'
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, school: result.school });
+  });
+
+  app.delete('/api/platform/admin/schools/:id', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.deleteSchool(req.params.id, session.displayName);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/platform/admin/settings', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.updateSettings(req.body || {}, session.displayName);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, settings: result.settings });
+  });
+
+  app.post('/api/platform/admin/change-password', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const body = (req.body || {}) as {
+      currentPassword?: string;
+      newUsername?: string;
+      newPassword?: string;
+      newDisplayName?: string;
+    };
+    const result = platformStore.changeSuperAdminPassword({
+      currentPassword: body.currentPassword || '',
+      newUsername: body.newUsername,
+      newPassword: body.newPassword || '',
+      newDisplayName: body.newDisplayName,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
   // Real-Time Live Proctoring Event Hub (SSE + Buffered Snapshot)
-  // Propagates student violations, toilet permission requests, exam locks, and
-  // teacher/proctor unlocks & confirmations across devices/browsers in <200ms
-  // without requiring a page refresh.
+  // Isolated per schoolId so multi-school exam monitoring never leaks across tenants.
   // ---------------------------------------------------------------------------
   interface LiveHubEvent {
     eventId: string;
     senderId: string;
     sentAt: string;
+    schoolId?: string;
     kind: string;
     violation?: Record<string, unknown> & { id?: string };
     toiletRequest?: Record<string, unknown> & { id?: string };
@@ -42,13 +426,39 @@ async function startServer() {
     clearedAt?: string;
   }
 
-  const sseClients = new Set<express.Response>();
-  const liveViolations = new Map<string, Record<string, unknown>>();
-  const liveToiletRequests = new Map<string, Record<string, unknown>>();
-  const liveAttempts = new Map<string, Record<string, unknown>>();
-  const liveDeletedAttemptIds = new Set<string>();
-  const liveDeletedAttemptKeys = new Map<string, string>();
-  let liveAttemptsClearedAt: string | null = null;
+  interface SchoolLiveHub {
+    sseClients: Set<express.Response>;
+    liveViolations: Map<string, Record<string, unknown>>;
+    liveToiletRequests: Map<string, Record<string, unknown>>;
+    liveAttempts: Map<string, Record<string, unknown>>;
+    liveDeletedAttemptIds: Set<string>;
+    liveDeletedAttemptKeys: Map<string, string>;
+    liveAttemptsClearedAt: string | null;
+  }
+
+  const schoolLiveHubs = new Map<string, SchoolLiveHub>();
+
+  const normalizeHubSchoolId = (raw: unknown): string => {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    return clean && clean.length <= 120 ? clean : DEFAULT_SCHOOL_ID;
+  };
+
+  const getSchoolLiveHub = (schoolId: string): SchoolLiveHub => {
+    let hub = schoolLiveHubs.get(schoolId);
+    if (!hub) {
+      hub = {
+        sseClients: new Set<express.Response>(),
+        liveViolations: new Map<string, Record<string, unknown>>(),
+        liveToiletRequests: new Map<string, Record<string, unknown>>(),
+        liveAttempts: new Map<string, Record<string, unknown>>(),
+        liveDeletedAttemptIds: new Set<string>(),
+        liveDeletedAttemptKeys: new Map<string, string>(),
+        liveAttemptsClearedAt: null,
+      };
+      schoolLiveHubs.set(schoolId, hub);
+    }
+    return hub;
+  };
 
   const getRawAttemptKey = (attempt: Record<string, unknown>): string => {
     const pkgId = String(attempt.packageId || '');
@@ -77,41 +487,47 @@ async function startServer() {
   };
 
   app.get('/api/live-events', (req, res) => {
+    const schoolId = normalizeHubSchoolId(req.query.schoolId);
+    const hub = getSchoolLiveHub(schoolId);
+
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
-    res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'connected', schoolId, ts: Date.now() })}\n\n`);
 
-    sseClients.add(res);
+    hub.sseClients.add(res);
 
     const keepalive = setInterval(() => {
       try {
         res.write(': keepalive\n\n');
       } catch {
         clearInterval(keepalive);
-        sseClients.delete(res);
+        hub.sseClients.delete(res);
       }
     }, 20_000);
 
     req.on('close', () => {
       clearInterval(keepalive);
-      sseClients.delete(res);
+      hub.sseClients.delete(res);
     });
   });
 
-  app.get('/api/live-events/snapshot', (_req, res) => {
+  app.get('/api/live-events/snapshot', (req, res) => {
+    const schoolId = normalizeHubSchoolId(req.query.schoolId);
+    const hub = getSchoolLiveHub(schoolId);
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
+      schoolId,
       snapshot: {
-        violations: Array.from(liveViolations.values()),
-        toiletRequests: Array.from(liveToiletRequests.values()),
-        attempts: Array.from(liveAttempts.values()),
-        deletedAttemptIds: Array.from(liveDeletedAttemptIds),
-        deletedAttemptKeys: Object.fromEntries(liveDeletedAttemptKeys.entries()),
-        clearedAt: liveAttemptsClearedAt,
+        violations: Array.from(hub.liveViolations.values()),
+        toiletRequests: Array.from(hub.liveToiletRequests.values()),
+        attempts: Array.from(hub.liveAttempts.values()),
+        deletedAttemptIds: Array.from(hub.liveDeletedAttemptIds),
+        deletedAttemptKeys: Object.fromEntries(hub.liveDeletedAttemptKeys.entries()),
+        clearedAt: hub.liveAttemptsClearedAt,
       },
     });
   });
@@ -123,79 +539,82 @@ async function startServer() {
       return;
     }
 
-    if (event.kind === 'attempts_cleared') {
+    const schoolId = normalizeHubSchoolId(event.schoolId || req.query.schoolId);
+    const hub = getSchoolLiveHub(schoolId);
+    const scopedEvent: LiveHubEvent = { ...event, schoolId };
+
+    if (scopedEvent.kind === 'attempts_cleared') {
       const clearIso =
-        typeof event.clearedAt === 'string' && Number.isFinite(Date.parse(event.clearedAt))
-          ? event.clearedAt
-          : event.sentAt || new Date().toISOString();
-      liveAttemptsClearedAt = clearIso;
-      liveAttempts.clear();
-      liveToiletRequests.clear();
-      liveDeletedAttemptIds.clear();
-      liveDeletedAttemptKeys.clear();
+        typeof scopedEvent.clearedAt === 'string' && Number.isFinite(Date.parse(scopedEvent.clearedAt))
+          ? scopedEvent.clearedAt
+          : scopedEvent.sentAt || new Date().toISOString();
+      hub.liveAttemptsClearedAt = clearIso;
+      hub.liveAttempts.clear();
+      hub.liveToiletRequests.clear();
+      hub.liveDeletedAttemptIds.clear();
+      hub.liveDeletedAttemptKeys.clear();
     }
 
-    if (event.violation && typeof event.violation.id === 'string') {
-      liveViolations.set(event.violation.id, event.violation);
-      trimMap(liveViolations, 150);
+    if (scopedEvent.violation && typeof scopedEvent.violation.id === 'string') {
+      hub.liveViolations.set(scopedEvent.violation.id, scopedEvent.violation);
+      trimMap(hub.liveViolations, 150);
     }
-    if (event.toiletRequest && typeof event.toiletRequest.id === 'string') {
-      liveToiletRequests.set(event.toiletRequest.id, event.toiletRequest);
-      trimMap(liveToiletRequests, 100);
+    if (scopedEvent.toiletRequest && typeof scopedEvent.toiletRequest.id === 'string') {
+      hub.liveToiletRequests.set(scopedEvent.toiletRequest.id, scopedEvent.toiletRequest);
+      trimMap(hub.liveToiletRequests, 100);
     }
-    if (event.attempt && typeof event.attempt.id === 'string') {
-      const attemptKey = getRawAttemptKey(event.attempt);
-      const attemptTs = getRawAttemptTs(event.attempt);
-      const existingResetIso = liveDeletedAttemptKeys.get(attemptKey);
+    if (scopedEvent.attempt && typeof scopedEvent.attempt.id === 'string') {
+      const attemptKey = getRawAttemptKey(scopedEvent.attempt);
+      const attemptTs = getRawAttemptTs(scopedEvent.attempt);
+      const existingResetIso = hub.liveDeletedAttemptKeys.get(attemptKey);
       const existingResetMs = existingResetIso ? Date.parse(existingResetIso) : NaN;
-      const clearedMs = liveAttemptsClearedAt ? Date.parse(liveAttemptsClearedAt) : NaN;
+      const clearedMs = hub.liveAttemptsClearedAt ? Date.parse(hub.liveAttemptsClearedAt) : NaN;
       const supersededByReset =
         (Number.isFinite(existingResetMs) && attemptTs > 0 && attemptTs <= existingResetMs) ||
         (Number.isFinite(clearedMs) && attemptTs > 0 && attemptTs <= clearedMs);
 
       if (!supersededByReset) {
-        liveDeletedAttemptIds.delete(event.attempt.id);
-        // Remove any older attempt entry for the same student + package so duplicates never linger
-        for (const [id, existing] of liveAttempts.entries()) {
-          if (id !== event.attempt.id && getRawAttemptKey(existing) === attemptKey) {
-            liveAttempts.delete(id);
+        hub.liveDeletedAttemptIds.delete(scopedEvent.attempt.id);
+        for (const [id, existing] of hub.liveAttempts.entries()) {
+          if (id !== scopedEvent.attempt.id && getRawAttemptKey(existing) === attemptKey) {
+            hub.liveAttempts.delete(id);
           }
         }
-        liveAttempts.set(event.attempt.id, event.attempt);
-        trimMap(liveAttempts, 200);
+        hub.liveAttempts.set(scopedEvent.attempt.id, scopedEvent.attempt);
+        trimMap(hub.liveAttempts, 200);
       }
     }
-    if (typeof event.deletedAttemptId === 'string' && event.deletedAttemptId) {
-      const existingById = liveAttempts.get(event.deletedAttemptId);
-      liveAttempts.delete(event.deletedAttemptId);
-      liveDeletedAttemptIds.add(event.deletedAttemptId);
+    if (typeof scopedEvent.deletedAttemptId === 'string' && scopedEvent.deletedAttemptId) {
+      const existingById = hub.liveAttempts.get(scopedEvent.deletedAttemptId);
+      hub.liveAttempts.delete(scopedEvent.deletedAttemptId);
+      hub.liveDeletedAttemptIds.add(scopedEvent.deletedAttemptId);
       if (existingById) {
         const key = getRawAttemptKey(existingById);
-        liveDeletedAttemptKeys.set(key, event.sentAt || new Date().toISOString());
+        hub.liveDeletedAttemptKeys.set(key, scopedEvent.sentAt || new Date().toISOString());
       }
     }
-    if (typeof event.deletedAttemptKey === 'string' && event.deletedAttemptKey) {
-      const resetIso = event.sentAt || new Date().toISOString();
-      liveDeletedAttemptKeys.set(event.deletedAttemptKey, resetIso);
-      for (const [id, existing] of liveAttempts.entries()) {
-        if (getRawAttemptKey(existing) === event.deletedAttemptKey) {
-          liveAttempts.delete(id);
-          liveDeletedAttemptIds.add(id);
+    if (typeof scopedEvent.deletedAttemptKey === 'string' && scopedEvent.deletedAttemptKey) {
+      const resetIso = scopedEvent.sentAt || new Date().toISOString();
+      hub.liveDeletedAttemptKeys.set(scopedEvent.deletedAttemptKey, resetIso);
+      for (const [id, existing] of hub.liveAttempts.entries()) {
+        if (getRawAttemptKey(existing) === scopedEvent.deletedAttemptKey) {
+          hub.liveAttempts.delete(id);
+          hub.liveDeletedAttemptIds.add(id);
         }
       }
     }
 
-    const frame = `data: ${JSON.stringify({ type: 'live_event', event })}\n\n`;
-    for (const client of sseClients) {
+    const frame = `data: ${JSON.stringify({ type: 'live_event', event: scopedEvent })}\n\n`;
+    for (const client of hub.sseClients) {
       try {
         client.write(frame);
       } catch {
-        sseClients.delete(client);
+        hub.sseClients.delete(client);
       }
     }
 
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, delivered: sseClients.size });
+    res.json({ ok: true, delivered: hub.sseClients.size });
   });
 
   // Reports whether server/Netlify environment variables are pre-configured for zero-touch sync.

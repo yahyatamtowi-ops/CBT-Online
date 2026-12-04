@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, BookOpen, Clock, ShieldAlert, Users } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
+import { SchoolPortalAccessCard } from '../platform/SchoolPortalAccessCard';
 
 export function AdminDashboard({
   onNavigate,
@@ -131,6 +132,9 @@ export function AdminDashboard({
           </div>
         </div>
       </div>
+
+      {/* Separated Access Links for Students, Teachers, Proctors & School Admin */}
+      <SchoolPortalAccessCard />
 
       {/* Main Split: Violation Distribution Chart & Active Sessions Table */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

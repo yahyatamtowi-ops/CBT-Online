@@ -23,6 +23,7 @@ export interface LiveExamEvent {
   eventId: string;
   senderId: string;
   sentAt: string;
+  schoolId?: string;
   kind: LiveExamEventKind;
   violation?: ViolationLog;
   toiletRequest?: ToiletPermissionRequest;
@@ -41,7 +42,12 @@ export interface LiveSnapshotPayload {
   clearedAt?: string | null;
 }
 
-const LIVE_CHANNEL_NAME = 'cerdasexam_live_events_v1';
+const LIVE_CHANNEL_BASE = 'cerdasexam_live_events_v1';
+
+function getLiveChannelName(schoolId?: string): string {
+  const clean = typeof schoolId === 'string' ? schoolId.trim() : '';
+  return clean ? `${LIVE_CHANNEL_BASE}__${clean}` : LIVE_CHANNEL_BASE;
+}
 
 const CLIENT_SENDER_ID =
   typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -345,7 +351,7 @@ export function publishLiveExamEvent(
   // 1. Same-browser BroadcastChannel (works completely offline & across tabs)
   if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
     try {
-      const bc = new BroadcastChannel(LIVE_CHANNEL_NAME);
+      const bc = new BroadcastChannel(getLiveChannelName(event.schoolId));
       bc.postMessage(event);
       bc.close();
     } catch {
@@ -373,15 +379,22 @@ export function publishLiveExamEvent(
  * Automatically hydrates buffered recent events from `/api/live-events/snapshot` upon mount.
  */
 export function subscribeToLiveExamEvents(handlers: {
+  schoolId?: string;
   onEvent: (event: LiveExamEvent) => void;
   onSnapshot?: (snapshot: LiveSnapshotPayload) => void;
 }): () => void {
   const seenEventIds = new Set<string>();
+  const targetSchoolId = typeof handlers.schoolId === 'string' ? handlers.schoolId.trim() : '';
+  const querySuffix = targetSchoolId
+    ? `?schoolId=${encodeURIComponent(targetSchoolId)}`
+    : '';
+
   const dispatch = (raw: unknown) => {
     if (!raw || typeof raw !== 'object') return;
     const evt = raw as Partial<LiveExamEvent>;
     if (!evt.eventId || !evt.kind) return;
     if (evt.senderId === CLIENT_SENDER_ID) return;
+    if (targetSchoolId && evt.schoolId && evt.schoolId !== targetSchoolId) return;
     if (seenEventIds.has(evt.eventId)) return;
     seenEventIds.add(evt.eventId);
     if (seenEventIds.size > 400) {
@@ -394,7 +407,7 @@ export function subscribeToLiveExamEvents(handlers: {
   let bc: BroadcastChannel | null = null;
   if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
     try {
-      bc = new BroadcastChannel(LIVE_CHANNEL_NAME);
+      bc = new BroadcastChannel(getLiveChannelName(targetSchoolId || undefined));
       bc.onmessage = (msg) => {
         dispatch(msg.data);
       };
@@ -406,7 +419,7 @@ export function subscribeToLiveExamEvents(handlers: {
   let es: EventSource | null = null;
   if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
     try {
-      es = new EventSource('/api/live-events');
+      es = new EventSource(`/api/live-events${querySuffix}`);
       es.onmessage = (msg) => {
         try {
           const parsed = JSON.parse(msg.data);
@@ -428,7 +441,7 @@ export function subscribeToLiveExamEvents(handlers: {
   // Hydrate buffered live events from server on initial connect
   let cancelled = false;
   if (handlers.onSnapshot && typeof fetch === 'function') {
-    void fetch('/api/live-events/snapshot', {
+    void fetch(`/api/live-events/snapshot${querySuffix}`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
     })

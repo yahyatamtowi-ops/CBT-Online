@@ -4,6 +4,7 @@ import {
   Clock,
   Copy,
   Edit3,
+  Lock,
   Plus,
   Power,
   Shuffle,
@@ -11,6 +12,10 @@ import {
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
 import type { ExamCategory, ExamPackage, TeacherAccount } from '../../types/cbt';
+import {
+  REGULAR_LIMITS,
+  checkTeacherScheduleAllowed,
+} from '../../utils/proEntitlements';
 import { ExamSummaryDashboard } from './ExamSummaryDashboard';
 
 export function ExamPackageManager({
@@ -26,7 +31,7 @@ export function ExamPackageManager({
   onOpenQuestions: (packageId: string) => void;
   onOpenProctoring: (packageId: string) => void;
 }) {
-  const { db, upsertExamPackage, togglePackagePublished, deleteExamPackage } = useCBT();
+  const { db, isProActive, upsertExamPackage, togglePackagePublished, deleteExamPackage } = useCBT();
   const myPackages = db.packages.filter((p) => p.teacherId === teacher.id);
 
   const [showForm, setShowForm] = useState(false);
@@ -58,6 +63,18 @@ export function ExamPackageManager({
   };
 
   const openCreateForm = () => {
+    const schedCheck = checkTeacherScheduleAllowed({
+      isPro: isProActive,
+      teacherId: teacher.id,
+      packages: db.packages,
+    });
+    if (!schedCheck.allowed) {
+      setFeedback(
+        schedCheck.reason ||
+          `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`
+      );
+      return;
+    }
     setEditingId(null);
     setTitle('');
     setSubject((teacher.subjects || [])[0] || 'Umum');
@@ -99,6 +116,20 @@ export function ExamPackageManager({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingId) {
+      const schedCheck = checkTeacherScheduleAllowed({
+        isPro: isProActive,
+        teacherId: teacher.id,
+        packages: db.packages,
+      });
+      if (!schedCheck.allowed) {
+        setFeedback(
+          schedCheck.reason ||
+            `Mode Reguler membatasi masing-masing guru maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian.`
+        );
+        return;
+      }
+    }
     const resolvedClasses =
       targetClasses.length > 0
         ? targetClasses
@@ -158,17 +189,35 @@ export function ExamPackageManager({
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
             Mapel: {teacher.subjects.join(' · ')}
             {teacher.classes.length > 0 ? ` · Kelas: ${teacher.classes.join(', ')}` : ''}
+            {!isProActive && (
+              <span className="ml-1.5 font-mono text-amber-700 dark:text-amber-400">
+                · Mode Reguler ({myPackages.length}/{REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal guru)
+              </span>
+            )}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={openCreateForm}
-          className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Buat Paket Ujian</span>
-        </button>
+        {(() => {
+          const scheduleLocked =
+            !isProActive && myPackages.length >= REGULAR_LIMITS.maxSchedulesPerTeacher;
+          return (
+            <button
+              type="button"
+              data-testid="teacher-create-package-btn"
+              onClick={openCreateForm}
+              className={`inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold whitespace-nowrap ${
+                scheduleLocked
+                  ? 'border border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                  : 'bg-indigo-600 text-white hover:bg-indigo-700'
+              }`}
+            >
+              {scheduleLocked ? <Lock className="h-3.5 w-3.5" /> : <Plus className="h-4 w-4" />}
+              <span>
+                {scheduleLocked ? 'Batas 1 Jadwal Guru (Mode Pro)' : 'Buat Paket Ujian'}
+              </span>
+            </button>
+          );
+        })()}
       </div>
 
       {feedback && (

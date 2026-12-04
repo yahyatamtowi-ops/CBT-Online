@@ -1,0 +1,5 @@
+/api/platform/* /.netlify/functions/platform-api/:splat 200!
+/api/spreadsheet-sync /.netlify/functions/spreadsheet-sync 200!
+/api/auto-sync-status /.netlify/functions/auto-sync-status 200!
+/api/grade-essay /.netlify/functions/grade-essay 200!
+/* /index.html 200

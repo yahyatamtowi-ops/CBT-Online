@@ -1,0 +1,622 @@
+import type {
+  CBTDatabase,
+  ExamPackage,
+  GlobalSecurityConfig,
+  ThemeAccent,
+  ThemeConfig,
+  ThemeFont,
+  ThemeMode,
+} from '../types/cbt.ts';
+import type { PublicSchoolInfo } from '../types/platform.ts';
+
+/**
+ * Pure domain rules & catalog for Mode Reguler vs Mode Pro feature gating,
+ * curated Themes, curated Google Fonts, and automatic Pro-expiry rollback.
+ */
+
+export const REGULAR_LIMITS = {
+  maxStudents: 72, // Setara 2 Kelas (36 siswa/kelas)
+  maxClasses: 2,
+  maxTeachers: 2,
+  maxSchedulesPerTeacher: 1,
+  maxExamParticipantsPerPackage: 72,
+  maxViolationTolerance: 3,
+  maxPackages: 2,
+  maxQuestionsPerPackage: 25,
+} as const;
+
+export const DEFAULT_THEME_MODE: ThemeMode = 'light';
+export const DEFAULT_THEME_ACCENT: ThemeAccent = 'indigo';
+export const DEFAULT_THEME_FONT: ThemeFont = 'plus-jakarta';
+
+export interface ThemePalettePreset {
+  id: ThemeAccent;
+  label: string;
+  tagline: string;
+  swatch: string;
+  accentSoft: string;
+  surfaceTint: string;
+  isPro: boolean;
+}
+
+export interface FontPreset {
+  id: ThemeFont;
+  label: string;
+  cssFamily: string;
+  category: 'Sans Modern' | 'Geometris' | 'Editorial' | 'Ramah Baca' | 'Serif Akademik';
+  description: string;
+  sampleText: string;
+  isPro: boolean;
+}
+
+export const CURATED_THEMES: ThemePalettePreset[] = [
+  {
+    id: 'indigo',
+    label: 'Indigo Profesional',
+    tagline: 'Standar resmi & bersih (Mode Reguler)',
+    swatch: '#4f46e5',
+    accentSoft: '#e0e7ff',
+    surfaceTint: '#eef2ff',
+    isPro: false,
+  },
+  {
+    id: 'blue',
+    label: 'Samudra Nusantara',
+    tagline: 'Biru tegas & terpercaya',
+    swatch: '#2563eb',
+    accentSoft: '#dbeafe',
+    surfaceTint: '#eff6ff',
+    isPro: true,
+  },
+  {
+    id: 'emerald',
+    label: 'Zamrud Akademia',
+    tagline: 'Hijau sejuk & fokus ujian',
+    swatch: '#059669',
+    accentSoft: '#d1fae5',
+    surfaceTint: '#ecfdf5',
+    isPro: true,
+  },
+  {
+    id: 'teal',
+    label: 'Toska Modern',
+    tagline: 'Kontemporer & menenangkan',
+    swatch: '#0d9488',
+    accentSoft: '#ccfbf1',
+    surfaceTint: '#f0fdfa',
+    isPro: true,
+  },
+  {
+    id: 'amber',
+    label: 'Emas Cendekia',
+    tagline: 'Hangat & prestisius',
+    swatch: '#d97706',
+    accentSoft: '#fef3c7',
+    surfaceTint: '#fffbeb',
+    isPro: true,
+  },
+  {
+    id: 'rose',
+    label: 'Delima Elegan',
+    tagline: 'Berani & dinamis',
+    swatch: '#e11d48',
+    accentSoft: '#ffe4e6',
+    surfaceTint: '#fff1f2',
+    isPro: true,
+  },
+  {
+    id: 'violet',
+    label: 'Amethyst Royal',
+    tagline: 'Ungu premium berkelas',
+    swatch: '#7c3aed',
+    accentSoft: '#ede9fe',
+    surfaceTint: '#f5f3ff',
+    isPro: true,
+  },
+  {
+    id: 'cyan',
+    label: 'Sian Futuristik',
+    tagline: 'Tajam & modern digital',
+    swatch: '#0891b2',
+    accentSoft: '#cffafe',
+    surfaceTint: '#ecfeff',
+    isPro: true,
+  },
+  {
+    id: 'crimson',
+    label: 'Merah Bata Nusantara',
+    tagline: 'Klasik berwibawa',
+    swatch: '#dc2626',
+    accentSoft: '#fee2e2',
+    surfaceTint: '#fef2f2',
+    isPro: true,
+  },
+  {
+    id: 'slate',
+    label: 'Grafit Monokrom',
+    tagline: 'Minimalis editorial tegas',
+    swatch: '#334155',
+    accentSoft: '#e2e8f0',
+    surfaceTint: '#f8fafc',
+    isPro: true,
+  },
+];
+
+export const CURATED_FONTS: FontPreset[] = [
+  {
+    id: 'plus-jakarta',
+    label: 'Plus Jakarta Sans',
+    cssFamily: '"Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif',
+    category: 'Sans Modern',
+    description: 'Font standar bersih & seimbang untuk semua perangkat.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: false,
+  },
+  {
+    id: 'outfit',
+    label: 'Outfit',
+    cssFamily: '"Outfit", ui-sans-serif, system-ui, sans-serif',
+    category: 'Geometris',
+    description: 'Geometris kontemporer, modern, dan sangat rapi di judul.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+  {
+    id: 'manrope',
+    label: 'Manrope',
+    cssFamily: '"Manrope", ui-sans-serif, system-ui, sans-serif',
+    category: 'Sans Modern',
+    description: 'Proporsi presisi tinggi untuk dasbor & tabel nilai padat.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+  {
+    id: 'dm-sans',
+    label: 'DM Sans',
+    cssFamily: '"DM Sans", ui-sans-serif, system-ui, sans-serif',
+    category: 'Geometris',
+    description: 'Ringkas, ramah mata, ideal untuk antarmuka lembar ujian.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+  {
+    id: 'bricolage',
+    label: 'Bricolage Grotesque',
+    cssFamily: '"Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif',
+    category: 'Editorial',
+    description: 'Tipografi ekspresif dengan karakter kreatif yang kuat.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+  {
+    id: 'lexend',
+    label: 'Lexend',
+    cssFamily: '"Lexend", ui-sans-serif, system-ui, sans-serif',
+    category: 'Ramah Baca',
+    description: 'Dirancang khusus meningkatkan kecepatan & kenyamanan membaca soal.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+  {
+    id: 'lora',
+    label: 'Lora',
+    cssFamily: '"Lora", Georgia, Cambria, serif',
+    category: 'Serif Akademik',
+    description: 'Gaya serif akademik elegan bernuansa buku & jurnal ilmiah.',
+    sampleText: 'Ujian Nasional Berbasis Komputer 2026',
+    isPro: true,
+  },
+];
+
+export type ProFeatureKey =
+  | 'print_and_export'
+  | 'bulk_import'
+  | 'proctor_portal'
+  | 'advanced_security_camera'
+  | 'dynamic_watermark'
+  | 'auto_score_explanation'
+  | 'extended_violation_tolerance'
+  | 'custom_school_logo'
+  | 'item_analysis'
+  | 'premium_themes_and_fonts'
+  | 'unlimited_students'
+  | 'unlimited_classes'
+  | 'unlimited_packages'
+  | 'unlimited_teachers';
+
+export interface ProComparisonRow {
+  feature: string;
+  regular: string;
+  pro: string;
+}
+
+export const PRO_COMPARISON_MATRIX: ProComparisonRow[] = [
+  {
+    feature: 'Manajemen Siswa & Kelas',
+    regular: `Maks. ${REGULAR_LIMITS.maxStudents} Siswa (setara ${REGULAR_LIMITS.maxClasses} Kelas)`,
+    pro: 'Hingga 2.000 – 5.000+ Siswa & kelas tanpa batas',
+  },
+  {
+    feature: 'Manajemen Akun Guru',
+    regular: `Maks. ${REGULAR_LIMITS.maxTeachers} Guru`,
+    pro: 'Akun guru tanpa batas',
+  },
+  {
+    feature: 'Sesi & Jadwal Ujian',
+    regular: `Maks. ${REGULAR_LIMITS.maxSchedulesPerTeacher} Jadwal per Guru`,
+    pro: 'Jadwal & paket ujian tanpa batas per guru',
+  },
+  {
+    feature: 'Kamera, Jangkauan Wajah & Deteksi Mengobrol',
+    regular: 'Terkunci (Khusus Mode Pro)',
+    pro: 'Aktif penuh dengan bingkai wajah & deteksi suara',
+  },
+  {
+    feature: 'Nilai & Pembahasan Otomatis + Watermark Dinamis',
+    regular: 'Terkunci (Khusus Mode Pro)',
+    pro: 'Aktif penuh setelah siswa selesai ujian',
+  },
+  {
+    feature: 'Batas Toleransi Pelanggaran Global',
+    regular: `Maks. default ${REGULAR_LIMITS.maxViolationTolerance}x (4x & 5x terkunci)`,
+    pro: 'Fleksibel penuh 1x hingga 5x peringatan',
+  },
+  {
+    feature: 'Sub Menu Pengawas Ujian & Portal Pengawas',
+    regular: 'Terkunci (Khusus Mode Pro)',
+    pro: 'Akses penuh pembagian kelas & ruang pengawas',
+  },
+  {
+    feature: 'Tema, Warna & Font',
+    regular: 'Hanya Terang, Indigo Profesional & Plus Jakarta',
+    pro: '10 Tema Keren, Mode Gelap & 7 Font Pilihan',
+  },
+  {
+    feature: 'Identitas Sekolah (Ubah Logo)',
+    regular: 'Logo terkunci (bawaan aplikasi)',
+    pro: 'Bebas unggah & ganti logo resmi sekolah',
+  },
+  {
+    feature: 'Cetak PDF, Ekspor Nilai & Import Massal CSV/XLSX',
+    regular: 'Terkunci (Khusus Mode Pro)',
+    pro: 'Akses penuh cetak PDF, ekspor & import massal',
+  },
+];
+
+export function isValidThemeAccent(val: unknown): val is ThemeAccent {
+  return typeof val === 'string' && CURATED_THEMES.some((t) => t.id === val);
+}
+
+export function isValidThemeFont(val: unknown): val is ThemeFont {
+  return typeof val === 'string' && CURATED_FONTS.some((f) => f.id === val);
+}
+
+export function isValidThemeMode(val: unknown): val is ThemeMode {
+  return val === 'light' || val === 'dark';
+}
+
+export function isSchoolProActive(
+  school?: Pick<PublicSchoolInfo, 'proStatus' | 'proExpiresAt'> | null,
+  nowMs = Date.now()
+): boolean {
+  if (!school || school.proStatus !== 'active') return false;
+  if (school.proExpiresAt) {
+    const exp = Date.parse(school.proExpiresAt);
+    if (Number.isFinite(exp) && exp <= nowMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function canAccessProFeature(
+  isPro: boolean,
+  _feature: ProFeatureKey
+): boolean {
+  return Boolean(isPro);
+}
+
+export function canUseViolationTolerance(isPro: boolean, tolerance: number): boolean {
+  if (isPro) return tolerance >= 1 && tolerance <= 5;
+  return tolerance >= 1 && tolerance <= REGULAR_LIMITS.maxViolationTolerance;
+}
+
+export function canChangeSchoolLogo(isPro: boolean): boolean {
+  return Boolean(isPro);
+}
+
+export function sanitizeSecurityForMode(
+  security: GlobalSecurityConfig,
+  isPro: boolean
+): GlobalSecurityConfig {
+  if (isPro) {
+    return {
+      ...security,
+      maxViolationTolerance: Math.max(1, Math.min(5, Math.round(security.maxViolationTolerance || 3))),
+    };
+  }
+  const rawTolerance = Math.round(security.maxViolationTolerance || REGULAR_LIMITS.maxViolationTolerance);
+  const safeTolerance =
+    rawTolerance > REGULAR_LIMITS.maxViolationTolerance
+      ? REGULAR_LIMITS.maxViolationTolerance
+      : Math.max(1, rawTolerance);
+
+  return {
+    ...security,
+    requireCameraMonitoring: false,
+    enableDynamicWatermark: false,
+    showScoreAndExplanationAuto: false,
+    maxViolationTolerance: safeTolerance,
+  };
+}
+
+export function canUseThemeSelection(
+  isPro: boolean,
+  selection: { mode?: ThemeMode; accent?: ThemeAccent; font?: ThemeFont }
+): { allowed: boolean; reason?: string } {
+  if (isPro) return { allowed: true };
+  if (selection.mode && selection.mode !== DEFAULT_THEME_MODE) {
+    return {
+      allowed: false,
+      reason: 'Mode Gelap termasuk Fitur Mode Pro. Mode Reguler hanya mendukung Mode Terang, Indigo Profesional.',
+    };
+  }
+  if (selection.accent && selection.accent !== DEFAULT_THEME_ACCENT) {
+    return {
+      allowed: false,
+      reason:
+        'Pilihan tema warna premium termasuk Fitur Mode Pro. Mode Reguler hanya menggunakan tema Terang, Indigo Profesional.',
+    };
+  }
+  if (selection.font && selection.font !== DEFAULT_THEME_FONT) {
+    return {
+      allowed: false,
+      reason:
+        'Pilihan font premium termasuk Fitur Mode Pro. Mode Reguler hanya menggunakan font Plus Jakarta Sans (Default).',
+    };
+  }
+  return { allowed: true };
+}
+
+export function resolveEffectiveTheme(
+  rawTheme: Partial<ThemeConfig> | undefined,
+  isPro: boolean
+): Required<ThemeConfig> {
+  if (!isPro) {
+    return {
+      mode: DEFAULT_THEME_MODE,
+      accent: DEFAULT_THEME_ACCENT,
+      font: DEFAULT_THEME_FONT,
+    };
+  }
+  return {
+    mode: isValidThemeMode(rawTheme?.mode) ? rawTheme.mode : DEFAULT_THEME_MODE,
+    accent: isValidThemeAccent(rawTheme?.accent) ? rawTheme.accent : DEFAULT_THEME_ACCENT,
+    font: isValidThemeFont(rawTheme?.font) ? rawTheme.font : DEFAULT_THEME_FONT,
+  };
+}
+
+export function getEffectiveStudentLimit(
+  school?: Pick<PublicSchoolInfo, 'proStatus' | 'proExpiresAt' | 'maxStudents'> | null
+): number {
+  if (isSchoolProActive(school)) {
+    return Math.max(school?.maxStudents || 2000, 500);
+  }
+  return REGULAR_LIMITS.maxStudents;
+}
+
+export function checkStudentAdditionAllowed(params: {
+  isPro: boolean;
+  currentCount: number;
+  addingCount: number;
+  proQuota?: number;
+}): { allowed: boolean; limit: number; remaining: number; reason?: string } {
+  const limit = params.isPro
+    ? Math.max(params.proQuota || 2000, 500)
+    : REGULAR_LIMITS.maxStudents;
+  const remaining = Math.max(0, limit - params.currentCount);
+  if (params.currentCount + params.addingCount > limit) {
+    return {
+      allowed: false,
+      limit,
+      remaining,
+      reason: params.isPro
+        ? `Kuota peserta Mode Pro sekolah Anda (${limit.toLocaleString('id-ID')} peserta) telah tercapai. Hubungi Super Admin Pusat untuk perluasan kuota.`
+        : `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxStudents} Siswa (setara ${REGULAR_LIMITS.maxClasses} Kelas) telah tercapai (saat ini ${params.currentCount.toLocaleString('id-ID')} siswa). Aktifkan Mode Pro untuk kuota hingga 5.000 siswa.`,
+    };
+  }
+  return { allowed: true, limit, remaining };
+}
+
+export function checkClassAdditionAllowed(params: {
+  isPro: boolean;
+  currentCount: number;
+  addingCount?: number;
+}): { allowed: boolean; limit: number | null; remaining: number | null; reason?: string } {
+  if (params.isPro) return { allowed: true, limit: null, remaining: null };
+  const adding = params.addingCount ?? 1;
+  const remaining = Math.max(0, REGULAR_LIMITS.maxClasses - params.currentCount);
+  if (params.currentCount + adding > REGULAR_LIMITS.maxClasses) {
+    return {
+      allowed: false,
+      limit: REGULAR_LIMITS.maxClasses,
+      remaining,
+      reason: `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxClasses} Kelas (setara ${REGULAR_LIMITS.maxStudents} Siswa) telah tercapai (saat ini ${params.currentCount} kelas). Aktifkan Mode Pro untuk jumlah kelas tanpa batas.`,
+    };
+  }
+  return { allowed: true, limit: REGULAR_LIMITS.maxClasses, remaining };
+}
+
+export function checkTeacherAdditionAllowed(params: {
+  isPro: boolean;
+  currentCount: number;
+  addingCount?: number;
+}): { allowed: boolean; limit: number | null; reason?: string } {
+  if (params.isPro) return { allowed: true, limit: null };
+  const adding = params.addingCount ?? 1;
+  if (params.currentCount + adding > REGULAR_LIMITS.maxTeachers) {
+    return {
+      allowed: false,
+      limit: REGULAR_LIMITS.maxTeachers,
+      reason: `Batas Mode Reguler maksimal ${REGULAR_LIMITS.maxTeachers} Guru telah tercapai (saat ini ${params.currentCount} guru). Aktifkan Mode Pro untuk akun guru tanpa batas.`,
+    };
+  }
+  return { allowed: true, limit: REGULAR_LIMITS.maxTeachers };
+}
+
+export function checkTeacherScheduleAllowed(params: {
+  isPro: boolean;
+  teacherId: string;
+  packages: readonly Pick<ExamPackage, 'id' | 'teacherId'>[];
+  editingPackageId?: string;
+}): { allowed: boolean; currentCount: number; limit: number | null; reason?: string } {
+  const existingForTeacher = params.packages.filter(
+    (p) => p.teacherId === params.teacherId && p.id !== params.editingPackageId
+  );
+  if (params.isPro) {
+    return { allowed: true, currentCount: existingForTeacher.length, limit: null };
+  }
+  if (existingForTeacher.length >= REGULAR_LIMITS.maxSchedulesPerTeacher) {
+    return {
+      allowed: false,
+      currentCount: existingForTeacher.length,
+      limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
+      reason: `Mode Reguler membatasi masing-masing guru hanya dapat mendaftarkan maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} Jadwal Ujian. Aktifkan Mode Pro untuk jadwal tanpa batas.`,
+    };
+  }
+  return {
+    allowed: true,
+    currentCount: existingForTeacher.length,
+    limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
+  };
+}
+
+export function checkPackageCreationAllowed(params: {
+  isPro: boolean;
+  currentPackageCount: number;
+}): { allowed: boolean; limit: number | null; reason?: string } {
+  if (params.isPro) return { allowed: true, limit: null };
+  if (params.currentPackageCount >= REGULAR_LIMITS.maxSchedulesPerTeacher) {
+    return {
+      allowed: false,
+      limit: REGULAR_LIMITS.maxSchedulesPerTeacher,
+      reason: `Mode Reguler membatasi maksimal ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal ujian per guru. Aktifkan Mode Pro untuk membuat jadwal tanpa batas.`,
+    };
+  }
+  return { allowed: true, limit: REGULAR_LIMITS.maxSchedulesPerTeacher };
+}
+
+/**
+ * Automatically reverts every Mode Pro-only configuration in a school's CBTDatabase
+ * back to Mode Reguler defaults (triggered on Mode Reguler boot and immediately
+ * when an active Mode Pro subscription expires).
+ */
+export function enforceRegularModeDefaults(
+  db: CBTDatabase,
+  defaultLogoUrl: string
+): { nextDb: CBTDatabase; changed: boolean } {
+  let changed = false;
+
+  // 1. Theme & Font -> Terang, Indigo Profesional, Plus Jakarta Sans
+  const curMode = db.theme?.mode || DEFAULT_THEME_MODE;
+  const curAccent = db.theme?.accent || DEFAULT_THEME_ACCENT;
+  const curFont = db.theme?.font || DEFAULT_THEME_FONT;
+  const nextTheme: Required<ThemeConfig> = {
+    mode: DEFAULT_THEME_MODE,
+    accent: DEFAULT_THEME_ACCENT,
+    font: DEFAULT_THEME_FONT,
+  };
+  if (
+    curMode !== nextTheme.mode ||
+    curAccent !== nextTheme.accent ||
+    curFont !== nextTheme.font
+  ) {
+    changed = true;
+  }
+
+  // 2. Security -> Camera OFF, Watermark OFF, Auto Score/Explanation OFF, Tolerance <= 3
+  const nextSecurity = sanitizeSecurityForMode(db.security, false);
+  if (
+    nextSecurity.requireCameraMonitoring !== db.security.requireCameraMonitoring ||
+    nextSecurity.enableDynamicWatermark !== db.security.enableDynamicWatermark ||
+    nextSecurity.showScoreAndExplanationAuto !== db.security.showScoreAndExplanationAuto ||
+    nextSecurity.maxViolationTolerance !== db.security.maxViolationTolerance
+  ) {
+    changed = true;
+  }
+
+  // 3. Proctor sub-menu -> Disabled
+  const nextProctorConfig = {
+    ...db.proctorConfig,
+    enabled: false,
+  };
+  if (db.proctorConfig?.enabled) {
+    changed = true;
+  }
+
+  // 4. School Logo -> Revert custom Pro logo back to default school logo
+  const targetDefaultLogo = defaultLogoUrl || '';
+  const nextSchool =
+    db.school.logoUrl !== targetDefaultLogo
+      ? { ...db.school, logoUrl: targetDefaultLogo }
+      : db.school;
+  if (nextSchool !== db.school) {
+    changed = true;
+  }
+
+  if (!changed) {
+    return { nextDb: db, changed: false };
+  }
+
+  return {
+    changed: true,
+    nextDb: {
+      ...db,
+      theme: nextTheme,
+      security: nextSecurity,
+      proctorConfig: nextProctorConfig,
+      school: nextSchool,
+    },
+  };
+}
+
+export function validateQrisImageDataUrl(dataUrl: string): { ok: boolean; error?: string } {
+  const trimmed = (dataUrl || '').trim();
+  if (!trimmed) return { ok: true }; // empty means cleared/unset
+  const match = /^data:(image\/(?:png|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      error: 'Gambar QRIS harus berformat PNG atau JPEG yang valid.',
+    };
+  }
+  const b64 = match[2];
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes < 32 || approxBytes > 2 * 1024 * 1024) {
+    return {
+      ok: false,
+      error: 'Ukuran gambar QRIS harus antara 32 byte hingga maksimal 2 MB.',
+    };
+  }
+  return { ok: true };
+}
+
+export function applyThemeAndFontToDocument(theme: Required<ThemeConfig>): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (theme.accent === 'indigo') {
+    root.removeAttribute('data-theme');
+  } else {
+    root.setAttribute('data-theme', theme.accent);
+  }
+  if (theme.font === 'plus-jakarta') {
+    root.removeAttribute('data-font');
+  } else {
+    root.setAttribute('data-font', theme.font);
+  }
+  if (theme.mode === 'dark') {
+    root.classList.add('dark');
+  } else {
+    root.classList.remove('dark');
+  }
+}

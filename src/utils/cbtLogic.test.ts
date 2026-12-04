@@ -130,7 +130,11 @@ test('initial seed database uses SMA Negeri 1 Kabun defaults with built-in stude
   assert.equal(seed.school.logoUrl, DEFAULT_SCHOOL_LOGO);
   assert.equal(seed.adminAccount.username, 'smansakabun');
   assert.equal(seed.adminAccount.password, 'Smansakabun123!');
-  assert.equal(seed.security.requireCameraMonitoring, true);
+  assert.equal(seed.security.requireCameraMonitoring, false);
+  assert.equal(seed.security.enableDynamicWatermark, false);
+  assert.equal(seed.security.showScoreAndExplanationAuto, false);
+  assert.equal(seed.security.maxViolationTolerance, 3);
+  assert.equal(seed.proctorConfig.enabled, false);
   assert.equal(seed.students.length, 498);
   assert.equal(seed.teachers.length, 2);
   assert.equal(seed.classes.length, 15);

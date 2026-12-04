@@ -7,6 +7,12 @@
   node_bundler = "esbuild"
 
 [[redirects]]
+  from = "/api/platform/*"
+  to = "/.netlify/functions/platform-api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/api/spreadsheet-sync"
   to = "/.netlify/functions/spreadsheet-sync"
   status = 200
@@ -28,3 +34,8 @@
   from = "/*"
   to = "/index.html"
   status = 200
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"

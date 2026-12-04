@@ -414,7 +414,7 @@ export function ProctorPortal() {
                     Paket Ujian & Kelas yang Diawasi
                   </h1>
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                    Daftar paket ujian dan kelas sesuai penugasan Master Admin. Nilai siswa disembunyikan pada mode pengawas.
+                    Daftar paket ujian dan kelas sesuai penugasan Admin Sekolah. Nilai siswa disembunyikan pada mode pengawas.
                   </p>
                 </div>
                 <div className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 self-start sm:self-auto">
@@ -430,7 +430,7 @@ export function ProctorPortal() {
                     Belum ada paket ujian yang ditugaskan kepada akun pengawas ini.
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Hubungi Master Admin pada Menu Pengaturan untuk menambahkan penugasan paket ujian atau kelas.
+                    Hubungi Admin Sekolah pada Menu Pengaturan untuk menambahkan penugasan paket ujian atau kelas.
                   </p>
                 </div>
               ) : (

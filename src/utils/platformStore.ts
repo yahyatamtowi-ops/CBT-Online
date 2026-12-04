@@ -1,0 +1,1335 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  ManagedSchoolRecord,
+  PlatformAuditEntry,
+  PlatformPublicStatus,
+  PlatformSettings,
+  ProRequestSubmitInput,
+  ProUpgradeRequest,
+  PublicSchoolInfo,
+  SchoolApprovalStatus,
+  SchoolProOverviewPayload,
+  SchoolRegistrationInput,
+  SuperAdminOverviewPayload,
+} from '../types/platform.ts';
+import {
+  buildProPlanOptions,
+  canSchoolAdminLogin,
+  DEFAULT_PRO_PRICES,
+  DEFAULT_SCHOOL_ID,
+  DEFAULT_SCHOOL_SLUG,
+  ensureUniqueSchoolSlug,
+  getProPlanById,
+  isValidNpsn,
+  validateProProofPayload,
+  validateSchoolRegistrationInput,
+} from './multiSchool.ts';
+import {
+  DEFAULT_THEME_ACCENT,
+  DEFAULT_THEME_FONT,
+  DEFAULT_THEME_MODE,
+  isValidThemeAccent,
+  isValidThemeFont,
+  isValidThemeMode,
+  REGULAR_LIMITS,
+  validateQrisImageDataUrl,
+} from './proEntitlements.ts';
+
+const DEFAULT_SCHOOL_LOGO = '/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png';
+
+interface StoredSuperAdmin {
+  username: string;
+  displayName: string;
+  passwordHash: string;
+  claimedAt: string;
+}
+
+interface StoredSchoolRecord extends ManagedSchoolRecord {
+  adminPasswordHash: string;
+}
+
+interface PlatformRegistryFile {
+  version: number;
+  superAdmin: StoredSuperAdmin | null;
+  settings: PlatformSettings;
+  schools: StoredSchoolRecord[];
+  proRequests: ProUpgradeRequest[];
+  auditLogs: PlatformAuditEntry[];
+}
+
+export interface VerifiedBearerSession {
+  token: string;
+  role: 'super_admin' | 'school_admin';
+  username: string;
+  displayName: string;
+  schoolId?: string;
+  schoolSlug?: string;
+  expiresAt: number;
+}
+
+/**
+ * Hashes a password using Node's native scrypt KDF with a 16-byte random salt.
+ */
+export function hashPasswordScrypt(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+/**
+ * Verifies a plaintext password against a scrypt hash using timing-safe comparison.
+ */
+export function verifyPasswordScrypt(password: string, storedHash: string): boolean {
+  if (!password || !storedHash || !storedHash.startsWith('scrypt$')) return false;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3) return false;
+  const [, salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(keyHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function toPublicSchoolInfo(s: StoredSchoolRecord): PublicSchoolInfo {
+  return {
+    id: s.id,
+    slug: s.slug,
+    npsn: s.npsn,
+    schoolName: s.schoolName,
+    level: s.level,
+    city: s.city,
+    province: s.province,
+    academicYear: s.academicYear,
+    logoUrl: s.logoUrl,
+    status: s.status,
+    rejectionReason: s.rejectionReason,
+    maxStudents: s.maxStudents,
+    createdAt: s.createdAt,
+    approvedAt: s.approvedAt,
+    isDefaultSchool: s.isDefaultSchool,
+    proStatus: s.proStatus || 'free',
+    proPlanId: s.proPlanId,
+    proPlanName: s.proPlanName,
+    proActivatedAt: s.proActivatedAt,
+    proExpiresAt: s.proExpiresAt,
+  };
+}
+
+export function toManagedSchoolRecord(s: StoredSchoolRecord): ManagedSchoolRecord {
+  const { adminPasswordHash: _omitted, ...safe } = s;
+  return {
+    ...safe,
+    proStatus: safe.proStatus || 'free',
+  };
+}
+
+function createInitialRegistry(): PlatformRegistryFile {
+  const now = new Date().toISOString();
+  return {
+    version: 1,
+    superAdmin: null,
+    settings: {
+      platformName: 'CerdasExam CBT',
+      tagline: 'Platform Ujian Berbasis Komputer Multi-Sekolah Terpadu',
+      allowSelfRegistration: true,
+      defaultMaxStudents: REGULAR_LIMITS.maxStudents,
+      announcementActive: false,
+      announcementTitle: 'Informasi Layanan Pusat',
+      announcementText:
+        'Sekolah baru wajib mendaftar terlebih dahulu dan menunggu konfirmasi Super Admin Pusat sebelum dapat mengakses portal Admin Sekolah dan portal ujian.',
+      proPriceMonthlyIdr: DEFAULT_PRO_PRICES.pro_monthly,
+      proPriceSemesterIdr: DEFAULT_PRO_PRICES.pro_semester,
+      proPriceAnnualIdr: DEFAULT_PRO_PRICES.pro_annual,
+      proPaymentBankEnabled: true,
+      proPaymentBankName: 'Bank BRI / BSI / Mandiri',
+      proPaymentAccountNumber: '1234-01-009876-50-1',
+      proPaymentAccountHolder: 'Pengelola Pusat CerdasExam CBT',
+      proPaymentQrisEnabled: true,
+      proPaymentQrisMerchantName: 'CerdasExam CBT Nusantara',
+      proPaymentQrisNmid: 'ID102026000891234',
+      proPaymentQrisImageUrl: '',
+      proPaymentQrisNote: 'Scan kode QRIS melalui aplikasi bank atau e-wallet (DANA, GoPay, OVO, ShopeePay, LinkAja).',
+      proPaymentDanaEnabled: true,
+      proPaymentDanaNumber: '0812-3456-7890',
+      proPaymentDanaHolder: 'Pengelola Pusat CerdasExam CBT',
+      proPaymentInstruction:
+        'Pilih metode pembayaran (Rekening Bank, QRIS, atau DANA) sesuai nominal paket Mode Pro, lalu unggah bukti transfer (JPEG, PNG, atau PDF maks. 5 MB) untuk diverifikasi Super Admin Pusat.',
+      platformThemeMode: DEFAULT_THEME_MODE,
+      platformThemeAccent: DEFAULT_THEME_ACCENT,
+      platformFontFamily: DEFAULT_THEME_FONT,
+    },
+    schools: [
+      {
+        id: DEFAULT_SCHOOL_ID,
+        slug: DEFAULT_SCHOOL_SLUG,
+        npsn: '10402920',
+        schoolName: 'SMA Negeri 1 Kabun',
+        level: 'SMA / MA',
+        city: 'Kabupaten Rokan Hulu',
+        province: 'Riau',
+        academicYear: '2026/2027 — Semester Ganjil',
+        logoUrl: DEFAULT_SCHOOL_LOGO,
+        status: 'approved',
+        maxStudents: REGULAR_LIMITS.maxStudents,
+        principalName: 'Kepala SMA Negeri 1 Kabun',
+        contactEmail: 'admin@sman1kabun.sch.id',
+        contactPhone: '081200000001',
+        adminUsername: 'smansakabun',
+        adminDisplayName: 'Admin Sekolah SMA Negeri 1 Kabun',
+        adminPasswordHash: hashPasswordScrypt('Smansakabun123!'),
+        notes: 'Sekolah bawaan awal (Mode Reguler aktif).',
+        createdAt: now,
+        approvedAt: now,
+        updatedAt: now,
+        isDefaultSchool: true,
+        proStatus: 'free',
+      },
+    ],
+    proRequests: [],
+    auditLogs: [
+      {
+        id: `paud-init`,
+        timestamp: now,
+        actorRole: 'super_admin',
+        actorName: 'Sistem Pusat',
+        action: 'Inisialisasi Platform Multi-Sekolah',
+        detail:
+          'SMA Negeri 1 Kabun terdaftar sebagai sekolah aktif bawaan (Admin Sekolah: smansakabun).',
+        schoolId: DEFAULT_SCHOOL_ID,
+      },
+    ],
+  };
+}
+
+export interface PlatformStoreOptions {
+  dataFilePath?: string | null;
+  getEnvSuperAdmin?: () => { username: string; password: string; displayName: string } | null;
+}
+
+export class PlatformRegistryStore {
+  private data: PlatformRegistryFile;
+  private readonly dataFilePath: string | null;
+  private readonly getEnvSuperAdmin: () => {
+    username: string;
+    password: string;
+    displayName: string;
+  } | null;
+  private readonly sessions = new Map<string, VerifiedBearerSession>();
+
+  constructor(options: PlatformStoreOptions = {}) {
+    this.dataFilePath = options.dataFilePath ?? null;
+    this.getEnvSuperAdmin =
+      options.getEnvSuperAdmin ??
+      (() => {
+        const pw = (process.env.SUPER_ADMIN_PASSWORD || '').trim();
+        if (!pw) return null;
+        return {
+          username: (process.env.SUPER_ADMIN_USERNAME || 'superadmin').trim().toLowerCase(),
+          password: pw,
+          displayName: (process.env.SUPER_ADMIN_DISPLAY_NAME || 'Super Admin Pusat').trim(),
+        };
+      });
+    this.data = this.load();
+    this.reconcileExpiredProSubscriptions();
+  }
+
+  /**
+   * Automatically reverts any school whose Mode Pro subscription has expired
+   * back to Mode Reguler ('free') and default Regular quota (72 students).
+   */
+  public reconcileExpiredProSubscriptions(nowMs = Date.now()): boolean {
+    let changed = false;
+    const nowIso = new Date(nowMs).toISOString();
+    for (const school of this.data.schools) {
+      if (school.proStatus === 'active' && school.proExpiresAt) {
+        const expMs = Date.parse(school.proExpiresAt);
+        if (Number.isFinite(expMs) && expMs <= nowMs) {
+          const prevPlan = school.proPlanName || 'Mode Pro';
+          school.proStatus = 'free';
+          school.proPlanId = undefined;
+          school.proPlanName = undefined;
+          school.proActivatedAt = undefined;
+          school.proExpiresAt = undefined;
+          school.maxStudents = REGULAR_LIMITS.maxStudents;
+          school.updatedAt = nowIso;
+          this.addAudit(
+            'super_admin',
+            'Sistem Otomatis',
+            'Masa Aktif Mode Pro Berakhir',
+            `${school.schoolName} (${prevPlan}) otomatis dikembalikan ke Mode Reguler (kuota ${REGULAR_LIMITS.maxStudents} siswa & pengaturan default).`,
+            school.id
+          );
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.persist();
+    }
+    return changed;
+  }
+
+  private load(): PlatformRegistryFile {
+    if (this.dataFilePath) {
+      try {
+        if (fs.existsSync(this.dataFilePath)) {
+          const raw = fs.readFileSync(this.dataFilePath, 'utf8');
+          const parsed = JSON.parse(raw) as Partial<PlatformRegistryFile>;
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.schools)) {
+            const initial = createInitialRegistry();
+            return {
+              version: 1,
+              superAdmin: parsed.superAdmin ?? null,
+              settings: { ...initial.settings, ...(parsed.settings || {}) },
+              schools: parsed.schools.length > 0 ? parsed.schools : initial.schools,
+              proRequests: Array.isArray(parsed.proRequests) ? parsed.proRequests : [],
+              auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+            };
+          }
+        }
+      } catch {
+        // fallback to fresh registry
+      }
+    }
+    const fresh = createInitialRegistry();
+    this.persist(fresh);
+    return fresh;
+  }
+
+  private persist(target: PlatformRegistryFile = this.data): void {
+    if (!this.dataFilePath) return;
+    try {
+      const dir = path.dirname(this.dataFilePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${this.dataFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(target, null, 2), 'utf8');
+      fs.renameSync(tmpPath, this.dataFilePath);
+    } catch {
+      // ignore read-only fs errors gracefully
+    }
+  }
+
+  private addAudit(
+    actorRole: PlatformAuditEntry['actorRole'],
+    actorName: string,
+    action: string,
+    detail: string,
+    schoolId?: string
+  ): void {
+    this.data.auditLogs = [
+      {
+        id: `paud-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        timestamp: new Date().toISOString(),
+        actorRole,
+        actorName,
+        action,
+        detail,
+        schoolId,
+      },
+      ...this.data.auditLogs,
+    ].slice(0, 250);
+  }
+
+  private issueSession(params: Omit<VerifiedBearerSession, 'token' | 'expiresAt'>): VerifiedBearerSession {
+    const token = crypto.randomBytes(32).toString('hex');
+    const session: VerifiedBearerSession = {
+      ...params,
+      token,
+      expiresAt: Date.now() + 12 * 60 * 60 * 1000, // 12 hours
+    };
+    this.sessions.set(token, session);
+    // Prune expired sessions
+    if (this.sessions.size > 500) {
+      const now = Date.now();
+      for (const [k, s] of this.sessions.entries()) {
+        if (s.expiresAt <= now) this.sessions.delete(k);
+      }
+    }
+    return session;
+  }
+
+  public verifyBearerToken(authHeader?: string): VerifiedBearerSession | null {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice(7).trim();
+    if (!token) return null;
+    const session = this.sessions.get(token);
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
+      this.sessions.delete(token);
+      return null;
+    }
+    return session;
+  }
+
+  public revokeBearerToken(authHeader?: string): void {
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return;
+    const token = authHeader.slice(7).trim();
+    if (token) this.sessions.delete(token);
+  }
+
+  public getPublicStatus(): PlatformPublicStatus {
+    this.reconcileExpiredProSubscriptions();
+    const envCfg = this.getEnvSuperAdmin();
+    const approvedSchools = this.data.schools.filter((s) => s.status === 'approved').length;
+    const pendingSchools = this.data.schools.filter((s) => s.status === 'pending').length;
+    return {
+      superAdminConfigured: Boolean(envCfg || this.data.superAdmin),
+      superAdminEnvManaged: Boolean(envCfg),
+      settings: { ...this.data.settings },
+      stats: {
+        totalSchools: this.data.schools.length,
+        approvedSchools,
+        pendingSchools,
+      },
+    };
+  }
+
+  public listPublicSchools(): PublicSchoolInfo[] {
+    this.reconcileExpiredProSubscriptions();
+    return this.data.schools.map(toPublicSchoolInfo);
+  }
+
+  public findPublicSchoolBySlugOrNpsn(identifier: string): PublicSchoolInfo | null {
+    this.reconcileExpiredProSubscriptions();
+    const q = String(identifier || '').trim().toLowerCase();
+    if (!q) return null;
+    const match = this.data.schools.find(
+      (s) =>
+        s.slug.toLowerCase() === q ||
+        s.npsn.toLowerCase() === q ||
+        s.id.toLowerCase() === q
+    );
+    return match ? toPublicSchoolInfo(match) : null;
+  }
+
+  /**
+   * One-time first-run bootstrap claim for Super Admin Pusat when SUPER_ADMIN_PASSWORD env var is unset.
+   * Locks permanently once claimed or whenever env var is configured.
+   */
+  public bootstrapSuperAdmin(payload: {
+    username: string;
+    password: string;
+    displayName?: string;
+  }):
+    | { ok: true; session: VerifiedBearerSession }
+    | { ok: false; status: number; error: string } {
+    if (this.getEnvSuperAdmin() || this.data.superAdmin) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Akun Super Admin Pusat sudah dikonfigurasi. Silakan masuk menggunakan kredensial Anda.',
+      };
+    }
+
+    const username = String(payload.username || '').trim().toLowerCase();
+    const password = String(payload.password || '');
+    const displayName = String(payload.displayName || '').trim() || 'Super Admin Pusat';
+
+    if (!/^[a-z0-9._-]{4,48}$/.test(username)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Username Super Admin minimal 4 karakter (huruf, angka, titik, underscore, atau strip).',
+      };
+    }
+    if (password.length < 8 || password.length > 128) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Password Super Admin minimal 8 karakter.',
+      };
+    }
+
+    this.data.superAdmin = {
+      username,
+      displayName,
+      passwordHash: hashPasswordScrypt(password),
+      claimedAt: new Date().toISOString(),
+    };
+    this.addAudit(
+      'super_admin',
+      displayName,
+      'Aktivasi Awal Super Admin Pusat',
+      `Akun Master Admin Pusat (${username}) berhasil dibuat dan dikunci.`
+    );
+    this.persist();
+
+    const session = this.issueSession({
+      role: 'super_admin',
+      username,
+      displayName,
+    });
+    return { ok: true, session };
+  }
+
+  public loginSuperAdmin(payload: {
+    username: string;
+    password: string;
+  }):
+    | { ok: true; session: VerifiedBearerSession }
+    | { ok: false; status: number; error: string } {
+    const username = String(payload.username || '').trim().toLowerCase();
+    const password = String(payload.password || '');
+    if (!username || !password) {
+      return { ok: false, status: 400, error: 'Username dan password Super Admin wajib diisi.' };
+    }
+
+    const envCfg = this.getEnvSuperAdmin();
+    if (envCfg) {
+      if (
+        !timingSafeTextEqual(username, envCfg.username) ||
+        !timingSafeTextEqual(password, envCfg.password)
+      ) {
+        return { ok: false, status: 401, error: 'Username atau password Super Admin tidak sesuai.' };
+      }
+      this.addAudit(
+        'super_admin',
+        envCfg.displayName,
+        'Login Super Admin Pusat',
+        `Super Admin (${envCfg.username}) masuk ke Konsol Pusat Aplikasi.`
+      );
+      this.persist();
+      const session = this.issueSession({
+        role: 'super_admin',
+        username: envCfg.username,
+        displayName: envCfg.displayName,
+      });
+      return { ok: true, session };
+    }
+
+    const stored = this.data.superAdmin;
+    if (!stored) {
+      return {
+        ok: false,
+        status: 412,
+        error: 'Akun Super Admin Pusat belum diatur. Lakukan pengaturan awal terlebih dahulu.',
+      };
+    }
+
+    if (
+      !timingSafeTextEqual(username, stored.username) ||
+      !verifyPasswordScrypt(password, stored.passwordHash)
+    ) {
+      return { ok: false, status: 401, error: 'Username atau password Super Admin tidak sesuai.' };
+    }
+
+    this.addAudit(
+      'super_admin',
+      stored.displayName,
+      'Login Super Admin Pusat',
+      `Super Admin (${stored.username}) masuk ke Konsol Pusat Aplikasi.`
+    );
+    this.persist();
+
+    const session = this.issueSession({
+      role: 'super_admin',
+      username: stored.username,
+      displayName: stored.displayName,
+    });
+    return { ok: true, session };
+  }
+
+  public registerSchool(
+    rawInput: Partial<SchoolRegistrationInput>,
+    options?: { autoApproveBySuperAdmin?: string }
+  ):
+    | { ok: true; school: PublicSchoolInfo; managedSchool: ManagedSchoolRecord }
+    | { ok: false; status: number; error: string } {
+    if (!options?.autoApproveBySuperAdmin && !this.data.settings.allowSelfRegistration) {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          'Pendaftaran sekolah baru sedang ditutup sementara oleh Super Admin Pusat. Hubungi pengelola pusat.',
+      };
+    }
+
+    const validated = validateSchoolRegistrationInput(rawInput);
+    if (!validated.ok) {
+      return { ok: false, status: 400, error: validated.error };
+    }
+    const input = validated.cleaned;
+
+    const dupNpsn = this.data.schools.find((s) => s.npsn === input.npsn);
+    if (dupNpsn) {
+      return {
+        ok: false,
+        status: 409,
+        error: `NPSN ${input.npsn} sudah terdaftar atas nama "${dupNpsn.schoolName}". Cek status pendaftaran atau masuk sebagai Admin Sekolah.`,
+      };
+    }
+
+    const slug = ensureUniqueSchoolSlug(
+      input.schoolName,
+      this.data.schools.map((s) => s.slug)
+    );
+    const now = new Date().toISOString();
+    const isApproved = Boolean(options?.autoApproveBySuperAdmin);
+
+    const record: StoredSchoolRecord = {
+      id: `school-${slug}-${crypto.randomBytes(3).toString('hex')}`,
+      slug,
+      npsn: input.npsn,
+      schoolName: input.schoolName,
+      level: input.level,
+      city: input.city,
+      province: input.province,
+      academicYear: input.academicYear || '2026/2027 — Semester Ganjil',
+      logoUrl: '',
+      status: isApproved ? 'approved' : 'pending',
+      maxStudents: this.data.settings.defaultMaxStudents || 1000,
+      principalName: input.principalName,
+      contactEmail: input.contactEmail,
+      contactPhone: input.contactPhone,
+      adminUsername: input.adminUsername,
+      adminDisplayName: input.adminDisplayName,
+      adminPasswordHash: hashPasswordScrypt(input.adminPassword),
+      notes: isApproved
+        ? `Ditambahkan langsung oleh ${options?.autoApproveBySuperAdmin}.`
+        : 'Menunggu verifikasi dan konfirmasi Super Admin Pusat.',
+      createdAt: now,
+      approvedAt: isApproved ? now : undefined,
+      updatedAt: now,
+    };
+
+    this.data.schools = [record, ...this.data.schools];
+    this.addAudit(
+      isApproved ? 'super_admin' : 'public',
+      isApproved ? options!.autoApproveBySuperAdmin! : record.principalName,
+      isApproved ? 'Tambah & Aktifkan Sekolah Baru' : 'Pendaftaran Sekolah Baru',
+      isApproved
+        ? `${record.schoolName} (NPSN ${record.npsn}, slug: /sekolah/${record.slug}) ditambahkan dan langsung diaktifkan.`
+        : `${record.schoolName} (NPSN ${record.npsn}, ${record.city}) mendaftar dan menunggu konfirmasi Super Admin.`,
+      record.id
+    );
+    this.persist();
+
+    return {
+      ok: true,
+      school: toPublicSchoolInfo(record),
+      managedSchool: toManagedSchoolRecord(record),
+    };
+  }
+
+  public loginSchoolAdmin(payload: {
+    schoolIdentifier: string;
+    username: string;
+    password: string;
+  }):
+    | { ok: true; session: VerifiedBearerSession; school: PublicSchoolInfo }
+    | { ok: false; status: number; error: string } {
+    this.reconcileExpiredProSubscriptions();
+    const schoolIdInput = String(payload.schoolIdentifier || '').trim().toLowerCase();
+    const username = String(payload.username || '').trim().toLowerCase();
+    const password = String(payload.password || '');
+
+    if (!username || !password) {
+      return { ok: false, status: 400, error: 'Username dan password Admin Sekolah wajib diisi.' };
+    }
+
+    let matchedSchool: StoredSchoolRecord | undefined;
+    if (schoolIdInput) {
+      matchedSchool = this.data.schools.find(
+        (s) =>
+          s.slug.toLowerCase() === schoolIdInput ||
+          s.npsn.toLowerCase() === schoolIdInput ||
+          s.id.toLowerCase() === schoolIdInput
+      );
+      if (!matchedSchool) {
+        return {
+          ok: false,
+          status: 404,
+          error: `Sekolah dengan NPSN / Kode "${payload.schoolIdentifier}" tidak ditemukan. Pastikan sekolah sudah mendaftar.`,
+        };
+      }
+    } else {
+      // Allow matching by unique adminUsername when schoolIdentifier is omitted
+      const candidates = this.data.schools.filter(
+        (s) => s.adminUsername.toLowerCase() === username
+      );
+      if (candidates.length === 1) {
+        matchedSchool = candidates[0];
+      } else if (candidates.length > 1) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Terdapat lebih dari satu sekolah dengan username tersebut. Mohon masukkan NPSN atau Kode Sekolah Anda.',
+        };
+      } else {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Kredensial Admin Sekolah tidak valid atau sekolah belum terdaftar.',
+        };
+      }
+    }
+
+    if (matchedSchool.adminUsername.toLowerCase() !== username) {
+      return { ok: false, status: 401, error: 'Username atau password Admin Sekolah tidak sesuai.' };
+    }
+    if (!verifyPasswordScrypt(password, matchedSchool.adminPasswordHash)) {
+      return { ok: false, status: 401, error: 'Username atau password Admin Sekolah tidak sesuai.' };
+    }
+
+    const access = canSchoolAdminLogin(matchedSchool.status, matchedSchool.rejectionReason);
+    if (!access.allowed) {
+      return { ok: false, status: 403, error: access.error || 'Akses sekolah belum aktif.' };
+    }
+
+    this.addAudit(
+      'school_admin',
+      matchedSchool.adminDisplayName,
+      'Login Admin Sekolah',
+      `Admin Sekolah (${matchedSchool.adminUsername}) masuk mengelola ${matchedSchool.schoolName}.`,
+      matchedSchool.id
+    );
+    this.persist();
+
+    const session = this.issueSession({
+      role: 'school_admin',
+      username: matchedSchool.adminUsername,
+      displayName: matchedSchool.adminDisplayName,
+      schoolId: matchedSchool.id,
+      schoolSlug: matchedSchool.slug,
+    });
+    return {
+      ok: true,
+      session,
+      school: toPublicSchoolInfo(matchedSchool),
+    };
+  }
+
+  public getSuperAdminOverview(): SuperAdminOverviewPayload {
+    this.reconcileExpiredProSubscriptions();
+    const envCfg = this.getEnvSuperAdmin();
+    const approvedSchools = this.data.schools.filter((s) => s.status === 'approved');
+    const pendingSchools = this.data.schools.filter((s) => s.status === 'pending');
+    const suspendedSchools = this.data.schools.filter((s) => s.status === 'suspended');
+    const rejectedSchools = this.data.schools.filter((s) => s.status === 'rejected');
+    const proActiveSchools = this.data.schools.filter((s) => s.proStatus === 'active');
+    const pendingProRequests = this.data.proRequests.filter((r) => r.status === 'pending');
+
+    return {
+      superAdmin: {
+        username: envCfg?.username || this.data.superAdmin?.username || 'superadmin',
+        displayName: envCfg?.displayName || this.data.superAdmin?.displayName || 'Super Admin Pusat',
+        envManaged: Boolean(envCfg),
+      },
+      settings: { ...this.data.settings },
+      schools: this.data.schools.map(toManagedSchoolRecord),
+      proRequests: this.data.proRequests,
+      auditLogs: this.data.auditLogs,
+      stats: {
+        totalSchools: this.data.schools.length,
+        approvedSchools: approvedSchools.length,
+        pendingSchools: pendingSchools.length,
+        suspendedSchools: suspendedSchools.length,
+        rejectedSchools: rejectedSchools.length,
+        totalStudentQuota: approvedSchools.reduce((sum, s) => sum + (s.maxStudents || 0), 0),
+        proActiveSchools: proActiveSchools.length,
+        pendingProRequests: pendingProRequests.length,
+      },
+    };
+  }
+
+  public updateSchoolStatus(
+    schoolId: string,
+    status: SchoolApprovalStatus,
+    actorName: string,
+    options?: { rejectionReason?: string; notes?: string; maxStudents?: number }
+  ):
+    | { ok: true; school: ManagedSchoolRecord }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const allowedStatuses: SchoolApprovalStatus[] = ['pending', 'approved', 'rejected', 'suspended'];
+    if (!allowedStatuses.includes(status)) {
+      return { ok: false, status: 400, error: 'Status sekolah tidak valid.' };
+    }
+
+    const now = new Date().toISOString();
+    target.status = status;
+    target.updatedAt = now;
+    if (status === 'approved') {
+      target.approvedAt = target.approvedAt || now;
+      target.rejectionReason = undefined;
+    } else if (status === 'rejected') {
+      target.rejectionReason =
+        String(options?.rejectionReason || '').trim() ||
+        'Data pendaftaran belum memenuhi persyaratan verifikasi.';
+    }
+    if (typeof options?.notes === 'string') {
+      target.notes = options.notes.trim().slice(0, 300);
+    }
+    if (typeof options?.maxStudents === 'number' && Number.isFinite(options.maxStudents)) {
+      target.maxStudents = Math.max(50, Math.min(50000, Math.round(options.maxStudents)));
+    }
+
+    const actionLabel =
+      status === 'approved'
+        ? 'Konfirmasi & Aktifkan Sekolah'
+        : status === 'rejected'
+          ? 'Tolak Pendaftaran Sekolah'
+          : status === 'suspended'
+            ? 'Tangguhkan Akses Sekolah'
+            : 'Kembalikan Status Menunggu';
+
+    this.addAudit(
+      'super_admin',
+      actorName,
+      actionLabel,
+      `${target.schoolName} (NPSN ${target.npsn}) -> status: ${status}${
+        target.rejectionReason ? ` (${target.rejectionReason})` : ''
+      }.`,
+      target.id
+    );
+    this.persist();
+    return { ok: true, school: toManagedSchoolRecord(target) };
+  }
+
+  public updateSchoolDetails(
+    schoolId: string,
+    patch: {
+      schoolName?: string;
+      npsn?: string;
+      academicYear?: string;
+      city?: string;
+      province?: string;
+      maxStudents?: number;
+      notes?: string;
+      adminDisplayName?: string;
+    },
+    actorName: string
+  ):
+    | { ok: true; school: ManagedSchoolRecord }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+
+    if (typeof patch.npsn === 'string' && patch.npsn.trim()) {
+      const cleanNpsn = patch.npsn.replace(/\s+/g, '').trim();
+      if (!isValidNpsn(cleanNpsn)) {
+        return {
+          ok: false,
+          status: 400,
+          error: 'NPSN harus berupa angka 6–16 digit tanpa spasi.',
+        };
+      }
+      const duplicate = this.data.schools.find(
+        (s) => s.id !== schoolId && s.npsn === cleanNpsn
+      );
+      if (duplicate) {
+        return {
+          ok: false,
+          status: 409,
+          error: `NPSN ${cleanNpsn} sudah digunakan oleh sekolah lain (${duplicate.schoolName}).`,
+        };
+      }
+      target.npsn = cleanNpsn;
+    }
+
+    if (typeof patch.schoolName === 'string' && patch.schoolName.trim().length >= 4) {
+      target.schoolName = patch.schoolName.trim().slice(0, 140);
+    }
+    if (typeof patch.academicYear === 'string' && patch.academicYear.trim().length >= 4) {
+      target.academicYear = patch.academicYear.trim().slice(0, 80);
+    }
+    if (typeof patch.city === 'string' && patch.city.trim().length >= 2) {
+      target.city = patch.city.trim().slice(0, 80);
+    }
+    if (typeof patch.province === 'string' && patch.province.trim().length >= 2) {
+      target.province = patch.province.trim().slice(0, 80);
+    }
+    if (typeof patch.maxStudents === 'number' && Number.isFinite(patch.maxStudents)) {
+      target.maxStudents = Math.max(50, Math.min(50000, Math.round(patch.maxStudents)));
+    }
+    if (typeof patch.notes === 'string') {
+      target.notes = patch.notes.trim().slice(0, 300);
+    }
+    if (typeof patch.adminDisplayName === 'string' && patch.adminDisplayName.trim().length >= 2) {
+      target.adminDisplayName = patch.adminDisplayName.trim().slice(0, 120);
+    }
+    target.updatedAt = new Date().toISOString();
+
+    this.addAudit(
+      'super_admin',
+      actorName,
+      'Perbarui Profil Sekolah',
+      `Detail & kuota ${target.schoolName} diperbarui (NPSN: ${target.npsn} · Kuota: ${target.maxStudents} siswa).`,
+      target.id
+    );
+    this.persist();
+    return { ok: true, school: toManagedSchoolRecord(target) };
+  }
+
+  public getSchoolProOverview(
+    schoolId: string
+  ): { ok: true; payload: SchoolProOverviewPayload } | { ok: false; status: number; error: string } {
+    this.reconcileExpiredProSubscriptions();
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const schoolRequests = this.data.proRequests.filter((r) => r.schoolId === schoolId);
+    return {
+      ok: true,
+      payload: {
+        school: toPublicSchoolInfo(target),
+        plans: buildProPlanOptions(this.data.settings),
+        paymentInfo: {
+          bankEnabled: this.data.settings.proPaymentBankEnabled !== false,
+          bankName: this.data.settings.proPaymentBankName || 'Bank BRI / BSI / Mandiri',
+          accountNumber: this.data.settings.proPaymentAccountNumber || '1234-01-009876-50-1',
+          accountHolder:
+            this.data.settings.proPaymentAccountHolder || 'Pengelola Pusat CerdasExam CBT',
+          qrisEnabled: this.data.settings.proPaymentQrisEnabled !== false,
+          qrisMerchantName:
+            this.data.settings.proPaymentQrisMerchantName || 'CerdasExam CBT Nusantara',
+          qrisNmid: this.data.settings.proPaymentQrisNmid || '',
+          qrisImageUrl: this.data.settings.proPaymentQrisImageUrl || '',
+          qrisNote:
+            this.data.settings.proPaymentQrisNote ||
+            'Scan kode QRIS melalui aplikasi bank atau e-wallet yang mendukung QRIS.',
+          danaEnabled: this.data.settings.proPaymentDanaEnabled !== false,
+          danaNumber: this.data.settings.proPaymentDanaNumber || '0812-3456-7890',
+          danaHolder:
+            this.data.settings.proPaymentDanaHolder || 'Pengelola Pusat CerdasExam CBT',
+          instruction:
+            this.data.settings.proPaymentInstruction ||
+            'Pilih metode pembayaran (Rekening Bank, QRIS, atau DANA) sesuai nominal paket Mode Pro, lalu unggah bukti pembayaran (JPEG/PNG/PDF maks. 5 MB).',
+        },
+        requests: schoolRequests,
+      },
+    };
+  }
+
+  public submitProUpgradeRequest(
+    schoolId: string,
+    input: Partial<ProRequestSubmitInput>,
+    actorName: string
+  ):
+    | { ok: true; request: ProUpgradeRequest; school: PublicSchoolInfo }
+    | { ok: false; status: number; error: string } {
+    this.reconcileExpiredProSubscriptions();
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+
+    const plan = getProPlanById(String(input.planId || ''), this.data.settings);
+    if (!plan) {
+      return { ok: false, status: 400, error: 'Pilihan paket Mode Pro tidak valid.' };
+    }
+
+    const senderName = String(input.senderName || '').trim();
+    if (senderName.length < 3 || senderName.length > 120) {
+      return { ok: false, status: 400, error: 'Nama pengirim / pemilik rekening wajib diisi.' };
+    }
+
+    const paymentMethod = String(input.paymentMethod || 'Transfer Bank').trim().slice(0, 80);
+    const transferNote = String(input.transferNote || '').trim().slice(0, 300) || undefined;
+
+    const proofCheck = validateProProofPayload(input.proof || {});
+    if (!proofCheck.ok) {
+      return { ok: false, status: 400, error: proofCheck.error };
+    }
+
+    const now = new Date().toISOString();
+    const request: ProUpgradeRequest = {
+      id: `pro-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      schoolId: target.id,
+      schoolName: target.schoolName,
+      npsn: target.npsn,
+      schoolSlug: target.slug,
+      requestedBy: actorName || target.adminDisplayName,
+      planId: plan.id,
+      planName: plan.name,
+      amountIdr: plan.priceIdr,
+      durationMonths: plan.durationMonths,
+      paymentMethod,
+      senderName,
+      transferNote,
+      proof: proofCheck.proof,
+      status: 'pending',
+      submittedAt: now,
+    };
+
+    this.data.proRequests = [request, ...this.data.proRequests].slice(0, 100);
+    if (target.proStatus !== 'active') {
+      target.proStatus = 'pending';
+    }
+    target.updatedAt = now;
+
+    this.addAudit(
+      'school_admin',
+      actorName || target.adminDisplayName,
+      'Pengajuan Akses Mode Pro',
+      `${target.schoolName} mengajukan ${plan.name} (Rp ${plan.priceIdr.toLocaleString('id-ID')}) dengan bukti ${proofCheck.proof.fileName}.`,
+      target.id
+    );
+    this.persist();
+
+    return { ok: true, request, school: toPublicSchoolInfo(target) };
+  }
+
+  public reviewProUpgradeRequest(
+    requestId: string,
+    payload: {
+      status: 'approved' | 'rejected';
+      rejectionReason?: string;
+      durationMonths?: number;
+      maxStudents?: number;
+    },
+    actorName: string
+  ):
+    | { ok: true; request: ProUpgradeRequest; school?: ManagedSchoolRecord }
+    | { ok: false; status: number; error: string } {
+    const reqItem = this.data.proRequests.find((r) => r.id === requestId);
+    if (!reqItem) {
+      return { ok: false, status: 404, error: 'Pengajuan Mode Pro tidak ditemukan.' };
+    }
+    if (payload.status !== 'approved' && payload.status !== 'rejected') {
+      return { ok: false, status: 400, error: 'Status konfirmasi Mode Pro tidak valid.' };
+    }
+
+    const now = new Date();
+    const nowIso = now.toISOString();
+    reqItem.status = payload.status;
+    reqItem.reviewedAt = nowIso;
+    reqItem.reviewedBy = actorName;
+
+    const targetSchool = this.data.schools.find((s) => s.id === reqItem.schoolId);
+
+    if (payload.status === 'approved') {
+      reqItem.rejectionReason = undefined;
+      if (targetSchool) {
+        const plan = getProPlanById(reqItem.planId, this.data.settings);
+        const months =
+          typeof payload.durationMonths === 'number' && Number.isFinite(payload.durationMonths)
+            ? Math.max(1, Math.min(60, Math.round(payload.durationMonths)))
+            : reqItem.durationMonths || 1;
+        const baseDate =
+          targetSchool.proExpiresAt && Date.parse(targetSchool.proExpiresAt) > now.getTime()
+            ? new Date(targetSchool.proExpiresAt)
+            : new Date(now.getTime());
+        baseDate.setMonth(baseDate.getMonth() + months);
+
+        targetSchool.proStatus = 'active';
+        targetSchool.proPlanId = reqItem.planId;
+        targetSchool.proPlanName = reqItem.planName;
+        targetSchool.proActivatedAt = targetSchool.proActivatedAt || nowIso;
+        targetSchool.proExpiresAt = baseDate.toISOString();
+        const quotaTarget =
+          typeof payload.maxStudents === 'number' && Number.isFinite(payload.maxStudents)
+            ? Math.max(50, Math.min(50000, Math.round(payload.maxStudents)))
+            : Math.max(targetSchool.maxStudents || 1000, plan?.maxStudentsQuota || 2000);
+        targetSchool.maxStudents = quotaTarget;
+        targetSchool.updatedAt = nowIso;
+      }
+
+      this.addAudit(
+        'super_admin',
+        actorName,
+        'Konfirmasi Mode Pro Aktif',
+        `Mode Pro (${reqItem.planName}) untuk ${reqItem.schoolName} disetujui dan diaktifkan.`,
+        reqItem.schoolId
+      );
+    } else {
+      reqItem.rejectionReason =
+        String(payload.rejectionReason || '').trim().slice(0, 300) ||
+        'Bukti pembayaran belum valid atau nominal transfer tidak sesuai.';
+      if (targetSchool && targetSchool.proStatus !== 'active') {
+        targetSchool.proStatus = 'rejected';
+        targetSchool.updatedAt = nowIso;
+      }
+      this.addAudit(
+        'super_admin',
+        actorName,
+        'Tolak Pengajuan Mode Pro',
+        `Pengajuan Mode Pro ${reqItem.schoolName} ditolak: ${reqItem.rejectionReason}`,
+        reqItem.schoolId
+      );
+    }
+
+    this.persist();
+    return {
+      ok: true,
+      request: reqItem,
+      school: targetSchool ? toManagedSchoolRecord(targetSchool) : undefined,
+    };
+  }
+
+  public exportRegistryBackup(): string {
+    return JSON.stringify(
+      {
+        exportedAt: new Date().toISOString(),
+        version: this.data.version,
+        settings: this.data.settings,
+        schools: this.data.schools.map(toManagedSchoolRecord),
+        proRequests: this.data.proRequests.map((r) => ({
+          ...r,
+          proof: {
+            fileName: r.proof.fileName,
+            mimeType: r.proof.mimeType,
+            sizeBytes: r.proof.sizeBytes,
+            uploadedAt: r.proof.uploadedAt,
+          },
+        })),
+        auditLogs: this.data.auditLogs,
+      },
+      null,
+      2
+    );
+  }
+
+  public resetSchoolAdminCredentials(
+    schoolId: string,
+    payload: { newUsername?: string; newPassword: string; newDisplayName?: string },
+    actorName: string,
+    actorRole: 'super_admin' | 'school_admin' = 'super_admin'
+  ):
+    | { ok: true; school: ManagedSchoolRecord }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+
+    const nextPass = String(payload.newPassword || '');
+    if (nextPass.length < 6 || nextPass.length > 128) {
+      return { ok: false, status: 400, error: 'Password Admin Sekolah minimal 6 karakter.' };
+    }
+    if (payload.newUsername !== undefined) {
+      const cleanUser = String(payload.newUsername).trim().toLowerCase();
+      if (!/^[a-z0-9._-]{4,48}$/.test(cleanUser)) {
+        return { ok: false, status: 400, error: 'Username Admin Sekolah tidak valid (minimal 4 karakter).' };
+      }
+      target.adminUsername = cleanUser;
+    }
+    if (payload.newDisplayName && payload.newDisplayName.trim()) {
+      target.adminDisplayName = payload.newDisplayName.trim().slice(0, 120);
+    }
+    target.adminPasswordHash = hashPasswordScrypt(nextPass);
+    target.updatedAt = new Date().toISOString();
+
+    this.addAudit(
+      actorRole,
+      actorName,
+      'Perbarui Kredensial Admin Sekolah',
+      `Kredensial Admin Sekolah untuk ${target.schoolName} (${target.adminUsername}) diperbarui.`,
+      target.id
+    );
+    this.persist();
+    return { ok: true, school: toManagedSchoolRecord(target) };
+  }
+
+  public deleteSchool(
+    schoolId: string,
+    actorName: string
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    if (target.isDefaultSchool) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Sekolah bawaan utama tidak dapat dihapus permanen. Gunakan fitur Tangguhkan jika perlu menonaktifkan sementara.',
+      };
+    }
+    this.data.schools = this.data.schools.filter((s) => s.id !== schoolId);
+    this.addAudit(
+      'super_admin',
+      actorName,
+      'Hapus Data Sekolah',
+      `${target.schoolName} (NPSN ${target.npsn}) dihapus dari daftar platform.`,
+      target.id
+    );
+    this.persist();
+    return { ok: true };
+  }
+
+  public updateSettings(
+    patch: Partial<PlatformSettings>,
+    actorName: string
+  ): { ok: true; settings: PlatformSettings } | { ok: false; status: number; error: string } {
+    if (typeof patch.proPaymentQrisImageUrl === 'string' && patch.proPaymentQrisImageUrl.trim()) {
+      const qrisCheck = validateQrisImageDataUrl(patch.proPaymentQrisImageUrl);
+      if (!qrisCheck.ok) {
+        return { ok: false, status: 400, error: qrisCheck.error || 'Gambar QRIS tidak valid.' };
+      }
+    }
+
+    const next: PlatformSettings = {
+      platformName:
+        typeof patch.platformName === 'string' && patch.platformName.trim().length >= 2
+          ? patch.platformName.trim().slice(0, 80)
+          : this.data.settings.platformName,
+      tagline:
+        typeof patch.tagline === 'string' && patch.tagline.trim().length >= 4
+          ? patch.tagline.trim().slice(0, 180)
+          : this.data.settings.tagline,
+      allowSelfRegistration:
+        typeof patch.allowSelfRegistration === 'boolean'
+          ? patch.allowSelfRegistration
+          : this.data.settings.allowSelfRegistration,
+      defaultMaxStudents:
+        typeof patch.defaultMaxStudents === 'number' && Number.isFinite(patch.defaultMaxStudents)
+          ? Math.max(50, Math.min(50000, Math.round(patch.defaultMaxStudents)))
+          : this.data.settings.defaultMaxStudents,
+      announcementActive:
+        typeof patch.announcementActive === 'boolean'
+          ? patch.announcementActive
+          : this.data.settings.announcementActive,
+      announcementTitle:
+        typeof patch.announcementTitle === 'string'
+          ? patch.announcementTitle.trim().slice(0, 140)
+          : this.data.settings.announcementTitle,
+      announcementText:
+        typeof patch.announcementText === 'string'
+          ? patch.announcementText.trim().slice(0, 600)
+          : this.data.settings.announcementText,
+      proPriceMonthlyIdr:
+        typeof patch.proPriceMonthlyIdr === 'number' && Number.isFinite(patch.proPriceMonthlyIdr)
+          ? Math.max(1000, Math.min(100000000, Math.round(patch.proPriceMonthlyIdr)))
+          : this.data.settings.proPriceMonthlyIdr ?? DEFAULT_PRO_PRICES.pro_monthly,
+      proPriceSemesterIdr:
+        typeof patch.proPriceSemesterIdr === 'number' && Number.isFinite(patch.proPriceSemesterIdr)
+          ? Math.max(1000, Math.min(100000000, Math.round(patch.proPriceSemesterIdr)))
+          : this.data.settings.proPriceSemesterIdr ?? DEFAULT_PRO_PRICES.pro_semester,
+      proPriceAnnualIdr:
+        typeof patch.proPriceAnnualIdr === 'number' && Number.isFinite(patch.proPriceAnnualIdr)
+          ? Math.max(1000, Math.min(100000000, Math.round(patch.proPriceAnnualIdr)))
+          : this.data.settings.proPriceAnnualIdr ?? DEFAULT_PRO_PRICES.pro_annual,
+      proPaymentBankEnabled:
+        typeof patch.proPaymentBankEnabled === 'boolean'
+          ? patch.proPaymentBankEnabled
+          : this.data.settings.proPaymentBankEnabled !== false,
+      proPaymentBankName:
+        typeof patch.proPaymentBankName === 'string'
+          ? patch.proPaymentBankName.trim().slice(0, 120)
+          : this.data.settings.proPaymentBankName,
+      proPaymentAccountNumber:
+        typeof patch.proPaymentAccountNumber === 'string'
+          ? patch.proPaymentAccountNumber.trim().slice(0, 80)
+          : this.data.settings.proPaymentAccountNumber,
+      proPaymentAccountHolder:
+        typeof patch.proPaymentAccountHolder === 'string'
+          ? patch.proPaymentAccountHolder.trim().slice(0, 120)
+          : this.data.settings.proPaymentAccountHolder,
+      proPaymentQrisEnabled:
+        typeof patch.proPaymentQrisEnabled === 'boolean'
+          ? patch.proPaymentQrisEnabled
+          : this.data.settings.proPaymentQrisEnabled !== false,
+      proPaymentQrisMerchantName:
+        typeof patch.proPaymentQrisMerchantName === 'string'
+          ? patch.proPaymentQrisMerchantName.trim().slice(0, 120)
+          : this.data.settings.proPaymentQrisMerchantName,
+      proPaymentQrisNmid:
+        typeof patch.proPaymentQrisNmid === 'string'
+          ? patch.proPaymentQrisNmid.trim().slice(0, 80)
+          : this.data.settings.proPaymentQrisNmid,
+      proPaymentQrisImageUrl:
+        typeof patch.proPaymentQrisImageUrl === 'string'
+          ? patch.proPaymentQrisImageUrl.trim()
+          : this.data.settings.proPaymentQrisImageUrl,
+      proPaymentQrisNote:
+        typeof patch.proPaymentQrisNote === 'string'
+          ? patch.proPaymentQrisNote.trim().slice(0, 300)
+          : this.data.settings.proPaymentQrisNote,
+      proPaymentDanaEnabled:
+        typeof patch.proPaymentDanaEnabled === 'boolean'
+          ? patch.proPaymentDanaEnabled
+          : this.data.settings.proPaymentDanaEnabled !== false,
+      proPaymentDanaNumber:
+        typeof patch.proPaymentDanaNumber === 'string'
+          ? patch.proPaymentDanaNumber.trim().slice(0, 40)
+          : this.data.settings.proPaymentDanaNumber,
+      proPaymentDanaHolder:
+        typeof patch.proPaymentDanaHolder === 'string'
+          ? patch.proPaymentDanaHolder.trim().slice(0, 120)
+          : this.data.settings.proPaymentDanaHolder,
+      proPaymentInstruction:
+        typeof patch.proPaymentInstruction === 'string'
+          ? patch.proPaymentInstruction.trim().slice(0, 500)
+          : this.data.settings.proPaymentInstruction,
+      platformThemeMode: isValidThemeMode(patch.platformThemeMode)
+        ? patch.platformThemeMode
+        : this.data.settings.platformThemeMode || DEFAULT_THEME_MODE,
+      platformThemeAccent: isValidThemeAccent(patch.platformThemeAccent)
+        ? patch.platformThemeAccent
+        : this.data.settings.platformThemeAccent || DEFAULT_THEME_ACCENT,
+      platformFontFamily: isValidThemeFont(patch.platformFontFamily)
+        ? patch.platformFontFamily
+        : this.data.settings.platformFontFamily || DEFAULT_THEME_FONT,
+    };
+    this.data.settings = next;
+    this.addAudit(
+      'super_admin',
+      actorName,
+      'Perbarui Pengaturan Pusat Platform',
+      `Pendaftaran mandiri: ${next.allowSelfRegistration ? 'Dibuka' : 'Ditutup'} · Tema: ${next.platformThemeAccent}/${next.platformThemeMode} · Font: ${next.platformFontFamily}.`
+    );
+    this.persist();
+    return { ok: true, settings: { ...next } };
+  }
+
+  public changeSuperAdminPassword(payload: {
+    currentPassword: string;
+    newUsername?: string;
+    newPassword: string;
+    newDisplayName?: string;
+  }): { ok: true } | { ok: false; status: number; error: string } {
+    if (this.getEnvSuperAdmin()) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Kredensial Super Admin dikelola melalui environment variable (SUPER_ADMIN_PASSWORD). Ubah pada pengaturan Secrets/Env server.',
+      };
+    }
+    const stored = this.data.superAdmin;
+    if (!stored) {
+      return { ok: false, status: 412, error: 'Akun Super Admin belum diinisialisasi.' };
+    }
+    if (!verifyPasswordScrypt(payload.currentPassword || '', stored.passwordHash)) {
+      return { ok: false, status: 401, error: 'Password Super Admin saat ini tidak sesuai.' };
+    }
+    const nextPass = String(payload.newPassword || '');
+    if (nextPass.length < 8 || nextPass.length > 128) {
+      return { ok: false, status: 400, error: 'Password baru Super Admin minimal 8 karakter.' };
+    }
+    if (payload.newUsername && payload.newUsername.trim()) {
+      const cleanUser = payload.newUsername.trim().toLowerCase();
+      if (!/^[a-z0-9._-]{4,48}$/.test(cleanUser)) {
+        return { ok: false, status: 400, error: 'Username Super Admin tidak valid (minimal 4 karakter).' };
+      }
+      stored.username = cleanUser;
+    }
+    if (payload.newDisplayName && payload.newDisplayName.trim()) {
+      stored.displayName = payload.newDisplayName.trim().slice(0, 120);
+    }
+    stored.passwordHash = hashPasswordScrypt(nextPass);
+    this.addAudit(
+      'super_admin',
+      stored.displayName,
+      'Ubah Kredensial Super Admin Pusat',
+      `Username/password Master Admin Pusat (${stored.username}) berhasil diperbarui.`
+    );
+    this.persist();
+    return { ok: true };
+  }
+}

@@ -16,7 +16,7 @@ import type { AuditLogEntry, SelectiveDeleteOptions } from '../../types/cbt';
 import { CloudWorkspaceSyncCard } from './CloudWorkspaceSyncCard';
 import { SpreadsheetSyncCard } from './SpreadsheetSyncCard';
 
-type AuditSubMenu = 'cloud' | 'spreadsheet' | 'backup' | 'violations' | 'audit';
+export type AuditSubMenu = 'cloud' | 'spreadsheet' | 'backup' | 'violations' | 'audit';
 
 const EMPTY_DELETE_SELECTION: SelectiveDeleteOptions = {
   students: false,
@@ -29,10 +29,22 @@ const EMPTY_DELETE_SELECTION: SelectiveDeleteOptions = {
 };
 
 export function AuditBackupPanel({
-  initialSubMenu = 'cloud',
+  mode = 'school_admin',
+  initialSubMenu,
 }: {
+  mode?: 'school_admin' | 'super_admin';
   initialSubMenu?: AuditSubMenu;
 }) {
+  const isSuperAdmin = mode === 'super_admin';
+  const allowedSubMenus: AuditSubMenu[] = isSuperAdmin
+    ? ['cloud', 'spreadsheet', 'backup', 'violations', 'audit']
+    : ['backup', 'violations', 'audit'];
+
+  const resolveSubMenu = (requested?: AuditSubMenu): AuditSubMenu => {
+    if (requested && allowedSubMenus.includes(requested)) return requested;
+    return isSuperAdmin ? 'cloud' : 'backup';
+  };
+
   const {
     db,
     exportDatabaseJSON,
@@ -42,11 +54,13 @@ export function AuditBackupPanel({
     deleteViolationLogs,
     deleteAuditLogs,
   } = useCBT();
-  const [activeSubMenu, setActiveSubMenu] = useState<AuditSubMenu>(initialSubMenu);
+  const [activeSubMenu, setActiveSubMenu] = useState<AuditSubMenu>(() =>
+    resolveSubMenu(initialSubMenu)
+  );
 
   React.useEffect(() => {
-    setActiveSubMenu(initialSubMenu);
-  }, [initialSubMenu]);
+    setActiveSubMenu(resolveSubMenu(initialSubMenu));
+  }, [initialSubMenu, isSuperAdmin]);
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | AuditLogEntry['category']>('ALL');
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -160,7 +174,7 @@ export function AuditBackupPanel({
     (l) => categoryFilter === 'ALL' || l.category === categoryFilter
   );
 
-  const subMenus: Array<{
+  const allSubMenus: Array<{
     id: AuditSubMenu;
     label: string;
     mobileLabel: string;
@@ -186,27 +200,41 @@ export function AuditBackupPanel({
     },
   ];
 
+  const subMenus = allSubMenus.filter((item) => allowedSubMenus.includes(item.id));
+
   return (
     <div className="space-y-4">
       <div>
         <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          Audit, Sinkronisasi & Backup
+          {isSuperAdmin ? 'Audit, Sinkronisasi & Backup Data' : 'Backup, Pelanggaran & Audit Log'}
         </h1>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-          Kelola Cloud, Spreadsheet, Backup/Hapus Data, Pelanggaran, dan Audit Log.
+          {isSuperAdmin
+            ? 'Kelola Firebase & Cloud, Spreadsheet & Script, Backup/Hapus Data, Pelanggaran, dan Audit Log.'
+            : 'Kelola Backup & Hapus Data, Rekap Pelanggaran, dan Audit Log aktivitas sekolah.'}
         </p>
       </div>
 
-      {/* Neat Full-Width Compact Sub-Menu (3+2 symmetric grid on mobile, inline row on sm+) */}
+      {/* Neat Full-Width Compact Sub-Menu */}
       <nav
-        aria-label="Sub Menu Audit dan Backup Data"
+        aria-label={
+          isSuperAdmin
+            ? 'Sub Menu Audit dan Backup Data'
+            : 'Sub Menu Backup, Pelanggaran dan Audit Log'
+        }
         data-testid="audit-submenu-nav"
-        className="grid grid-cols-6 sm:flex sm:flex-wrap gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 shadow-xs"
+        className={`${
+          isSuperAdmin ? 'grid grid-cols-6 sm:flex sm:flex-wrap' : 'grid grid-cols-3 sm:flex sm:flex-wrap'
+        } gap-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 shadow-xs`}
       >
         {subMenus.map((item, idx) => {
           const Icon = item.icon;
           const active = activeSubMenu === item.id;
-          const mobileSpanClass = idx < 3 ? 'col-span-2' : 'col-span-3';
+          const mobileSpanClass = isSuperAdmin
+            ? idx < 3
+              ? 'col-span-2'
+              : 'col-span-3'
+            : 'col-span-1';
           return (
             <button
               key={item.id}
@@ -251,11 +279,11 @@ export function AuditBackupPanel({
         </div>
       )}
 
-      {/* Sub-Menu 1: Direct Google Sheets, Drive OAuth & Firebase Firestore Cloud Sync */}
-      {activeSubMenu === 'cloud' && <CloudWorkspaceSyncCard />}
+      {/* Sub-Menu 1 (Super Admin Exclusive): Firebase & Cloud Sync */}
+      {isSuperAdmin && activeSubMenu === 'cloud' && <CloudWorkspaceSyncCard />}
 
-      {/* Sub-Menu 2: Google Spreadsheet & Apps Script Auto-Sync Database Panel */}
-      {activeSubMenu === 'spreadsheet' && <SpreadsheetSyncCard />}
+      {/* Sub-Menu 2 (Super Admin Exclusive): Google Spreadsheet & Apps Script Sync */}
+      {isSuperAdmin && activeSubMenu === 'spreadsheet' && <SpreadsheetSyncCard />}
 
       {/* Sub-Menu 3: Backup, Restore, Full Reset & Selective Delete */}
       {activeSubMenu === 'backup' && (

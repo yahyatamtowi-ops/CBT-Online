@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   CalendarClock,
   ClipboardList,
+  Crown,
   LayoutDashboard,
   LogOut,
   ShieldCheck,
@@ -16,17 +17,16 @@ import { StaffNotificationBar } from '../LiveProctorToastHub';
 import { AdminDashboard } from './AdminDashboard';
 import { AuditBackupPanel } from './AuditBackupPanel';
 import { GlobalSecuritySettings } from './GlobalSecuritySettings';
+import { ProUpgradePanel } from './ProUpgradePanel';
 import { SessionScheduleManager } from './SessionScheduleManager';
 import { UserManagement } from './UserManagement';
 
-type AdminTab = 'dashboard' | 'users' | 'schedule' | 'security' | 'audit';
+type AdminTab = 'dashboard' | 'users' | 'schedule' | 'security' | 'audit' | 'pro';
 
 export function AdminPortal() {
-  const { db, session, logout } = useCBT();
+  const { db, session, logout, isProActive } = useCBT();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
-  const [auditSubMenu, setAuditSubMenu] = useState<
-    'cloud' | 'spreadsheet' | 'backup' | 'violations' | 'audit'
-  >('cloud');
+  const [auditSubMenu, setAuditSubMenu] = useState<'backup' | 'violations' | 'audit'>('backup');
 
   const openViolationsTab = () => {
     setAuditSubMenu('violations');
@@ -60,16 +60,22 @@ export function AdminPortal() {
     },
     {
       id: 'security',
-      label: 'Keamanan, Tema & Identitas',
-      shortLabel: 'Keamanan',
+      label: 'Pengaturan, Keamanan & Tema',
+      shortLabel: 'Pengaturan',
       icon: ShieldCheck,
     },
     {
       id: 'audit',
-      label: 'Audit & Backup Data',
-      shortLabel: 'Audit',
+      label: 'Backup & Audit Log',
+      shortLabel: 'Backup',
       icon: ClipboardList,
       badgeCount: db.violations.length > 0 ? db.violations.length : undefined,
+    },
+    {
+      id: 'pro',
+      label: isProActive ? 'Mode Pro (Aktif)' : 'Mode Pro',
+      shortLabel: 'Mode Pro',
+      icon: Crown,
     },
   ];
 
@@ -87,7 +93,7 @@ export function AdminPortal() {
           />
           <div className="min-w-0">
             <div className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
-              Portal Super Admin
+              Portal Admin Sekolah
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
               {db.school.schoolName}
@@ -95,7 +101,7 @@ export function AdminPortal() {
           </div>
         </div>
 
-        <nav aria-label="Menu Super Admin" className="flex-1 p-3 space-y-1">
+        <nav aria-label="Menu Admin Sekolah" className="flex-1 p-3 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -103,6 +109,7 @@ export function AdminPortal() {
               <button
                 key={item.id}
                 type="button"
+                data-testid={`admin-nav-${item.id}`}
                 onClick={() => setActiveTab(item.id)}
                 className={`flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   active
@@ -111,7 +118,11 @@ export function AdminPortal() {
                 }`}
               >
                 <span className="flex items-center gap-3 min-w-0">
-                  <Icon className="h-4 w-4 shrink-0" />
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      item.id === 'pro' ? 'text-amber-500' : ''
+                    }`}
+                  />
                   <span className="truncate">{item.label}</span>
                 </span>
                 {item.badgeCount !== undefined && item.badgeCount > 0 && (
@@ -125,12 +136,38 @@ export function AdminPortal() {
         </nav>
 
         <div className="border-t border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          <div className="rounded-lg border border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-3 py-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-800 dark:text-slate-200">
+                {isProActive ? 'Mode Pro Aktif' : 'Mode Reguler'}
+              </span>
+              <Crown
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  isProActive ? 'text-amber-500' : 'text-slate-400'
+                }`}
+              />
+            </div>
+            <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+              {isProActive
+                ? 'Seluruh fitur premium terbuka penuh.'
+                : 'Maks. 72 siswa (2 kelas) · 2 guru · 1 jadwal/guru.'}
+            </p>
+            {!isProActive && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('pro')}
+                className="mt-1.5 text-[11px] font-semibold text-indigo-700 hover:underline dark:text-indigo-400"
+              >
+                Aktifkan Mode Pro →
+              </button>
+            )}
+          </div>
           <div className="text-xs">
             <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
               {session?.name}
             </div>
             <div className="text-slate-500 dark:text-slate-400">
-              Administrator Pusat
+              Admin Sekolah
             </div>
           </div>
           <button
@@ -156,7 +193,7 @@ export function AdminPortal() {
               />
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              <span className="hidden sm:inline">Super Admin</span>
+              <span className="hidden sm:inline">Admin Sekolah</span>
               <span className="hidden sm:inline mx-1.5">/</span>
               <span className="font-semibold text-slate-900 dark:text-slate-100">
                 {activeLabel}
@@ -188,20 +225,27 @@ export function AdminPortal() {
           {activeTab === 'dashboard' && (
             <AdminDashboard onNavigate={(t) => setActiveTab(t)} />
           )}
-          {activeTab === 'users' && <UserManagement />}
-          {activeTab === 'schedule' && <SessionScheduleManager />}
-          {activeTab === 'security' && <GlobalSecuritySettings />}
-          {activeTab === 'audit' && (
-            <AuditBackupPanel initialSubMenu={auditSubMenu} />
+          {activeTab === 'users' && (
+            <UserManagement onOpenModePro={() => setActiveTab('pro')} />
           )}
+          {activeTab === 'schedule' && (
+            <SessionScheduleManager onOpenModePro={() => setActiveTab('pro')} />
+          )}
+          {activeTab === 'security' && (
+            <GlobalSecuritySettings onOpenModePro={() => setActiveTab('pro')} />
+          )}
+          {activeTab === 'audit' && (
+            <AuditBackupPanel mode="school_admin" initialSubMenu={auditSubMenu} />
+          )}
+          {activeTab === 'pro' && <ProUpgradePanel />}
         </main>
       </div>
 
       {/* Draggable Floating Navigation Button for Mobile & Tablet (< lg) */}
       <DraggableFloatingMenu
         portalKey="admin"
-        portalTitle="Menu Super Admin"
-        ariaLabel="Menu Mengambang Super Admin"
+        portalTitle="Menu Admin Sekolah"
+        ariaLabel="Menu Mengambang Admin Sekolah"
         navItems={navItems}
         activeTab={activeTab}
         onSelectTab={setActiveTab}

@@ -15,12 +15,33 @@ export type StudentAttemptStatus =
   | 'locked'
   | 'completed';
 
-export type ThemeAccent = 'indigo' | 'blue' | 'emerald' | 'amber' | 'rose' | 'teal';
+export type ThemeAccent =
+  | 'indigo'
+  | 'blue'
+  | 'emerald'
+  | 'teal'
+  | 'amber'
+  | 'rose'
+  | 'violet'
+  | 'cyan'
+  | 'crimson'
+  | 'slate';
+
 export type ThemeMode = 'light' | 'dark';
+
+export type ThemeFont =
+  | 'plus-jakarta'
+  | 'outfit'
+  | 'manrope'
+  | 'dm-sans'
+  | 'bricolage'
+  | 'lexend'
+  | 'lora';
 
 export interface ThemeConfig {
   mode: ThemeMode;
   accent: ThemeAccent;
+  font?: ThemeFont;
 }
 
 export interface SuperAdminAccount {

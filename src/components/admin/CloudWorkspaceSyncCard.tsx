@@ -558,7 +558,7 @@ export function CloudWorkspaceSyncCard() {
             <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/50 px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
               {googleUser
                 ? 'Belum ada snapshot di cloud. Klik "Simpan Cloud" untuk mempublikasikan data ke semua perangkat.'
-                : 'Menunggu publikasi awal dari Super Admin.'}
+                : 'Menunggu publikasi awal dari Admin Sekolah.'}
             </div>
           )}
 

@@ -4,13 +4,12 @@ import {
   ArrowLeft,
   BookOpen,
   Lock,
-  ShieldCheck,
   UserCheck,
 } from 'lucide-react';
 import { useCBT } from '../context/CBTContext';
 import { SchoolLogo } from './LandingPortal';
 
-export type StaffRole = 'teacher' | 'proctor' | 'admin';
+export type StaffRole = 'teacher' | 'proctor';
 
 interface StaffLoginPageProps {
   initialRole: StaffRole;
@@ -21,13 +20,13 @@ export function StaffLoginPage({
   initialRole,
   onBackToStudent,
 }: StaffLoginPageProps) {
-  const { db, loginTeacher, loginProctor, loginAdmin } = useCBT();
+  const { db, loginTeacher, loginProctor, isProActive } = useCBT();
   const [role, setRole] = useState<StaffRole>(initialRole);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
 
-  const proctorEnabled = db.proctorConfig?.enabled !== false;
+  const proctorEnabled = isProActive && db.proctorConfig?.enabled !== false;
   const allowTeacherAsProctor = db.proctorConfig?.allowTeacherAccountsAsProctor !== false;
 
   const handleRoleSwitch = (nextRole: StaffRole) => {
@@ -43,27 +42,18 @@ export function StaffLoginPage({
     if (role === 'teacher') {
       const res = loginTeacher(username, password);
       if (!res.ok) setError(res.error || 'Gagal masuk ke Portal Guru.');
-    } else if (role === 'proctor') {
+    } else {
+      if (!isProActive) {
+        setError('Portal Pengawas Ujian khusus Mode Pro. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.');
+        return;
+      }
       const res = loginProctor(username, password);
       if (!res.ok) setError(res.error || 'Gagal masuk ke Portal Pengawas.');
-    } else {
-      const res = loginAdmin(username, password);
-      if (!res.ok) setError(res.error || 'Gagal masuk ke Portal Super Admin.');
     }
   };
 
-  const userInputId =
-    role === 'teacher'
-      ? 'teacher-user'
-      : role === 'proctor'
-        ? 'proctor-user'
-        : 'admin-user';
-  const passInputId =
-    role === 'teacher'
-      ? 'teacher-pass'
-      : role === 'proctor'
-        ? 'proctor-pass'
-        : 'admin-pass';
+  const userInputId = role === 'teacher' ? 'teacher-user' : 'proctor-user';
+  const passInputId = role === 'teacher' ? 'teacher-pass' : 'proctor-pass';
 
   return (
     <div
@@ -82,9 +72,8 @@ export function StaffLoginPage({
         </button>
       </div>
 
-      {/* Centered Separate Staff Login View */}
+      {/* Centered Separate Staff Login View (Guru & Pengawas only) */}
       <main className="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center px-4 py-8 sm:px-6">
-        {/* School Identity Centered Above Form */}
         <div className="flex flex-col items-center text-center mb-6">
           <div className="rounded-2xl bg-white/95 dark:bg-slate-900/95 p-2 shadow-xs ring-1 ring-slate-200/80 dark:ring-slate-800">
             <SchoolLogo
@@ -101,13 +90,12 @@ export function StaffLoginPage({
           </h1>
         </div>
 
-        {/* Dedicated Staff Login Card */}
         <div className="w-full rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm p-6 sm:p-7 shadow-sm">
-          {/* Role Switcher */}
+          {/* Role Switcher: Guru & Pengawas Only */}
           <div
             role="tablist"
-            aria-label="Pilih Portal Pengelola"
-            className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1"
+            aria-label="Pilih Portal Pendidik atau Pengawas"
+            className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1"
           >
             <button
               type="button"
@@ -138,38 +126,20 @@ export function StaffLoginPage({
               <UserCheck className="h-3.5 w-3.5 shrink-0" />
               <span>Pengawas</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={role === 'admin'}
-              onClick={() => handleRoleSwitch('admin')}
-              className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                role === 'admin'
-                  ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
-              }`}
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>Admin</span>
-            </button>
           </div>
 
           <div className="mt-5 pb-4 border-b border-slate-100 dark:border-slate-800">
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
               {role === 'teacher'
                 ? 'Masuk Portal Guru'
-                : role === 'proctor'
-                  ? 'Masuk Portal Pengawas Ujian'
-                  : 'Masuk Portal Super Admin'}
+                : 'Masuk Portal Pengawas Ujian'}
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {role === 'teacher'
                 ? 'Kelola paket ujian, bank soal, serta pantau nilai kelas Anda.'
-                : role === 'proctor'
-                  ? allowTeacherAsProctor
-                    ? 'Pantau ujian & buka kunci siswa. Bisa masuk dengan akun Pengawas atau akun Guru.'
-                    : 'Pantau ujian & buka kunci siswa menggunakan akun Pengawas dari Super Admin.'
-                  : 'Kendali penuh manajemen pengguna, jadwal sesi, tema, dan keamanan.'}
+                : allowTeacherAsProctor
+                  ? 'Pantau ujian & buka kunci siswa. Bisa masuk dengan akun Pengawas atau akun Guru.'
+                  : 'Pantau ujian & buka kunci siswa menggunakan akun Pengawas dari Admin Sekolah.'}
             </p>
           </div>
 
@@ -180,7 +150,9 @@ export function StaffLoginPage({
             >
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
               <span>
-                Mode Pengawas Ujian saat ini dinonaktifkan oleh Super Admin. Aktifkan melalui menu Keamanan &amp; Pengaturan jika ujian menggunakan pengawas.
+                {!isProActive
+                  ? 'Portal Pengawas Ujian merupakan fitur Mode Pro. Sekolah Anda saat ini berada di Mode Reguler — hubungi Admin Sekolah untuk mengaktifkan Mode Pro.'
+                  : 'Mode Pengawas Ujian saat ini dinonaktifkan oleh Admin Sekolah. Aktifkan melalui menu Keamanan & Pengaturan jika ujian menggunakan pengawas.'}
               </span>
             </div>
           )}
@@ -203,11 +175,9 @@ export function StaffLoginPage({
               >
                 {role === 'teacher'
                   ? 'Username / NIP'
-                  : role === 'proctor'
-                    ? allowTeacherAsProctor
-                      ? 'Username Pengawas / NIP Guru'
-                      : 'Username Pengawas'
-                    : 'Username Administrator'}
+                  : allowTeacherAsProctor
+                    ? 'Username Pengawas / NIP Guru'
+                    : 'Username Pengawas'}
               </label>
               <input
                 id={userInputId}
@@ -222,9 +192,7 @@ export function StaffLoginPage({
                 placeholder={
                   role === 'teacher'
                     ? 'Masukkan username atau NIP'
-                    : role === 'proctor'
-                      ? 'Masukkan username pengawas'
-                      : 'Masukkan username administrator'
+                    : 'Masukkan username pengawas'
                 }
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
               />
@@ -258,19 +226,16 @@ export function StaffLoginPage({
             >
               {role === 'teacher'
                 ? 'Masuk Dashboard Guru'
-                : role === 'proctor'
-                  ? 'Masuk Portal Pengawas'
-                  : 'Masuk Konsol Super Admin'}
+                : 'Masuk Portal Pengawas'}
             </button>
           </form>
         </div>
 
         <p className="mt-5 flex items-center justify-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 text-center">
           <Lock className="h-3.5 w-3.5 shrink-0 text-indigo-600 dark:text-indigo-400" />
-          <span>Akses khusus pendidik, pengawas ujian, dan administrator resmi sekolah.</span>
+          <span>Akses khusus pendidik dan pengawas ujian resmi sekolah.</span>
         </p>
       </main>
     </div>
   );
 }
-

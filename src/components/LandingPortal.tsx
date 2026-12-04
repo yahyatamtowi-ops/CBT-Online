@@ -7,7 +7,6 @@ import {
   GraduationCap,
   KeyRound,
   Megaphone,
-  ShieldCheck,
   UserCheck,
 } from 'lucide-react';
 import { useCBT } from '../context/CBTContext';
@@ -75,11 +74,19 @@ export function SchoolLogo({
   );
 }
 
-export function LandingPortal() {
-  const { db, loginStudent } = useCBT();
+export function LandingPortal({
+  initialStaffRole = null,
+}: {
+  initialStaffRole?: StaffRole | null;
+}) {
+  const { db, loginStudent, isProActive } = useCBT();
 
-  // Separate full-screen page state for Guru & Super Admin login
-  const [staffLoginRole, setStaffLoginRole] = useState<StaffRole | null>(null);
+  // Separate full-screen page state for Guru & Pengawas login (Admin Sekolah uses /admin-sekolah)
+  const [staffLoginRole, setStaffLoginRole] = useState<StaffRole | null>(initialStaffRole);
+
+  useEffect(() => {
+    setStaffLoginRole(initialStaffRole);
+  }, [initialStaffRole]);
 
   // Student login state (NISN + Token only)
   const [nisn, setNisn] = useState('');
@@ -127,7 +134,7 @@ export function LandingPortal() {
     }
   };
 
-  const proctorEnabled = db.proctorConfig?.enabled !== false;
+  const proctorEnabled = isProActive && db.proctorConfig?.enabled !== false;
 
   return (
     <div className="min-h-screen bg-slate-50/90 dark:bg-slate-950/95 text-slate-900 dark:text-slate-100 flex flex-col batik-shell">
@@ -139,7 +146,7 @@ export function LandingPortal() {
         </div>
         <div
           role="group"
-          aria-label="Akses Portal Pengelola"
+          aria-label="Akses Portal Guru & Pengawas"
           className="inline-flex items-center gap-1 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white/90 dark:bg-slate-900/90 backdrop-blur-sm p-1 shadow-xs"
         >
           <button
@@ -163,15 +170,6 @@ export function LandingPortal() {
               <UserCheck className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setStaffLoginRole('admin')}
-            aria-label="Login Super Admin"
-            title="Login Super Admin"
-            className="inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 transition-colors hover:bg-indigo-50 hover:text-indigo-700 dark:hover:bg-indigo-950/70 dark:hover:text-indigo-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          >
-            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-          </button>
         </div>
       </div>
 

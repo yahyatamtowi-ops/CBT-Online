@@ -4,6 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { AlertCircle, ArrowLeft, Clock, GraduationCap, XCircle } from 'lucide-react';
 import { LandingPortal } from './components/LandingPortal';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { OpeningSplash } from './components/OpeningSplash';
@@ -12,8 +13,14 @@ import { AdminPortal } from './components/admin/AdminPortal';
 import { ProctorPortal } from './components/proctor/ProctorPortal';
 import { StudentPortal } from './components/student/StudentPortal';
 import { TeacherPortal } from './components/teacher/TeacherPortal';
+import { PlatformGateway } from './components/platform/PlatformGateway';
+import { SuperAdminLogin } from './components/platform/SuperAdminLogin';
+import { SuperAdminPortal } from './components/platform/SuperAdminPortal';
 import { CBTProvider, useCBT } from './context/CBTContext';
+import { PlatformProvider, usePlatform } from './context/PlatformContext';
 import { FirestoreErrorBoundary } from './components/FirestoreErrorBoundary';
+import type { PublicSchoolInfo } from './types/platform';
+import { canSchoolAccessExamPortal } from './utils/multiSchool';
 import { registerExamServiceWorker } from './utils/offlineExamCache';
 
 function shouldSkipIntro(): boolean {
@@ -22,19 +29,39 @@ function shouldSkipIntro(): boolean {
   return params.get('autostart') === '1';
 }
 
-function PortalRouter() {
+function SchoolAdminShell() {
+  const { db, transitionOverlay } = useCBT();
+  return (
+    <>
+      <AdminPortal />
+      <OfflineStatusBanner />
+      <TransitionLoader
+        overlay={transitionOverlay}
+        logoUrl={db.school.logoUrl}
+        schoolName={db.school.schoolName}
+      />
+    </>
+  );
+}
+
+function SchoolExamPortalRouter({
+  initialStaffRole,
+}: {
+  initialStaffRole?: 'teacher' | 'proctor' | null;
+}) {
   const { db, session, transitionOverlay } = useCBT();
-  const [showSplash, setShowSplash] = useState<boolean>(() => !shouldSkipIntro());
+  const [showSplash, setShowSplash] = useState<boolean>(
+    () => !shouldSkipIntro() && !initialStaffRole
+  );
 
   const handleSplashComplete = useCallback(() => {
     setShowSplash(false);
   }, []);
 
   let activePortal: React.ReactNode;
-  if (!session) {
-    activePortal = <LandingPortal />;
-  } else if (session.role === 'admin') {
-    activePortal = <AdminPortal />;
+  if (!session || session.role === 'admin') {
+    // Admin Sekolah never runs on the student/teacher school link (/sekolah/:slug)
+    activePortal = <LandingPortal initialStaffRole={initialStaffRole ?? null} />;
   } else if (session.role === 'teacher') {
     activePortal = <TeacherPortal />;
   } else if (session.role === 'proctor') {
@@ -63,6 +90,193 @@ function PortalRouter() {
   );
 }
 
+function SchoolPortalGate({
+  slug,
+  initialStaffRole,
+}: {
+  slug: string;
+  initialStaffRole?: 'teacher' | 'proctor' | null;
+}) {
+  const { publicSchools, lookupSchool, navigate } = usePlatform();
+  const [resolvedSchool, setResolvedSchool] = useState<PublicSchoolInfo | null>(() =>
+    publicSchools.find((s) => s.slug.toLowerCase() === slug.toLowerCase()) || null
+  );
+  const [loading, setLoading] = useState<boolean>(() => !resolvedSchool);
+  const [notFoundError, setNotFoundError] = useState<string>('');
+
+  useEffect(() => {
+    let cancelled = false;
+    const cached = publicSchools.find((s) => s.slug.toLowerCase() === slug.toLowerCase());
+    if (cached) {
+      setResolvedSchool(cached);
+      setLoading(false);
+      setNotFoundError('');
+      return;
+    }
+
+    setLoading(true);
+    setNotFoundError('');
+    void lookupSchool(slug).then((res) => {
+      if (cancelled) return;
+      setLoading(false);
+      if (res.ok && res.data) {
+        setResolvedSchool(res.data);
+      } else {
+        setResolvedSchool(null);
+        setNotFoundError(
+          res.error || 'Tautan portal sekolah tidak ditemukan atau belum terdaftar.'
+        );
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [lookupSchool, publicSchools, slug]);
+
+  if (loading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 text-slate-700 dark:bg-slate-950 dark:text-slate-300">
+        <div className="flex items-center gap-3 rounded-xl border border-slate-200 bg-white px-5 py-4 text-sm font-semibold dark:border-slate-800 dark:bg-slate-900">
+          <GraduationCap className="h-5 w-5 animate-pulse text-indigo-600" />
+          <span>Memuat portal ujian sekolah...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!resolvedSchool) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
+          <AlertCircle className="mx-auto h-9 w-9 text-rose-500" />
+          <h1 className="mt-3 text-lg font-bold text-slate-900 dark:text-white">
+            Portal Sekolah Tidak Ditemukan
+          </h1>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            {notFoundError ||
+              `Kode portal "/sekolah/${slug}" tidak terdaftar. Pastikan tautan yang diberikan oleh Admin Sekolah Anda sudah benar.`}
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="mt-5 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Kembali ke Gerbang Multi-Sekolah</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const portalAccess = canSchoolAccessExamPortal(resolvedSchool);
+  if (!portalAccess.allowed) {
+    const isPending = resolvedSchool.status === 'pending';
+    const isRejected = resolvedSchool.status === 'rejected';
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
+          {isPending ? (
+            <Clock className="mx-auto h-9 w-9 text-amber-500" />
+          ) : isRejected ? (
+            <XCircle className="mx-auto h-9 w-9 text-rose-500" />
+          ) : (
+            <AlertCircle className="mx-auto h-9 w-9 text-slate-500" />
+          )}
+          <h1 className="mt-3 text-lg font-bold text-slate-900 dark:text-white">
+            {resolvedSchool.schoolName}
+          </h1>
+          <p className="mt-1 text-xs font-semibold text-slate-500 dark:text-slate-400">
+            {isPending
+              ? 'Portal Ujian Belum Aktif — Menunggu Konfirmasi Super Admin Pusat'
+              : isRejected
+                ? 'Pendaftaran Sekolah Ditolak'
+                : 'Akses Portal Ujian Sedang Ditangguhkan'}
+          </p>
+          <p className="mt-2.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            {isPending
+              ? 'Pendaftaran sekolah ini masih menunggu verifikasi dari Super Admin Pusat. Portal ujian murid dan guru akan terbuka otomatis setelah disetujui.'
+              : isRejected
+                ? resolvedSchool.rejectionReason ||
+                  'Pendaftaran sekolah tidak disetujui oleh pengelola pusat.'
+                : 'Pengelola pusat menangguhkan sementara akses sekolah ini. Hubungi Admin Sekolah Anda.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="mt-5 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Ke Gerbang Multi-Sekolah</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <CBTProvider key={resolvedSchool.id} school={resolvedSchool}>
+      <SchoolExamPortalRouter initialStaffRole={initialStaffRole ?? null} />
+    </CBTProvider>
+  );
+}
+
+function MultiSchoolRouter() {
+  const {
+    route,
+    navigate,
+    superAdminSession,
+    schoolAdminSession,
+    activeSchoolAdminSchool,
+    logoutSchoolAdmin,
+    syncSchoolAdminCredentials,
+  } = usePlatform();
+
+  // 1. Dedicated Super Admin Pusat route (/super-admin)
+  if (route.kind === 'super_admin') {
+    return superAdminSession ? <SuperAdminPortal /> : <SuperAdminLogin />;
+  }
+
+  // 2. Dedicated School Exam Portal route for Students, Teachers, and Proctors (/sekolah/:slug)
+  if (route.kind === 'school_portal') {
+    return (
+      <SchoolPortalGate
+        slug={route.slug}
+        initialStaffRole={route.initialStaffRole ?? null}
+      />
+    );
+  }
+
+  // 3. Gateway (/) or Admin Sekolah Login (/admin-sekolah)
+  if (schoolAdminSession && activeSchoolAdminSchool) {
+    return (
+      <CBTProvider
+        key={`admin-${activeSchoolAdminSchool.id}`}
+        school={activeSchoolAdminSchool}
+        externalAdminSession={schoolAdminSession}
+        onExternalAdminLogout={() => {
+          void logoutSchoolAdmin();
+          navigate('/');
+        }}
+        onSyncSchoolAdminCredentials={syncSchoolAdminCredentials}
+      >
+        <SchoolAdminShell />
+      </CBTProvider>
+    );
+  }
+
+  const gatewayInitialTab =
+    route.kind === 'gateway'
+      ? route.initialTab === 'register'
+        ? 'register'
+        : route.initialTab === 'status'
+          ? 'status'
+          : 'login'
+      : 'login';
+
+  return <PlatformGateway initialTab={gatewayInitialTab} />;
+}
+
 export default function App() {
   useEffect(() => {
     void registerExamServiceWorker();
@@ -70,9 +284,9 @@ export default function App() {
 
   return (
     <FirestoreErrorBoundary>
-      <CBTProvider>
-        <PortalRouter />
-      </CBTProvider>
+      <PlatformProvider>
+        <MultiSchoolRouter />
+      </PlatformProvider>
     </FirestoreErrorBoundary>
   );
 }

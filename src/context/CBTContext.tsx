@@ -6,7 +6,27 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createInitialSeedDatabase } from '../data/seedData';
+import {
+  createBlankSchoolDatabase,
+  createInitialSeedDatabase,
+  DEFAULT_SCHOOL_LOGO,
+} from '../data/seedData';
+import type { PublicSchoolInfo, SchoolAdminAuthSession } from '../types/platform';
+import { DEFAULT_SCHOOL_ID, getTenantStorageKeys } from '../utils/multiSchool';
+import {
+  applyThemeAndFontToDocument,
+  canChangeSchoolLogo,
+  canUseThemeSelection,
+  checkClassAdditionAllowed,
+  checkStudentAdditionAllowed,
+  checkTeacherAdditionAllowed,
+  checkTeacherScheduleAllowed,
+  enforceRegularModeDefaults,
+  isSchoolProActive,
+  REGULAR_LIMITS,
+  resolveEffectiveTheme,
+  sanitizeSecurityForMode,
+} from '../utils/proEntitlements';
 import type {
   ActiveSession,
   AuditLogEntry,
@@ -112,9 +132,9 @@ type AnswerBackupStore = Record<
   }
 >;
 
-function readAnswerBackupStore(): AnswerBackupStore {
+function readAnswerBackupStore(backupKey = ANSWERS_BACKUP_STORAGE_KEY): AnswerBackupStore {
   try {
-    const raw = localStorage.getItem(ANSWERS_BACKUP_STORAGE_KEY);
+    const raw = localStorage.getItem(backupKey);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -135,10 +155,10 @@ function getAttemptBackupKeys(attempt: Pick<ExamAttempt, 'id' | 'packageId' | 's
   return keys;
 }
 
-function backupAttemptAnswers(attempt: ExamAttempt): void {
+function backupAttemptAnswers(attempt: ExamAttempt, backupKey = ANSWERS_BACKUP_STORAGE_KEY): void {
   try {
-    const store = readAnswerBackupStore();
-    const existing = readBackedUpAttemptData(attempt);
+    const store = readAnswerBackupStore(backupKey);
+    const existing = readBackedUpAttemptData(attempt, backupKey);
     const mergedAnswers = mergeAttemptAnswers(attempt.answers, existing.answers);
     const entry = {
       answers: mergedAnswers,
@@ -161,19 +181,20 @@ function backupAttemptAnswers(attempt: ExamAttempt): void {
       for (const [k, v] of entries.slice(0, 100)) {
         trimmed[k] = v;
       }
-      localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(trimmed));
+      localStorage.setItem(backupKey, JSON.stringify(trimmed));
       return;
     }
-    localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(store));
+    localStorage.setItem(backupKey, JSON.stringify(store));
   } catch {
     // ignore storage quota errors
   }
 }
 
 function readBackedUpAttemptData(
-  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>
+  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>,
+  backupKey = ANSWERS_BACKUP_STORAGE_KEY
 ): { answers: Record<string, StudentAnswerValue>; currentQuestionIndex?: number } {
-  const store = readAnswerBackupStore();
+  const store = readAnswerBackupStore(backupKey);
   let answers: Record<string, StudentAnswerValue> = {};
   let currentQuestionIndex: number | undefined;
   for (const key of getAttemptBackupKeys(attempt)) {
@@ -192,10 +213,11 @@ function readBackedUpAttemptData(
 }
 
 function clearBackedUpAttemptAnswers(
-  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>
+  attempt: Pick<ExamAttempt, 'id' | 'packageId' | 'studentNisn' | 'studentId'>,
+  backupKey = ANSWERS_BACKUP_STORAGE_KEY
 ): void {
   try {
-    const store = readAnswerBackupStore();
+    const store = readAnswerBackupStore(backupKey);
     let changed = false;
     for (const key of getAttemptBackupKeys(attempt)) {
       if (key in store) {
@@ -204,36 +226,36 @@ function clearBackedUpAttemptAnswers(
       }
     }
     if (changed) {
-      localStorage.setItem(ANSWERS_BACKUP_STORAGE_KEY, JSON.stringify(store));
+      localStorage.setItem(backupKey, JSON.stringify(store));
     }
   } catch {
     // ignore storage errors
   }
 }
 
-function readUnpushedFlag(): boolean {
+function readUnpushedFlag(unpushedKey = UNPUSHED_STORAGE_KEY): boolean {
   try {
-    return localStorage.getItem(UNPUSHED_STORAGE_KEY) === '1';
+    return localStorage.getItem(unpushedKey) === '1';
   } catch {
     return false;
   }
 }
 
-function writeUnpushedFlag(val: boolean): void {
+function writeUnpushedFlag(val: boolean, unpushedKey = UNPUSHED_STORAGE_KEY): void {
   try {
     if (val) {
-      localStorage.setItem(UNPUSHED_STORAGE_KEY, '1');
+      localStorage.setItem(unpushedKey, '1');
     } else {
-      localStorage.removeItem(UNPUSHED_STORAGE_KEY);
+      localStorage.removeItem(unpushedKey);
     }
   } catch {
     // ignore storage errors
   }
 }
 
-function persistDbToLocalStorage(next: CBTDatabase): boolean {
+function persistDbToLocalStorage(next: CBTDatabase, dbKey = DB_STORAGE_KEY): boolean {
   try {
-    localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(next));
+    localStorage.setItem(dbKey, JSON.stringify(next));
     return true;
   } catch {
     // Retry with trimmed auditLogs in case localStorage quota is tight
@@ -242,7 +264,7 @@ function persistDbToLocalStorage(next: CBTDatabase): boolean {
         ...next,
         auditLogs: next.auditLogs.slice(0, 25),
       };
-      localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(compact));
+      localStorage.setItem(dbKey, JSON.stringify(compact));
       return true;
     } catch {
       return false;
@@ -252,6 +274,8 @@ function persistDbToLocalStorage(next: CBTDatabase): boolean {
 
 interface CBTContextValue {
   db: CBTDatabase;
+  schoolInfo?: PublicSchoolInfo;
+  isProActive: boolean;
   session: ActiveSession | null;
   transitionOverlay: TransitionOverlayState | null;
   // Auth
@@ -385,8 +409,12 @@ interface CBTContextValue {
 
 const CBTContext = createContext<CBTContextValue | null>(null);
 
-function normalizeDB(parsed: Partial<CBTDatabase>): CBTDatabase {
-  const seed = createInitialSeedDatabase();
+function normalizeDB(
+  parsed: Partial<CBTDatabase>,
+  seedOverride?: CBTDatabase,
+  backupKey = ANSWERS_BACKUP_STORAGE_KEY
+): CBTDatabase {
+  const seed = seedOverride || createInitialSeedDatabase();
   return {
     ...seed,
     ...parsed,
@@ -421,7 +449,7 @@ function normalizeDB(parsed: Partial<CBTDatabase>): CBTDatabase {
       ? parsed.attempts
           .map((a) => {
             const normalizedAttempt = normalizeExamAttempt(a);
-            const backup = readBackedUpAttemptData(normalizedAttempt);
+            const backup = readBackedUpAttemptData(normalizedAttempt, backupKey);
             const mergedAnswers = mergeAttemptAnswers(
               normalizedAttempt.answers,
               backup.answers
@@ -455,46 +483,85 @@ function normalizeDB(parsed: Partial<CBTDatabase>): CBTDatabase {
   };
 }
 
-function loadInitialDB(): CBTDatabase {
-  const envDefaults = resolveAutoSyncDefaults();
+function buildTenantSeed(
+  school?: PublicSchoolInfo,
+  externalAdminSession?: SchoolAdminAuthSession | null
+): CBTDatabase {
+  if (!school || school.id === DEFAULT_SCHOOL_ID) {
+    return createInitialSeedDatabase();
+  }
+  return createBlankSchoolDatabase(
+    school,
+    externalAdminSession
+      ? {
+          username: externalAdminSession.username,
+          displayName: externalAdminSession.displayName,
+        }
+      : undefined
+  );
+}
+
+function loadInitialDB(
+  school?: PublicSchoolInfo,
+  externalAdminSession?: SchoolAdminAuthSession | null
+): CBTDatabase {
+  const schoolId = school?.id || DEFAULT_SCHOOL_ID;
+  const isDefault = schoolId === DEFAULT_SCHOOL_ID;
+  const keys = getTenantStorageKeys(schoolId);
+  const seed = buildTenantSeed(school, externalAdminSession);
+  const envDefaults = isDefault ? resolveAutoSyncDefaults() : null;
   try {
-    const raw = localStorage.getItem(DB_STORAGE_KEY);
+    const raw = localStorage.getItem(keys.dbKey);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<CBTDatabase>;
       if (parsed && typeof parsed === 'object' && parsed.school) {
-        const normalized = normalizeDB(parsed);
+        const normalized = normalizeDB(parsed, seed, keys.answersBackupKey);
         return {
           ...normalized,
-          spreadsheetSync: mergeSpreadsheetSyncWithDefaults(
-            normalized.spreadsheetSync,
-            envDefaults
-          ),
+          spreadsheetSync: envDefaults
+            ? mergeSpreadsheetSyncWithDefaults(normalized.spreadsheetSync, envDefaults)
+            : normalized.spreadsheetSync,
         };
       }
     }
   } catch {
     // fallback to clean seed
   }
-  const seed = createInitialSeedDatabase();
   const hydratedSeed: CBTDatabase = {
     ...seed,
-    spreadsheetSync: mergeSpreadsheetSyncWithDefaults(
-      seed.spreadsheetSync,
-      envDefaults
-    ),
+    spreadsheetSync: envDefaults
+      ? mergeSpreadsheetSyncWithDefaults(seed.spreadsheetSync, envDefaults)
+      : seed.spreadsheetSync,
   };
   try {
-    localStorage.setItem(DB_STORAGE_KEY, JSON.stringify(hydratedSeed));
+    localStorage.setItem(keys.dbKey, JSON.stringify(hydratedSeed));
   } catch {
     // ignore storage quota
   }
   return hydratedSeed;
 }
 
-function loadInitialSession(): ActiveSession | null {
+function loadInitialSession(
+  schoolId: string,
+  externalAdminSession?: SchoolAdminAuthSession | null
+): ActiveSession | null {
+  if (externalAdminSession) {
+    return {
+      role: 'admin',
+      userId: 'school-admin',
+      name: externalAdminSession.displayName || 'Admin Sekolah',
+    };
+  }
+  const keys = getTenantStorageKeys(schoolId);
   try {
-    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as ActiveSession;
+    const raw = localStorage.getItem(keys.sessionKey);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ActiveSession;
+      // Never auto-restore an unauthenticated local admin session on a student/teacher school portal
+      if (parsed && parsed.role !== 'admin') {
+        return parsed;
+      }
+    }
   } catch {
     // ignore
   }
@@ -519,9 +586,40 @@ function makeAudit(
   };
 }
 
-export function CBTProvider({ children }: { children: React.ReactNode }) {
-  const [db, setDb] = useState<CBTDatabase>(loadInitialDB);
-  const [session, setSession] = useState<ActiveSession | null>(loadInitialSession);
+export interface CBTProviderProps {
+  children: React.ReactNode;
+  school?: PublicSchoolInfo;
+  externalAdminSession?: SchoolAdminAuthSession | null;
+  onExternalAdminLogout?: () => void;
+  onSyncSchoolAdminCredentials?: (payload: {
+    newUsername?: string;
+    newPassword: string;
+    newDisplayName?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+}
+
+export function CBTProvider({
+  children,
+  school,
+  externalAdminSession = null,
+  onExternalAdminLogout,
+  onSyncSchoolAdminCredentials,
+}: CBTProviderProps) {
+  const tenantSchoolId = school?.id || DEFAULT_SCHOOL_ID;
+  const isDefaultTenant = tenantSchoolId === DEFAULT_SCHOOL_ID;
+  const [proClockMs, setProClockMs] = useState<number>(() => Date.now());
+  const isProActive = isSchoolProActive(school, proClockMs);
+  const tenantKeys = getTenantStorageKeys(tenantSchoolId);
+  const defaultSchoolLogoUrl = isDefaultTenant
+    ? DEFAULT_SCHOOL_LOGO
+    : school?.logoUrl || '';
+
+  const [db, setDb] = useState<CBTDatabase>(() =>
+    loadInitialDB(school, externalAdminSession)
+  );
+  const [session, setSession] = useState<ActiveSession | null>(() =>
+    loadInitialSession(tenantSchoolId, externalAdminSession)
+  );
   const [transitionOverlay, setTransitionOverlay] =
     useState<TransitionOverlayState | null>(null);
   const [syncRuntime, setSyncRuntime] = useState<SpreadsheetSyncRuntime>({
@@ -558,10 +656,19 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
   const firestorePushInFlightRef = useRef(false);
   const syncInFlightRef = useRef(false);
   const mutationVersionRef = useRef(0);
-  const hasUnpushedChangesRef = useRef<boolean>(readUnpushedFlag());
+  const hasUnpushedChangesRef = useRef<boolean>(readUnpushedFlag(tenantKeys.unpushedKey));
   const pendingPushRef = useRef(false);
   const transitionTimerRef = useRef<number | null>(null);
   const transitionSeqRef = useRef(0);
+
+  const emitLiveEvent = useCallback(
+    (payload: Parameters<typeof publishLiveExamEvent>[0]) =>
+      publishLiveExamEvent({
+        ...payload,
+        schoolId: tenantSchoolId,
+      }),
+    [tenantSchoolId]
+  );
 
   useEffect(() => {
     dbRef.current = db;
@@ -606,20 +713,29 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
-  // Sync global theme accent and light/dark mode onto <html>
+  // Sync global theme accent, font family, and light/dark mode onto <html> (strictly enforcing Default in Mode Reguler)
   useEffect(() => {
-    const root = document.documentElement;
-    if (db.theme.accent === 'indigo') {
-      root.removeAttribute('data-theme');
-    } else {
-      root.setAttribute('data-theme', db.theme.accent);
+    const effective = resolveEffectiveTheme(db.theme, isProActive);
+    applyThemeAndFontToDocument(effective);
+  }, [db.theme.accent, db.theme.mode, db.theme.font, isProActive]);
+
+  // Live expiration watcher: flips isProActive automatically the moment proExpiresAt passes
+  useEffect(() => {
+    if (school?.proStatus !== 'active' || !school?.proExpiresAt) return;
+    const expMs = Date.parse(school.proExpiresAt);
+    if (!Number.isFinite(expMs)) return;
+    const remaining = expMs - Date.now();
+    if (remaining <= 0) {
+      setProClockMs(Date.now());
+      return;
     }
-    if (db.theme.mode === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-  }, [db.theme.accent, db.theme.mode]);
+    // Cap timeout delay to 24h chunks to avoid 32-bit setTimeout overflow
+    const delay = Math.min(remaining + 250, 24 * 60 * 60 * 1000);
+    const timer = window.setTimeout(() => {
+      setProClockMs(Date.now());
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [school?.proStatus, school?.proExpiresAt, proClockMs]);
 
   const commitDb = useCallback(
     (
@@ -631,38 +747,85 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       if (next === prev) return;
 
       dbRef.current = next;
-      persistDbToLocalStorage(next);
+      persistDbToLocalStorage(next, tenantKeys.dbKey);
       setDb(next);
 
       if (options?.triggerAutoSync !== false) {
         mutationVersionRef.current += 1;
         hasUnpushedChangesRef.current = true;
-        writeUnpushedFlag(true);
+        writeUnpushedFlag(true, tenantKeys.unpushedKey);
         setMutationVersion(mutationVersionRef.current);
       }
     },
-    []
+    [tenantKeys.dbKey, tenantKeys.unpushedKey]
   );
 
-  const commitSession = useCallback((nextSession: ActiveSession | null) => {
-    setSession(nextSession);
-    try {
-      if (nextSession) {
-        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(nextSession));
-      } else {
-        localStorage.removeItem(SESSION_STORAGE_KEY);
+  // Automatic rollback: whenever Mode Pro is inactive or expired, revert all Pro-only settings back to Mode Reguler defaults
+  useEffect(() => {
+    if (isProActive) return;
+    const { nextDb, changed } = enforceRegularModeDefaults(dbRef.current, defaultSchoolLogoUrl);
+    if (!changed) return;
+    commitDb(
+      (prev) => {
+        const res = enforceRegularModeDefaults(prev, defaultSchoolLogoUrl);
+        if (!res.changed) return prev;
+        return {
+          ...res.nextDb,
+          auditLogs: [
+            makeAudit(
+              'admin',
+              'Sistem Otomatis',
+              'Reset Otomatis Pengaturan Mode Reguler',
+              'security',
+              'Pengaturan fitur Mode Pro (Tema/Font, Kamera AI, Watermark, Nilai Otomatis, Toleransi > 3x, Pengawas Ujian & Logo Kustom) dikembalikan ke mode default secara otomatis.'
+            ),
+            ...res.nextDb.auditLogs,
+          ].slice(0, 200),
+        };
+      },
+      { triggerAutoSync: false }
+    );
+    void nextDb;
+  }, [commitDb, defaultSchoolLogoUrl, isProActive]);
+
+  const commitSession = useCallback(
+    (nextSession: ActiveSession | null) => {
+      setSession(nextSession);
+      if (externalAdminSession) return;
+      try {
+        if (nextSession) {
+          localStorage.setItem(tenantKeys.sessionKey, JSON.stringify(nextSession));
+        } else {
+          localStorage.removeItem(tenantKeys.sessionKey);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+    },
+    [externalAdminSession, tenantKeys.sessionKey]
+  );
+
+  // Keep session synchronized whenever external School Admin auth is active
+  useEffect(() => {
+    if (externalAdminSession) {
+      setSession({
+        role: 'admin',
+        userId: 'school-admin',
+        name: externalAdminSession.displayName || 'Admin Sekolah',
+      });
     }
-  }, []);
+  }, [externalAdminSession]);
 
   // Cross-tab localStorage sync + Real-Time BroadcastChannel & Server-Sent Events (/api/live-events)
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === DB_STORAGE_KEY && e.newValue) {
+      if (e.key === tenantKeys.dbKey && e.newValue) {
         try {
-          const parsed = normalizeDB(JSON.parse(e.newValue) as Partial<CBTDatabase>);
+          const parsed = normalizeDB(
+            JSON.parse(e.newValue) as Partial<CBTDatabase>,
+            buildTenantSeed(school, externalAdminSession),
+            tenantKeys.answersBackupKey
+          );
           dbRef.current = parsed;
           setDb(parsed);
         } catch {
@@ -673,6 +836,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('storage', onStorage);
 
     const unsubLive = subscribeToLiveExamEvents({
+      schoolId: tenantSchoolId,
       onEvent: (event) => {
         commitDb(
           (prev) => {
@@ -763,26 +927,26 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('storage', onStorage);
       unsubLive();
     };
-  }, [commitDb]);
+  }, [commitDb, externalAdminSession, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
 
   const loginAdmin = useCallback(
     (username: string, password: string) => {
       const u = username.trim();
       const p = password;
       if (!u || !p) {
-        return { ok: false, error: 'Username dan password administrator wajib diisi.' };
+        return { ok: false, error: 'Username dan password Admin Sekolah wajib diisi.' };
       }
       const adminAcc = dbRef.current.adminAccount;
       if (u === adminAcc.username && p === adminAcc.password) {
         const nextSess: ActiveSession = {
           role: 'admin',
-          userId: 'super-admin',
-          name: adminAcc.displayName || 'Super Admin',
+          userId: 'school-admin',
+          name: adminAcc.displayName || 'Admin Sekolah',
         };
         showTransitionLoader(
           'login',
-          'Membuka Konsol Super Admin...',
-          `Selamat datang, ${nextSess.name}. Menyiapkan ruang kendali pusat.`,
+          'Membuka Portal Admin Sekolah...',
+          `Selamat datang, ${nextSess.name}. Menyiapkan ruang kendali sekolah.`,
           720
         );
         commitSession(nextSess);
@@ -792,16 +956,16 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             makeAudit(
               'admin',
               nextSess.name,
-              'Login Portal Super Admin',
+              'Login Portal Admin Sekolah',
               'auth',
-              `Administrator (${u}) masuk ke konsol kontrol pusat.`
+              `Admin Sekolah (${u}) masuk ke ruang pengelolaan ujian sekolah.`
             ),
             ...prev.auditLogs,
           ].slice(0, 200),
         }));
         return { ok: true };
       }
-      return { ok: false, error: 'Username atau password Super Admin tidak valid.' };
+      return { ok: false, error: 'Username atau password Admin Sekolah tidak valid.' };
     },
     [commitDb, commitSession, showTransitionLoader]
   );
@@ -897,13 +1061,16 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
   const updateProctorConfig = useCallback(
     (config: ProctorConfig) => {
+      if (!isProActive) {
+        return;
+      }
       commitDb((prev) => ({
         ...prev,
         proctorConfig: config,
         auditLogs: [
           makeAudit(
             session?.role || 'admin',
-            session?.name || 'Super Admin',
+            session?.name || 'Admin Sekolah',
             'Perbarui Pengaturan Pengawas',
             'security',
             `Mode Pengawas: ${config.enabled ? 'Aktif' : 'Nonaktif'} · Akun Guru sbg Pengawas: ${
@@ -914,7 +1081,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ].slice(0, 200),
       }));
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const upsertProctor = useCallback(
@@ -940,7 +1107,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               session?.role || 'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               exists ? 'Perbarui Akun Pengawas' : 'Tambah Akun Pengawas',
               'users',
               `Pengawas ${entry.name} (${entry.username}) — ${
@@ -977,7 +1144,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               session?.role || 'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Akun Pengawas',
               'users',
               `Akun pengawas ${target?.name || proctorId} dihapus.`
@@ -1004,14 +1171,14 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
       const pkg = latest.packages.find((p) => p.id === attempt.packageId);
       const nowIso = new Date().toISOString();
-      const backup = readBackedUpAttemptData(attempt);
+      const backup = readBackedUpAttemptData(attempt, tenantKeys.answersBackupKey);
       const preservedAnswers = mergeAttemptAnswers(attempt.answers, backup.answers);
       const updatedAttempt: ExamAttempt = {
         ...normalizeExamAttempt(attempt),
         answers: preservedAnswers,
         updatedAt: nowIso,
       };
-      backupAttemptAnswers(updatedAttempt);
+      backupAttemptAnswers(updatedAttempt, tenantKeys.answersBackupKey);
 
       const req: ToiletPermissionRequest = {
         id: `tlt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -1053,7 +1220,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ].slice(0, 200),
       }));
 
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'toilet_request',
         toiletRequest: req,
         attempt: updatedAttempt,
@@ -1061,7 +1228,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
       return req;
     },
-    [commitDb]
+    [commitDb, emitLiveEvent, tenantKeys.answersBackupKey]
   );
 
   const confirmToiletLeave = useCallback(
@@ -1097,13 +1264,13 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ].slice(0, 200),
       }));
 
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'toilet_updated',
         toiletRequest: updatedReq,
       });
       return true;
     },
-    [commitDb, session]
+    [commitDb, emitLiveEvent, session]
   );
 
   const returnFromToiletLeave = useCallback(
@@ -1124,7 +1291,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         const nextAttempts = prev.attempts.map((a) => {
           if (a.id !== target.attemptId) return a;
           const norm = normalizeExamAttempt(a);
-          const backup = readBackedUpAttemptData(norm);
+          const backup = readBackedUpAttemptData(norm, tenantKeys.answersBackupKey);
           const merged: ExamAttempt = {
             ...norm,
             answers: mergeAttemptAnswers(norm.answers, backup.answers),
@@ -1135,7 +1302,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             updatedAt: now,
           };
           preservedAttempt = merged;
-          backupAttemptAnswers(merged);
+          backupAttemptAnswers(merged, tenantKeys.answersBackupKey);
           return merged;
         });
 
@@ -1158,14 +1325,14 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'toilet_updated',
         toiletRequest: updatedReq,
         ...(preservedAttempt ? { attempt: preservedAttempt } : {}),
       });
       return true;
     },
-    [commitDb]
+    [commitDb, emitLiveEvent, tenantKeys.answersBackupKey]
   );
 
   const loginStudent = useCallback(
@@ -1184,6 +1351,28 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
       const stu = validation.student;
       const pkg = validation.examPackage;
+
+      // Enforce Mode Reguler max exam participants per package (50 distinct participants)
+      if (!isProActive) {
+        const existingAttempt = latest.attempts.find(
+          (a) =>
+            a.packageId === pkg.id &&
+            (a.studentId === stu.id || a.studentNisn === stu.nisn)
+        );
+        if (!existingAttempt) {
+          const distinctParticipants = new Set(
+            latest.attempts
+              .filter((a) => a.packageId === pkg.id)
+              .map((a) => a.studentNisn || a.studentId)
+          );
+          if (distinctParticipants.size >= REGULAR_LIMITS.maxExamParticipantsPerPackage) {
+            return {
+              ok: false,
+              error: `Kuota peserta ujian Mode Reguler (${REGULAR_LIMITS.maxExamParticipantsPerPackage} peserta per paket) telah penuh. Hubungi Admin Sekolah untuk mengaktifkan Mode Pro.`,
+            };
+          }
+        }
+      }
 
       showTransitionLoader(
         'login',
@@ -1217,7 +1406,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
       return { ok: true };
     },
-    [commitDb, commitSession, showTransitionLoader]
+    [commitDb, commitSession, isProActive, showTransitionLoader]
   );
 
   const logout = useCallback(() => {
@@ -1237,15 +1426,21 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       }));
     }
     commitSession(null);
-  }, [commitDb, commitSession, session, showTransitionLoader]);
+    if (externalAdminSession && onExternalAdminLogout) {
+      onExternalAdminLogout();
+    }
+  }, [commitDb, commitSession, externalAdminSession, onExternalAdminLogout, session, showTransitionLoader]);
 
   const updateAdminAccount = useCallback(
     (currentPassword: string, nextAccount: SuperAdminAccount) => {
-      if (currentPassword !== db.adminAccount.password) {
+      if (db.adminAccount.password && currentPassword !== db.adminAccount.password) {
         return { ok: false, error: 'Password saat ini tidak sesuai.' };
       }
+      if (!db.adminAccount.password && !currentPassword.trim()) {
+        return { ok: false, error: 'Masukkan password saat ini untuk konfirmasi.' };
+      }
       if (!nextAccount.username.trim() || nextAccount.username.trim().length < 4) {
-        return { ok: false, error: 'Username Super Admin minimal 4 karakter.' };
+        return { ok: false, error: 'Username Admin Sekolah minimal 4 karakter.' };
       }
       if (!nextAccount.password || nextAccount.password.length < 6) {
         return { ok: false, error: 'Password baru minimal 6 karakter.' };
@@ -1253,7 +1448,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       const cleaned: SuperAdminAccount = {
         username: nextAccount.username.trim(),
         password: nextAccount.password,
-        displayName: nextAccount.displayName.trim() || 'Super Admin',
+        displayName: nextAccount.displayName.trim() || 'Admin Sekolah',
       };
       commitDb((prev) => ({
         ...prev,
@@ -1262,9 +1457,9 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           makeAudit(
             'admin',
             cleaned.displayName,
-            'Perbarui Akun Super Admin',
+            'Perbarui Akun Admin Sekolah',
             'security',
-            `Kredensial Super Admin diperbarui (Username: ${cleaned.username}).`
+            `Kredensial Admin Sekolah diperbarui (Username: ${cleaned.username}).`
           ),
           ...prev.auditLogs,
         ].slice(0, 200),
@@ -1272,75 +1467,98 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       if (session?.role === 'admin') {
         commitSession({ ...session, name: cleaned.displayName });
       }
+      if (onSyncSchoolAdminCredentials) {
+        void onSyncSchoolAdminCredentials({
+          newUsername: cleaned.username,
+          newPassword: cleaned.password,
+          newDisplayName: cleaned.displayName,
+        });
+      }
       return { ok: true };
     },
-    [commitDb, commitSession, db.adminAccount.password, session]
+    [commitDb, commitSession, db.adminAccount.password, onSyncSchoolAdminCredentials, session]
   );
 
   const updateThemeConfig = useCallback(
     (theme: ThemeConfig) => {
+      const check = canUseThemeSelection(isProActive, theme);
+      if (!check.allowed) {
+        return;
+      }
+      const nextTheme = resolveEffectiveTheme(theme, isProActive);
       commitDb((prev) => ({
         ...prev,
-        theme,
+        theme: nextTheme,
         auditLogs: [
           makeAudit(
             'admin',
-            session?.name || 'Super Admin',
-            'Ubah Tema Aplikasi',
+            session?.name || 'Admin Sekolah',
+            'Ubah Tema & Font Aplikasi',
             'system',
-            `Mode: ${theme.mode === 'dark' ? 'Gelap' : 'Terang'}, Warna Aksen: ${theme.accent}.`
+            `Mode: ${nextTheme.mode === 'dark' ? 'Gelap' : 'Terang'}, Tema: ${nextTheme.accent}, Font: ${nextTheme.font}.`
           ),
           ...prev.auditLogs,
         ].slice(0, 200),
       }));
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const updateSchoolIdentity = useCallback(
-    (school: SchoolIdentity) => {
-      commitDb((prev) => ({
-        ...prev,
-        school,
-        auditLogs: [
-          makeAudit(
-            'admin',
-            session?.name || 'Super Admin',
-            'Perbarui Identitas & Pengumuman Sekolah',
-            'system',
-            `Sekolah: ${school.schoolName} (${school.academicYear}).`
-          ),
-          ...prev.auditLogs,
-        ].slice(0, 200),
-      }));
+    (nextIdentity: SchoolIdentity) => {
+      commitDb((prev) => {
+        const sanitizedIdentity: SchoolIdentity = canChangeSchoolLogo(isProActive)
+          ? nextIdentity
+          : {
+              ...nextIdentity,
+              logoUrl: prev.school.logoUrl,
+            };
+        return {
+          ...prev,
+          school: sanitizedIdentity,
+          auditLogs: [
+            makeAudit(
+              'admin',
+              session?.name || 'Admin Sekolah',
+              'Perbarui Identitas & Pengumuman Sekolah',
+              'system',
+              `Sekolah: ${sanitizedIdentity.schoolName} (${sanitizedIdentity.academicYear}).`
+            ),
+            ...prev.auditLogs,
+          ].slice(0, 200),
+        };
+      });
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const updateSecurityConfig = useCallback(
     (security: GlobalSecurityConfig) => {
+      const sanitized = sanitizeSecurityForMode(security, isProActive);
       commitDb((prev) => ({
         ...prev,
-        security,
+        security: sanitized,
         auditLogs: [
           makeAudit(
             'admin',
-            session?.name || 'Super Admin',
+            session?.name || 'Admin Sekolah',
             'Ubah Pengaturan Keamanan Global',
             'security',
-            `Fullscreen: ${security.requireFullscreen ? 'ON' : 'OFF'}, Kamera: ${
-              security.requireCameraMonitoring ? 'ON' : 'OFF'
+            `Fullscreen: ${sanitized.requireFullscreen ? 'ON' : 'OFF'}, Kamera: ${
+              sanitized.requireCameraMonitoring ? 'ON' : 'OFF'
+            }, Nilai Otomatis: ${
+              sanitized.showScoreAndExplanationAuto ? 'ON' : 'OFF'
             }, Tab/Split: ${
-              security.detectTabSwitchAndSplitScreen ? 'ON' : 'OFF'
-            }, Watermark: ${security.enableDynamicWatermark ? 'ON' : 'OFF'}, Toleransi: ${
-              security.maxViolationTolerance
+              sanitized.detectTabSwitchAndSplitScreen ? 'ON' : 'OFF'
+            }, Watermark: ${sanitized.enableDynamicWatermark ? 'ON' : 'OFF'}, Toleransi: ${
+              sanitized.maxViolationTolerance
             }x.`
           ),
           ...prev.auditLogs,
         ].slice(0, 200),
       }));
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const updateScheduleConfig = useCallback(
@@ -1351,7 +1569,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         auditLogs: [
           makeAudit(
             'admin',
-            session?.name || 'Super Admin',
+            session?.name || 'Admin Sekolah',
             'Perbarui Jadwal & Rilis Token',
             'security',
             `Mode: ${schedule.tokenReleaseMode}, Rilis: ${
@@ -1406,7 +1624,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         auditLogs: [
           makeAudit(
             'admin',
-            session?.name || 'Super Admin',
+            session?.name || 'Admin Sekolah',
             'DARURAT: Force Finish All',
             'security',
             `Menghentikan seluruh ujian aktif secara serentak (${affectedCount} peserta diselesaikan paksa) dan mengunci rilis token.`
@@ -1416,18 +1634,28 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       };
     });
     for (const att of finishedAttempts) {
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'attempt_updated',
         attempt: att,
       });
     }
     return affectedCount;
-  }, [commitDb, session]);
+  }, [commitDb, emitLiveEvent, session]);
 
   const upsertTeacher = useCallback(
     (teacher: Omit<TeacherAccount, 'id'> & { id?: string }) => {
       commitDb((prev) => {
         const exists = teacher.id ? prev.teachers.some((t) => t.id === teacher.id) : false;
+        if (!exists) {
+          const check = checkTeacherAdditionAllowed({
+            isPro: isProActive,
+            currentCount: prev.teachers.length,
+            addingCount: 1,
+          });
+          if (!check.allowed) {
+            return prev;
+          }
+        }
         const id = teacher.id || `teacher-${Date.now()}`;
         const nextTeacher: TeacherAccount = { ...teacher, id };
         const teachers = exists
@@ -1439,7 +1667,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               exists ? 'Perbarui Data Guru' : 'Tambah Akun Guru',
               'users',
               `Guru: ${teacher.name} (${teacher.username}) — Mapel: ${teacher.subjects.join(', ')}.`
@@ -1449,11 +1677,14 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const importTeachersBatch = useCallback(
     (incoming: Omit<TeacherAccount, 'id'>[]) => {
+      if (!isProActive) {
+        return { added: 0, updated: 0 };
+      }
       let added = 0;
       let updated = 0;
       commitDb((prev) => {
@@ -1485,7 +1716,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Import Massal Guru CSV',
               'users',
               `Berhasil mengimpor ${added} guru baru dan memperbarui ${updated} akun guru.`
@@ -1496,7 +1727,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       return { added, updated };
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const toggleTeacherActive = useCallback(
@@ -1513,7 +1744,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               nextActive ? 'Aktifkan Akun Guru' : 'Blokir Akun Guru',
               'users',
               `Akun guru "${target.name}" (${target.username}) ${
@@ -1546,7 +1777,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               active ? 'Aktifkan Massal Akun Guru' : 'Blokir Massal Akun Guru',
               'users',
               `${affected} akun guru ${active ? 'diaktifkan kembali' : 'diblokir secara kolektif'}.`
@@ -1570,7 +1801,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Akun Guru',
               'users',
               `Akun guru "${target?.name || teacherId}" dihapus.`
@@ -1597,7 +1828,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Massal Akun Guru',
               'users',
               `Menghapus ${removed} akun guru terpilih dari database.`
@@ -1620,6 +1851,18 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       if (duplicate) {
         return { ok: false, error: `NISN ${cleanNisn} sudah terdaftar untuk ${duplicate.name}.` };
       }
+      const isExisting = student.id ? db.students.some((s) => s.id === student.id) : false;
+      if (!isExisting) {
+        const limitCheck = checkStudentAdditionAllowed({
+          isPro: isProActive,
+          currentCount: db.students.length,
+          addingCount: 1,
+          proQuota: school?.maxStudents,
+        });
+        if (!limitCheck.allowed) {
+          return { ok: false, error: limitCheck.reason };
+        }
+      }
       commitDb((prev) => {
         const exists = student.id ? prev.students.some((s) => s.id === student.id) : false;
         const id = student.id || `stu-${Date.now()}`;
@@ -1627,9 +1870,12 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         const students = exists
           ? prev.students.map((s) => (s.id === id ? record : s))
           : [...prev.students, record];
-        const classes = prev.classes.includes(record.className)
-          ? prev.classes
-          : [...prev.classes, record.className];
+        const canGrowClass =
+          isProActive || prev.classes.length < REGULAR_LIMITS.maxClasses;
+        const classes =
+          prev.classes.includes(record.className) || !canGrowClass
+            ? prev.classes
+            : [...prev.classes, record.className];
         return {
           ...prev,
           students,
@@ -1637,7 +1883,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               exists ? 'Perbarui Data Siswa' : 'Tambah Data Siswa',
               'users',
               `${record.name} (NISN: ${record.nisn}, Kelas: ${record.className}).`
@@ -1648,11 +1894,14 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       return { ok: true };
     },
-    [commitDb, db.students, session]
+    [commitDb, db.students, isProActive, school?.maxStudents, session]
   );
 
   const importStudentsBatch = useCallback(
     (incoming: Omit<StudentRecord, 'id'>[]) => {
+      if (!isProActive) {
+        return { added: 0, updated: 0 };
+      }
       let added = 0;
       let updated = 0;
       commitDb((prev) => {
@@ -1683,7 +1932,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Import Massal Siswa CSV',
               'users',
               `Berhasil mengimpor ${added} siswa baru dan memperbarui ${updated} siswa.`
@@ -1694,7 +1943,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       return { added, updated };
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const toggleStudentActive = useCallback(
@@ -1717,7 +1966,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               nextActive ? 'Aktifkan Akses Siswa' : 'Blokir Akses Siswa',
               'users',
               `Siswa ${target.name} (${target.nisn}) ${
@@ -1751,7 +2000,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               active ? 'Aktifkan Massal Akses Siswa' : 'Blokir Massal Akses Siswa',
               'users',
               `${affected} siswa ${
@@ -1777,7 +2026,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Data Siswa',
               'users',
               `Siswa ${target?.name || studentId} dihapus dari database.`
@@ -1804,7 +2053,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Massal Data Siswa',
               'users',
               `Menghapus ${removed} data siswa terpilih dari database.`
@@ -1825,17 +2074,25 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       if (db.classes.includes(clean)) {
         return { ok: false, error: `Kelas "${clean}" sudah ada.` };
       }
+      const classLimit = checkClassAdditionAllowed({
+        isPro: isProActive,
+        currentCount: db.classes.length,
+        addingCount: 1,
+      });
+      if (!classLimit.allowed) {
+        return { ok: false, error: classLimit.reason };
+      }
       commitDb((prev) => ({
         ...prev,
         classes: [...prev.classes, clean],
         auditLogs: [
-          makeAudit('admin', session?.name || 'Super Admin', 'Tambah Kelas', 'users', `Kelas ${clean} ditambahkan.`),
+          makeAudit('admin', session?.name || 'Admin Sekolah', 'Tambah Kelas', 'users', `Kelas ${clean} ditambahkan.`),
           ...prev.auditLogs,
         ].slice(0, 200),
       }));
       return { ok: true };
     },
-    [commitDb, db.classes, session]
+    [commitDb, db.classes, isProActive, session]
   );
 
   const addClassRoomsBatch = useCallback(
@@ -1851,6 +2108,18 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               : 'Masukkan minimal satu nama kelas.',
         };
       }
+      const classLimit = checkClassAdditionAllowed({
+        isPro: isProActive,
+        currentCount: dbRef.current.classes.length,
+        addingCount: toAdd.length,
+      });
+      if (!classLimit.allowed) {
+        return {
+          added: [],
+          duplicates,
+          error: classLimit.reason,
+        };
+      }
       commitDb((prev) => {
         const merged = parseBulkClassNames(rawInput, prev.classes);
         if (merged.toAdd.length === 0) return prev;
@@ -1860,7 +2129,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               merged.toAdd.length > 1 ? 'Tambah Banyak Kelas Sekaligus' : 'Tambah Kelas',
               'users',
               `Menambahkan ${merged.toAdd.length} kelas baru: ${merged.toAdd.join(', ')}.`
@@ -1871,7 +2140,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       return { added: toAdd, duplicates };
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const deleteClassRoom = useCallback(
@@ -1880,7 +2149,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         classes: prev.classes.filter((c) => c !== className),
         auditLogs: [
-          makeAudit('admin', session?.name || 'Super Admin', 'Hapus Kelas', 'users', `Kelas ${className} dihapus.`),
+          makeAudit('admin', session?.name || 'Admin Sekolah', 'Hapus Kelas', 'users', `Kelas ${className} dihapus.`),
           ...prev.auditLogs,
         ].slice(0, 200),
       }));
@@ -1903,7 +2172,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Massal Daftar Kelas',
               'users',
               `Menghapus ${removed} kelas terpilih (${classNames.join(', ')}).`
@@ -1934,7 +2203,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Restore Database JSON',
               'system',
               `Berhasil memulihkan database (${normalized.students.length} siswa, ${normalized.packages.length} paket, ${normalized.questions.length} soal).`
@@ -1951,18 +2220,18 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetAllData = useCallback(() => {
-    const fresh = createInitialSeedDatabase();
+    const fresh = buildTenantSeed(school, externalAdminSession);
     try {
-      localStorage.removeItem(ANSWERS_BACKUP_STORAGE_KEY);
+      localStorage.removeItem(tenantKeys.answersBackupKey);
     } catch {
       // ignore
     }
     commitDb(() => fresh);
-    publishLiveExamEvent({
+    emitLiveEvent({
       kind: 'attempts_cleared',
       clearedAt: new Date().toISOString(),
     });
-  }, [commitDb]);
+  }, [commitDb, emitLiveEvent, externalAdminSession, school, tenantKeys.answersBackupKey]);
 
   const deleteSelectedData = useCallback(
     (options: SelectiveDeleteOptions) => {
@@ -1976,7 +2245,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         if (options.attempts) {
           const mapPatch: Record<string, string> = {};
           for (const att of prev.attempts) {
-            clearBackedUpAttemptAnswers(att);
+            clearBackedUpAttemptAnswers(att, tenantKeys.answersBackupKey);
             mapPatch[getAttemptCompositeKey(att)] = clearedAtIso;
           }
           nextResetMap = mergeAttemptResetMaps(prev.attemptResetMap, mapPatch);
@@ -1989,7 +2258,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             : [
                 makeAudit(
                   'admin',
-                  session?.name || 'Super Admin',
+                  session?.name || 'Admin Sekolah',
                   'Hapus Data Terpilih',
                   'system',
                   `Menghapus kategori: ${deletedCategories.join(', ')}.`
@@ -2000,18 +2269,18 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       if (options.attempts) {
         try {
-          localStorage.removeItem(ANSWERS_BACKUP_STORAGE_KEY);
+          localStorage.removeItem(tenantKeys.answersBackupKey);
         } catch {
           // ignore
         }
-        publishLiveExamEvent({
+        emitLiveEvent({
           kind: 'attempts_cleared',
           clearedAt: clearedAtIso,
         });
       }
       return { deletedCategories };
     },
-    [commitDb, session]
+    [commitDb, emitLiveEvent, session, tenantKeys.answersBackupKey]
   );
 
   const deleteViolationLogs = useCallback(
@@ -2037,7 +2306,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Hapus Log Pelanggaran',
               'violation',
               options.clearAll
@@ -2088,6 +2357,17 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       commitDb((prev) => {
         const exists = prev.packages.some((p) => p.id === id);
         const existing = prev.packages.find((p) => p.id === id);
+        if (!exists) {
+          const schedCheck = checkTeacherScheduleAllowed({
+            isPro: isProActive,
+            teacherId: pkg.teacherId,
+            packages: prev.packages,
+            editingPackageId: pkg.id,
+          });
+          if (!schedCheck.allowed) {
+            return prev;
+          }
+        }
         const now = new Date().toISOString();
         const nextPkg: ExamPackage = {
           ...pkg,
@@ -2122,7 +2402,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       });
       return id;
     },
-    [commitDb, session]
+    [commitDb, isProActive, session]
   );
 
   const importExamSchedulesBatch = useCallback(
@@ -2130,7 +2410,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       let added = 0;
       let updated = 0;
       let newClassesAdded = 0;
-      if (rows.length === 0) return { added, updated, newClassesAdded };
+      if (rows.length === 0 || !isProActive) return { added, updated, newClassesAdded };
 
       commitDb((prev) => {
         const now = new Date().toISOString();
@@ -2220,7 +2500,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Impor Jadwal Ujian Massal',
               'exam',
               `Berhasil mengimpor ${rows.length} jadwal ujian (${added} sesi baru, ${updated} diperbarui${newClassesAdded > 0 ? `, ${newClassesAdded} kelas baru` : ''}).`
@@ -2259,10 +2539,10 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               session?.role === 'admin' ? 'admin' : 'teacher',
-              session?.name || (session?.role === 'admin' ? 'Super Admin' : 'Guru'),
+              session?.name || (session?.role === 'admin' ? 'Admin Sekolah' : 'Guru'),
               nextPublished ? 'Aktifkan Paket Soal' : 'Nonaktifkan Paket Soal',
               'exam',
-              `${session?.role === 'admin' ? 'Super Admin' : 'Guru'} ${nextPublished ? 'mengaktifkan' : 'menonaktifkan'} paket "${target.title}" (${target.category}, Token: ${target.token}).`
+              `${session?.role === 'admin' ? 'Admin Sekolah' : 'Guru'} ${nextPublished ? 'mengaktifkan' : 'menonaktifkan'} paket "${target.title}" (${target.category}, Token: ${target.token}).`
             ),
             ...prev.auditLogs,
           ].slice(0, 200),
@@ -2283,7 +2563,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               session?.role === 'admin' ? 'admin' : 'teacher',
-              session?.name || (session?.role === 'admin' ? 'Super Admin' : 'Guru'),
+              session?.name || (session?.role === 'admin' ? 'Admin Sekolah' : 'Guru'),
               'Hapus Jadwal / Paket Ujian',
               'exam',
               `Paket "${target?.title || packageId}" beserta butir soalnya dihapus.`
@@ -2379,7 +2659,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           auditLogs: [
             makeAudit(
               'admin',
-              session?.name || 'Super Admin',
+              session?.name || 'Admin Sekolah',
               'Perbarui Pengaturan Database Spreadsheet',
               'system',
               `Sinkronisasi otomatis: ${config.enabled ? 'Aktif' : 'Nonaktif'} · Auto-Push: ${
@@ -2651,7 +2931,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
 
         if (mutationVersionRef.current === pushStartVersion) {
           hasUnpushedChangesRef.current = false;
-          writeUnpushedFlag(false);
+          writeUnpushedFlag(false, tenantKeys.unpushedKey);
         } else {
           // More local edits arrived while this push was in flight; queue follow-up push
           pendingPushRef.current = true;
@@ -2665,7 +2945,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         // Keep unpushed dirty flag true so background pull never overwrites unsaved local imports
         hasUnpushedChangesRef.current = true;
-        writeUnpushedFlag(true);
+        writeUnpushedFlag(true, tenantKeys.unpushedKey);
         const errMsg =
           err instanceof Error
             ? `Gagal menyimpan ke Spreadsheet: ${err.message}`
@@ -2819,7 +3099,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           { triggerAutoSync: false }
         );
         hasUnpushedChangesRef.current = false;
-        writeUnpushedFlag(false);
+        writeUnpushedFlag(false, tenantKeys.unpushedKey);
 
         const msg = `Database berhasil dimuat dari Spreadsheet (${normalized.students.length} siswa, ${normalized.packages.length} paket, ${normalized.questions.length} soal).`;
         setSyncRuntime({ status: 'synced', message: msg });
@@ -2847,12 +3127,13 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [callAppsScriptApi, commitDb, pushDatabaseToSpreadsheet, resolveEffectiveAppsScriptTarget]
+    [callAppsScriptApi, commitDb, pushDatabaseToSpreadsheet, resolveEffectiveAppsScriptTarget, tenantKeys.unpushedKey]
   );
 
   // Automatic Detection of Netlify / Server Environment Auto-Sync Config + Initial Pull/Push
   const startupPullDoneRef = useRef(false);
   useEffect(() => {
+    if (!isDefaultTenant) return;
     if (startupPullDoneRef.current) return;
     startupPullDoneRef.current = true;
 
@@ -3019,8 +3300,9 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     hasLockedStudentAttempt,
   ]);
 
-  // Automatic Zero-Sign-In Shared Device Connection via Public School Portal (`/school_portal/sman1kabun_live`)
+  // Automatic Zero-Sign-In Shared Device Connection via Public School Portal (default school only)
   useEffect(() => {
+    if (!isDefaultTenant) return;
     const unsubPortal = subscribeToPublicSchoolPortal(
       (portal) => {
         if (!portal) return;
@@ -3492,7 +3774,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         targetKey = getAttemptCompositeKey(target);
 
         if (mode === 'reset') {
-          clearBackedUpAttemptAnswers(target);
+          clearBackedUpAttemptAnswers(target, tenantKeys.answersBackupKey);
           return {
             ...prev,
             attempts: prev.attempts.filter(
@@ -3527,7 +3809,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           attempts: prev.attempts.map((a) => {
             if (a.id !== attemptId) return a;
             const norm = normalizeExamAttempt(a);
-            const backup = readBackedUpAttemptData(norm);
+            const backup = readBackedUpAttemptData(norm, tenantKeys.answersBackupKey);
             const unlocked: ExamAttempt = {
               ...norm,
               answers: mergeAttemptAnswers(norm.answers, backup.answers),
@@ -3547,7 +3829,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
               unlockedAt: nowIso,
               updatedAt: nowIso,
             };
-            backupAttemptAnswers(unlocked);
+            backupAttemptAnswers(unlocked, tenantKeys.answersBackupKey);
             return unlocked;
           }),
           auditLogs: [
@@ -3572,7 +3854,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (mode === 'reset') {
-        publishLiveExamEvent({
+        emitLiveEvent({
           kind: 'attempt_reset',
           deletedAttemptId: attemptId,
           deletedAttemptKey: targetKey || undefined,
@@ -3582,7 +3864,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           (a) => a.id === attemptId
         );
         if (unlockedAttempt) {
-          publishLiveExamEvent({
+          emitLiveEvent({
             kind: 'attempt_updated',
             attempt: unlockedAttempt,
           });
@@ -3609,7 +3891,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           : `${baseMsg} Tersimpan lokal dan akan segera disinkronkan ke server.`,
       };
     },
-    [commitDb, pushDatabaseToSpreadsheet, resolveEffectiveAppsScriptTarget, session]
+    [commitDb, emitLiveEvent, pushDatabaseToSpreadsheet, resolveEffectiveAppsScriptTarget, session, tenantKeys.answersBackupKey]
   );
 
   const addExtraTimeToAttempt = useCallback(
@@ -3671,7 +3953,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             ...prev,
             attempts: prev.attempts.map((a) => (a.id === existing.id ? refreshed : a)),
           }));
-          publishLiveExamEvent({
+          emitLiveEvent({
             kind: 'attempt_updated',
             attempt: refreshed,
           });
@@ -3717,7 +3999,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       };
 
       // Clear any orphaned backup from a previously reset attempt for this student + package
-      clearBackedUpAttemptAnswers(newAttempt);
+      clearBackedUpAttemptAnswers(newAttempt, tenantKeys.answersBackupKey);
 
       let resolvedAttempt: ExamAttempt = newAttempt;
       commitDb((prev) => {
@@ -3747,14 +4029,14 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'attempt_updated',
         attempt: resolvedAttempt,
       });
 
       return resolvedAttempt;
     },
-    [commitDb]
+    [commitDb, emitLiveEvent, tenantKeys.answersBackupKey]
   );
 
   const saveStudentAnswer = useCallback(
@@ -3772,12 +4054,12 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
             updatedAt: nowIso,
           };
           updatedAttempt = nextAttempt;
-          backupAttemptAnswers(nextAttempt);
+          backupAttemptAnswers(nextAttempt, tenantKeys.answersBackupKey);
           return nextAttempt;
         }),
       }));
       if (updatedAttempt) {
-        publishLiveExamEvent({
+        emitLiveEvent({
           kind: 'attempt_updated',
           attempt: updatedAttempt,
         });
@@ -3786,7 +4068,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         recordOfflineExamMutation();
       }
     },
-    [commitDb]
+    [commitDb, emitLiveEvent, tenantKeys.answersBackupKey]
   );
 
   const toggleFlagQuestion = useCallback(
@@ -3819,12 +4101,12 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         attempts: prev.attempts.map((a) => {
           if (a.id !== attemptId) return a;
           const next = { ...normalizeExamAttempt(a), currentQuestionIndex: index, updatedAt: nowIso };
-          backupAttemptAnswers(next);
+          backupAttemptAnswers(next, tenantKeys.answersBackupKey);
           return next;
         }),
       }));
     },
-    [commitDb]
+    [commitDb, tenantKeys.answersBackupKey]
   );
 
   const upgradeAttemptEssayGradesWithAI = useCallback(
@@ -4019,7 +4301,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       const updatedAttemptAfterViolation = dbRef.current.attempts.find(
         (a) => a.id === attemptId
       );
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'violation_recorded',
         violation: newViolation,
         attempt: updatedAttemptAfterViolation,
@@ -4107,7 +4389,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
       );
 
       const qs = latest.questions.filter((q) => q.packageId === target.packageId);
-      const targetBackup = readBackedUpAttemptData(target);
+      const targetBackup = readBackedUpAttemptData(target, tenantKeys.answersBackupKey);
       const safeTargetAnswers = mergeAttemptAnswers(target.answers, targetBackup.answers);
       const initialSummary = calculateExamScore(qs, safeTargetAnswers, pkg?.kkm ?? 75);
       const now = new Date().toISOString();
@@ -4143,7 +4425,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         const liveQs = prev.questions.filter(
           (q) => q.packageId === liveTarget.packageId
         );
-        const liveBackup = readBackedUpAttemptData(liveTarget);
+        const liveBackup = readBackedUpAttemptData(liveTarget, tenantKeys.answersBackupKey);
         const mergedFinalAnswers = mergeAttemptAnswers(liveTarget.answers, liveBackup.answers);
         const liveSummary = calculateExamScore(
           liveQs,
@@ -4164,7 +4446,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
           passed: liveSummary.passed,
           essayGrades: liveSummary.essayGrades,
         };
-        backupAttemptAnswers(finalCompleted);
+        backupAttemptAnswers(finalCompleted, tenantKeys.answersBackupKey);
         return {
           ...prev,
           attempts: prev.attempts.map((a) =>
@@ -4207,7 +4489,7 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      publishLiveExamEvent({
+      emitLiveEvent({
         kind: 'attempt_updated',
         attempt: finalCompleted,
       });
@@ -4216,9 +4498,11 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     },
     [
       commitDb,
+      emitLiveEvent,
       pushDatabaseToSpreadsheet,
       resolveEffectiveAppsScriptTarget,
       showTransitionLoader,
+      tenantKeys.answersBackupKey,
       upgradeAttemptEssayGradesWithAI,
     ]
   );
@@ -4227,6 +4511,8 @@ export function CBTProvider({ children }: { children: React.ReactNode }) {
     <CBTContext.Provider
       value={{
         db,
+        schoolInfo: school,
+        isProActive,
         session,
         transitionOverlay,
         loginAdmin,

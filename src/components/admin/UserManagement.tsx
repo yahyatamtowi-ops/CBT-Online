@@ -5,6 +5,7 @@ import {
   Download,
   Edit3,
   KeyRound,
+  Lock,
   Plus,
   Search,
   Trash2,
@@ -21,9 +22,15 @@ import {
   parseTeachersCSV,
 } from '../../utils/cbtLogic';
 import {
+  REGULAR_LIMITS,
+  checkClassAdditionAllowed,
+  checkTeacherAdditionAllowed,
+} from '../../utils/proEntitlements';
+import {
   downloadXlsxFromCsv,
   readTabularImportFile,
 } from '../../utils/spreadsheetImport';
+import { ProFeatureBanner } from '../ProFeatureGate';
 
 function downloadTextFile(filename: string, content: string, mime = 'text/csv;charset=utf-8;') {
   const blob = new Blob([content], { type: mime });
@@ -35,9 +42,14 @@ function downloadTextFile(filename: string, content: string, mime = 'text/csv;ch
   URL.revokeObjectURL(url);
 }
 
-export function UserManagement() {
+export function UserManagement({
+  onOpenModePro,
+}: {
+  onOpenModePro?: () => void;
+} = {}) {
   const {
     db,
+    isProActive,
     upsertTeacher,
     importTeachersBatch,
     toggleTeacherActive,
@@ -235,6 +247,17 @@ export function UserManagement() {
       setFeedback({ type: 'err', text: 'Username, Nama Guru, dan Password wajib diisi.' });
       return;
     }
+    if (!editingTeacherId) {
+      const check = checkTeacherAdditionAllowed({
+        isPro: isProActive,
+        currentCount: db.teachers.length,
+        addingCount: 1,
+      });
+      if (!check.allowed) {
+        setFeedback({ type: 'err', text: check.reason || 'Batas akun guru Mode Reguler tercapai.' });
+        return;
+      }
+    }
     const subjectsList = tSubjects
       .split(',')
       .map((s) => s.trim())
@@ -312,7 +335,7 @@ export function UserManagement() {
       password: targetPassword,
     });
     if (!res.ok) {
-      setFeedback({ type: 'err', text: res.error || 'Gagal memperbarui akun Super Admin.' });
+      setFeedback({ type: 'err', text: res.error || 'Gagal memperbarui akun Admin Sekolah.' });
       return;
     }
     setAdminCurrentPass('');
@@ -320,7 +343,7 @@ export function UserManagement() {
     setAdminConfirmPass('');
     setFeedback({
       type: 'ok',
-      text: 'Akun Super Admin berhasil diperbarui. Gunakan kredensial baru pada sesi login berikutnya.',
+      text: 'Akun Admin Sekolah berhasil diperbarui. Gunakan kredensial baru pada sesi login berikutnya.',
     });
   };
 
@@ -472,7 +495,7 @@ export function UserManagement() {
             Pengguna, Kelas & Akun Admin
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            Kelola siswa, guru, daftar kelas, dan akun Super Admin.
+            Kelola siswa, guru, daftar kelas, dan akun Admin Sekolah.
           </p>
         </div>
 
@@ -556,6 +579,16 @@ export function UserManagement() {
       {/* STUDENTS TAB */}
       {subTab === 'students' && (
         <div className="space-y-4 sm:space-y-6">
+          {!isProActive && (
+            <ProFeatureBanner
+              compact
+              testId="students-pro-limit-banner"
+              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxStudents} Siswa / Setara ${REGULAR_LIMITS.maxClasses} Kelas (${db.students.length}/${REGULAR_LIMITS.maxStudents})`}
+              description={`Pada Mode Reguler, manajemen pengguna dibatasi maksimal ${REGULAR_LIMITS.maxStudents} siswa (setara ${REGULAR_LIMITS.maxClasses} kelas) dan Import Massal CSV/XLSX terkunci. Aktifkan Mode Pro untuk kuota hingga 5.000 siswa.`}
+              onUpgradeClick={onOpenModePro}
+            />
+          )}
+
           <form
             onSubmit={handleSaveStudent}
             className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 sm:p-5 space-y-3.5 sm:space-y-4"
@@ -583,11 +616,28 @@ export function UserManagement() {
                 <button
                   type="button"
                   data-testid="open-student-import-btn"
-                  onClick={() => setShowStudentCsvModal((v) => !v)}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 whitespace-nowrap"
+                  onClick={() => {
+                    if (!isProActive) {
+                      setFeedback({
+                        type: 'err',
+                        text: 'Import massal siswa (CSV/XLSX) khusus Mode Pro. Aktifkan Mode Pro untuk mengimpor ratusan hingga ribuan siswa sekaligus.',
+                      });
+                      return;
+                    }
+                    setShowStudentCsvModal((v) => !v);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold whitespace-nowrap ${
+                    isProActive
+                      ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100'
+                      : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  }`}
                 >
-                  <Upload className="h-3.5 w-3.5 shrink-0" />
-                  <span>Import CSV/XLSX</span>
+                  {isProActive ? (
+                    <Upload className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{isProActive ? 'Import CSV/XLSX' : 'Import CSV/XLSX (Pro)'}</span>
                 </button>
               </div>
             </div>
@@ -648,13 +698,36 @@ export function UserManagement() {
                 )}
               </div>
               <div className="flex items-end gap-2">
-                <button
-                  type="submit"
-                  className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap"
-                >
-                  <UserPlus className="h-3.5 w-3.5" />
-                  <span>{editingStudentId ? 'Simpan Perubahan' : 'Tambah Siswa'}</span>
-                </button>
+                {(() => {
+                  const studentLimitLocked =
+                    !isProActive &&
+                    !editingStudentId &&
+                    db.students.length >= REGULAR_LIMITS.maxStudents;
+                  return (
+                    <button
+                      type="submit"
+                      data-testid="submit-student-btn"
+                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap ${
+                        studentLimitLocked
+                          ? 'border border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                          : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                      }`}
+                    >
+                      {studentLimitLocked ? (
+                        <Lock className="h-3.5 w-3.5" />
+                      ) : (
+                        <UserPlus className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {editingStudentId
+                          ? 'Simpan Perubahan'
+                          : studentLimitLocked
+                            ? 'Kuota 72 Siswa Penuh (Pro)'
+                            : 'Tambah Siswa'}
+                      </span>
+                    </button>
+                  );
+                })()}
                 {editingStudentId && (
                   <button
                     type="button"
@@ -983,6 +1056,16 @@ export function UserManagement() {
       {/* TEACHERS TAB */}
       {subTab === 'teachers' && (
         <div className="space-y-6">
+          {!isProActive && (
+            <ProFeatureBanner
+              compact
+              testId="teachers-pro-limit-banner"
+              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxTeachers} Guru (${db.teachers.length}/${REGULAR_LIMITS.maxTeachers})`}
+              description={`Pada Mode Reguler, sekolah hanya dapat mendaftarkan maksimal ${REGULAR_LIMITS.maxTeachers} akun guru (dan masing-masing guru maks. ${REGULAR_LIMITS.maxSchedulesPerTeacher} jadwal). Aktifkan Mode Pro untuk guru tanpa batas & Import Massal CSV/XLSX.`}
+              onUpgradeClick={onOpenModePro}
+            />
+          )}
+
           <form
             onSubmit={handleSaveTeacher}
             className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
@@ -1006,11 +1089,28 @@ export function UserManagement() {
                 <button
                   type="button"
                   data-testid="open-teacher-import-btn"
-                  onClick={() => setShowTeacherCsvModal((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 px-3 py-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 whitespace-nowrap"
+                  onClick={() => {
+                    if (!isProActive) {
+                      setFeedback({
+                        type: 'err',
+                        text: 'Import massal guru (CSV/XLSX) khusus Mode Pro. Aktifkan Mode Pro terlebih dahulu.',
+                      });
+                      return;
+                    }
+                    setShowTeacherCsvModal((v) => !v);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                    isProActive
+                      ? 'border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100'
+                      : 'border-amber-200 dark:border-amber-900/60 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+                  }`}
                 >
-                  <Upload className="h-3.5 w-3.5" />
-                  <span>Import Massal CSV/XLSX</span>
+                  {isProActive ? (
+                    <Upload className="h-3.5 w-3.5" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isProActive ? 'Import Massal CSV/XLSX' : 'Import CSV/XLSX (Pro)'}</span>
                 </button>
               </div>
             </div>
@@ -1119,12 +1219,32 @@ export function UserManagement() {
             </div>
 
             <div className="flex items-center gap-2">
-              <button
-                type="submit"
-                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-              >
-                {editingTeacherId ? 'Simpan Perubahan Guru' : 'Simpan Akun Guru'}
-              </button>
+              {(() => {
+                const teacherLimitLocked =
+                  !isProActive &&
+                  !editingTeacherId &&
+                  db.teachers.length >= REGULAR_LIMITS.maxTeachers;
+                return (
+                  <button
+                    type="submit"
+                    data-testid="submit-teacher-btn"
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold ${
+                      teacherLimitLocked
+                        ? 'border border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                        : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                    }`}
+                  >
+                    {teacherLimitLocked && <Lock className="h-3.5 w-3.5" />}
+                    <span>
+                      {editingTeacherId
+                        ? 'Simpan Perubahan Guru'
+                        : teacherLimitLocked
+                          ? `Batas ${REGULAR_LIMITS.maxTeachers} Guru Tercapai (Mode Pro)`
+                          : 'Simpan Akun Guru'}
+                    </span>
+                  </button>
+                );
+              })()}
               {editingTeacherId && (
                 <button
                   type="button"
@@ -1418,7 +1538,17 @@ export function UserManagement() {
 
       {/* CLASSES TAB */}
       {subTab === 'classes' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <div className="space-y-4">
+          {!isProActive && (
+            <ProFeatureBanner
+              compact
+              testId="classes-pro-limit-banner"
+              title={`Mode Reguler: Maks. ${REGULAR_LIMITS.maxClasses} Kelas / Setara ${REGULAR_LIMITS.maxStudents} Siswa (${db.classes.length}/${REGULAR_LIMITS.maxClasses} Kelas)`}
+              description={`Pada Mode Reguler, jumlah kelas dibatasi maksimal ${REGULAR_LIMITS.maxClasses} kelas (setara ${REGULAR_LIMITS.maxStudents} siswa). Aktifkan Mode Pro untuk menambah kelas tanpa batas.`}
+              onUpgradeClick={onOpenModePro}
+            />
+          )}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleAddClass}
             className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3.5 self-start"
@@ -1467,18 +1597,38 @@ export function UserManagement() {
                 )}
               </div>
             )}
-            <button
-              type="submit"
-              data-testid="submit-bulk-classes-btn"
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>
-                {bulkClassPreview.toAdd.length > 1
-                  ? `Tambahkan ${bulkClassPreview.toAdd.length} Kelas`
-                  : 'Tambahkan Kelas'}
-              </span>
-            </button>
+            {(() => {
+              const classLimitCheck = checkClassAdditionAllowed({
+                isPro: isProActive,
+                currentCount: db.classes.length,
+                addingCount: Math.max(1, bulkClassPreview.toAdd.length),
+              });
+              const lockedClassBtn = !classLimitCheck.allowed;
+              return (
+                <button
+                  type="submit"
+                  data-testid="submit-bulk-classes-btn"
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold ${
+                    lockedClassBtn
+                      ? 'border border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
+                      : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                  }`}
+                >
+                  {lockedClassBtn ? (
+                    <Lock className="h-3.5 w-3.5" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {lockedClassBtn
+                      ? `Batas ${REGULAR_LIMITS.maxClasses} Kelas Tercapai (Mode Pro)`
+                      : bulkClassPreview.toAdd.length > 1
+                        ? `Tambahkan ${bulkClassPreview.toAdd.length} Kelas`
+                        : 'Tambahkan Kelas'}
+                  </span>
+                </button>
+              );
+            })()}
           </form>
 
           <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
@@ -1582,6 +1732,7 @@ export function UserManagement() {
               )}
             </div>
           </div>
+          </div>
         </div>
       )}
 
@@ -1595,10 +1746,10 @@ export function UserManagement() {
             <KeyRound className="h-5 w-5 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
             <div>
               <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                Edit Akun Super Admin
+                Edit Akun Admin Sekolah
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Perbarui nama tampilan, username, atau password akses administrator pusat.
+                Perbarui nama tampilan, username, atau password akses Admin Sekolah Anda.
               </p>
             </div>
           </div>
@@ -1606,7 +1757,7 @@ export function UserManagement() {
           <div className="space-y-4">
             <div>
               <label htmlFor="adm-display" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Nama Tampilan Administrator
+                Nama Tampilan Admin Sekolah
               </label>
               <input
                 id="adm-display"
@@ -1619,7 +1770,7 @@ export function UserManagement() {
 
             <div>
               <label htmlFor="adm-username" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Username Super Admin
+                Username Admin Sekolah
               </label>
               <input
                 id="adm-username"
@@ -1680,7 +1831,7 @@ export function UserManagement() {
             type="submit"
             className="rounded-lg bg-indigo-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-indigo-700"
           >
-            Simpan Perubahan Akun Super Admin
+            Simpan Perubahan Akun Admin Sekolah
           </button>
         </form>
       )}

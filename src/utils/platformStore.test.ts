@@ -1,0 +1,401 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  hashPasswordScrypt,
+  PlatformRegistryStore,
+  verifyPasswordScrypt,
+} from './platformStore';
+import { DEFAULT_SCHOOL_ID } from './multiSchool';
+
+describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
+  it('hashes and verifies passwords with scrypt securely', () => {
+    const hash = hashPasswordScrypt('RahasiaSekolah123!');
+    assert.ok(hash.startsWith('scrypt$'));
+    assert.equal(verifyPasswordScrypt('RahasiaSekolah123!', hash), true);
+    assert.equal(verifyPasswordScrypt('Salah123!', hash), false);
+  });
+
+  it('pre-seeds SMA Negeri 1 Kabun as approved default school with working Admin Sekolah login', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const pub = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.ok(pub);
+    assert.equal(pub.status, 'approved');
+    assert.equal(pub.npsn, '10402920');
+    assert.equal('adminPasswordHash' in pub, false);
+
+    const login = store.loginSchoolAdmin({
+      schoolIdentifier: '10402920',
+      username: 'smansakabun',
+      password: 'Smansakabun123!',
+    });
+    assert.equal(login.ok, true);
+    if (login.ok) {
+      assert.equal(login.session.role, 'school_admin');
+      assert.equal(login.school.id, DEFAULT_SCHOOL_ID);
+      assert.ok(store.verifyBearerToken(`Bearer ${login.session.token}`));
+      store.revokeBearerToken(`Bearer ${login.session.token}`);
+      assert.equal(store.verifyBearerToken(`Bearer ${login.session.token}`), null);
+    }
+  });
+
+  it('supports one-time Super Admin first-run claim and blocks duplicate bootstrap attempts', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    assert.equal(store.getPublicStatus().superAdminConfigured, false);
+
+    const claim = store.bootstrapSuperAdmin({
+      username: 'masterpusat',
+      password: 'MasterPassword123!',
+      displayName: 'Master Pusat',
+    });
+    assert.equal(claim.ok, true);
+    assert.equal(store.getPublicStatus().superAdminConfigured, true);
+
+    const secondClaim = store.bootstrapSuperAdmin({
+      username: 'attacker',
+      password: 'AttackerPassword123!',
+    });
+    assert.equal(secondClaim.ok, false);
+    if (!secondClaim.ok) assert.equal(secondClaim.status, 409);
+
+    const badLogin = store.loginSuperAdmin({
+      username: 'masterpusat',
+      password: 'WrongPassword!',
+    });
+    assert.equal(badLogin.ok, false);
+
+    const goodLogin = store.loginSuperAdmin({
+      username: 'masterpusat',
+      password: 'MasterPassword123!',
+    });
+    assert.equal(goodLogin.ok, true);
+  });
+
+  it('requires Super Admin confirmation before newly registered School Admin can log in', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => ({
+        username: 'superadmin',
+        password: 'EnvSuperPassword123!',
+        displayName: 'Super Admin Env',
+      }),
+    });
+
+    const reg = store.registerSchool({
+      schoolName: 'SMA Negeri 2 Harapan',
+      npsn: '20209988',
+      level: 'SMA / MA',
+      city: 'Pekanbaru',
+      province: 'Riau',
+      principalName: 'Ibu Ratna',
+      contactEmail: 'admin@sman2harapan.sch.id',
+      contactPhone: '081234567890',
+      adminUsername: 'adminsmanda',
+      adminPassword: 'Password123!',
+    });
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+
+    assert.equal(reg.school.status, 'pending');
+    assert.equal(reg.school.slug, 'sma-negeri-2-harapan');
+
+    // Login MUST be blocked while pending
+    const blockedLogin = store.loginSchoolAdmin({
+      schoolIdentifier: '20209988',
+      username: 'adminsmanda',
+      password: 'Password123!',
+    });
+    assert.equal(blockedLogin.ok, false);
+    if (!blockedLogin.ok) {
+      assert.equal(blockedLogin.status, 403);
+      assert.match(blockedLogin.error, /Menunggu Konfirmasi/i);
+    }
+
+    // Super Admin approves the school
+    const approved = store.updateSchoolStatus(reg.school.id, 'approved', 'Super Admin Env', {
+      maxStudents: 1200,
+    });
+    assert.equal(approved.ok, true);
+    if (approved.ok) {
+      assert.equal(approved.school.status, 'approved');
+      assert.equal(approved.school.maxStudents, 1200);
+    }
+
+    // Now School Admin login succeeds
+    const okLogin = store.loginSchoolAdmin({
+      schoolIdentifier: '20209988',
+      username: 'adminsmanda',
+      password: 'Password123!',
+    });
+    assert.equal(okLogin.ok, true);
+
+    // Suspending immediately blocks login again
+    store.updateSchoolStatus(reg.school.id, 'suspended', 'Super Admin Env');
+    const suspendedLogin = store.loginSchoolAdmin({
+      schoolIdentifier: '20209988',
+      username: 'adminsmanda',
+      password: 'Password123!',
+    });
+    assert.equal(suspendedLogin.ok, false);
+
+    // Non-default school can be deleted, default school cannot
+    const delNew = store.deleteSchool(reg.school.id, 'Super Admin Env');
+    assert.equal(delNew.ok, true);
+    const delDef = store.deleteSchool(DEFAULT_SCHOOL_ID, 'Super Admin Env');
+    assert.equal(delDef.ok, false);
+  });
+
+  it('allows Super Admin to edit school NPSN while enforcing format and uniqueness', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const reg = store.registerSchool({
+      schoolName: 'SMA Negeri 3 Bina Bangsa',
+      npsn: '30301122',
+      level: 'SMA / MA',
+      city: 'Dumai',
+      province: 'Riau',
+      principalName: 'Pak Hendra',
+      contactEmail: 'admin@sman3bb.sch.id',
+      contactPhone: '081234567899',
+      adminUsername: 'adminsmantiga',
+      adminPassword: 'Password123!',
+    });
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+
+    // Duplicate NPSN with default school (10402920) must be rejected with 409
+    const dup = store.updateSchoolDetails(
+      reg.school.id,
+      { npsn: '10402920' },
+      'Super Admin'
+    );
+    assert.equal(dup.ok, false);
+    if (!dup.ok) assert.equal(dup.status, 409);
+
+    // Invalid NPSN must be rejected with 400
+    const bad = store.updateSchoolDetails(reg.school.id, { npsn: '12AB' }, 'Super Admin');
+    assert.equal(bad.ok, false);
+    if (!bad.ok) assert.equal(bad.status, 400);
+
+    // Valid unique NPSN succeeds
+    const okUpdate = store.updateSchoolDetails(
+      reg.school.id,
+      { npsn: '30309999', maxStudents: 1500 },
+      'Super Admin'
+    );
+    assert.equal(okUpdate.ok, true);
+    if (okUpdate.ok) {
+      assert.equal(okUpdate.school.npsn, '30309999');
+      assert.equal(okUpdate.school.maxStudents, 1500);
+    }
+  });
+
+  it('handles Mode Pro submission, Super Admin approval/rejection, and safe backup export', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const pngBase64 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 1),
+    ]).toString('base64');
+    const submit = store.submitProUpgradeRequest(
+      DEFAULT_SCHOOL_ID,
+      {
+        planId: 'pro_semester',
+        paymentMethod: 'Transfer Bank',
+        senderName: 'Bendahara SMAN 1 Kabun',
+        transferNote: 'REF-001',
+        proof: {
+          fileName: 'transfer.png',
+          mimeType: 'image/png',
+          dataUrl: `data:image/png;base64,${pngBase64}`,
+        },
+      },
+      'Admin SMAN 1 Kabun'
+    );
+    assert.equal(submit.ok, true);
+    if (!submit.ok) return;
+
+    assert.equal(submit.request.status, 'pending');
+    assert.equal(submit.school.proStatus, 'pending');
+
+    const overviewBefore = store.getSuperAdminOverview();
+    assert.equal(overviewBefore.stats.pendingProRequests, 1);
+
+    const approve = store.reviewProUpgradeRequest(
+      submit.request.id,
+      { status: 'approved' },
+      'Super Admin Pusat'
+    );
+    assert.equal(approve.ok, true);
+    if (approve.ok) {
+      assert.equal(approve.request.status, 'approved');
+      assert.equal(approve.school?.proStatus, 'active');
+      assert.ok(approve.school?.proExpiresAt);
+      assert.ok((approve.school?.maxStudents || 0) >= 3500);
+    }
+
+    const backupRaw = store.exportRegistryBackup();
+    const parsed = JSON.parse(backupRaw);
+    assert.ok(Array.isArray(parsed.schools));
+    assert.ok(Array.isArray(parsed.proRequests));
+    assert.equal('adminPasswordHash' in parsed.schools[0], false);
+    assert.equal('dataUrl' in parsed.proRequests[0].proof, false);
+  });
+
+  it('persists Bank, QRIS (with image validation), DANA payment channels and platform Theme/Font settings', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    // Reject invalid QRIS data URL
+    const badQris = store.updateSettings(
+      { proPaymentQrisImageUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+      'Super Admin'
+    );
+    assert.equal(badQris.ok, false);
+
+    const validQrisPng =
+      'data:image/png;base64,' + Buffer.alloc(96, 3).toString('base64');
+
+    const okUpdate = store.updateSettings(
+      {
+        proPaymentBankEnabled: true,
+        proPaymentBankName: 'Bank Mandiri',
+        proPaymentAccountNumber: '1080012345678',
+        proPaymentAccountHolder: 'PT CerdasExam Nusantara',
+        proPaymentQrisEnabled: true,
+        proPaymentQrisMerchantName: 'CerdasExam Official QRIS',
+        proPaymentQrisNmid: 'ID1020304050607',
+        proPaymentQrisImageUrl: validQrisPng,
+        proPaymentQrisNote: 'Scan via mobile banking atau e-wallet',
+        proPaymentDanaEnabled: true,
+        proPaymentDanaNumber: '0813-7777-8888',
+        proPaymentDanaHolder: 'Bendahara Pusat CerdasExam',
+        platformThemeMode: 'dark',
+        platformThemeAccent: 'emerald',
+        platformFontFamily: 'outfit',
+      },
+      'Super Admin'
+    );
+    assert.equal(okUpdate.ok, true);
+    if (!okUpdate.ok) return;
+
+    assert.equal(okUpdate.settings.proPaymentBankName, 'Bank Mandiri');
+    assert.equal(okUpdate.settings.proPaymentQrisMerchantName, 'CerdasExam Official QRIS');
+    assert.equal(okUpdate.settings.proPaymentQrisImageUrl, validQrisPng);
+    assert.equal(okUpdate.settings.proPaymentDanaNumber, '0813-7777-8888');
+    assert.equal(okUpdate.settings.platformThemeMode, 'dark');
+    assert.equal(okUpdate.settings.platformThemeAccent, 'emerald');
+    assert.equal(okUpdate.settings.platformFontFamily, 'outfit');
+
+    const proOverview = store.getSchoolProOverview(DEFAULT_SCHOOL_ID);
+    assert.equal(proOverview.ok, true);
+    if (!proOverview.ok) return;
+    assert.equal(proOverview.payload.paymentInfo.bankName, 'Bank Mandiri');
+    assert.equal(proOverview.payload.paymentInfo.qrisEnabled, true);
+    assert.equal(proOverview.payload.paymentInfo.qrisImageUrl, validQrisPng);
+    assert.equal(proOverview.payload.paymentInfo.danaEnabled, true);
+    assert.equal(proOverview.payload.paymentInfo.danaNumber, '0813-7777-8888');
+  });
+
+  it('starts default school in Mode Reguler (72 students), applies Super Admin Pro prices, and auto-reverts expired Mode Pro', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const defaultSchool = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.ok(defaultSchool);
+    assert.equal(defaultSchool.proStatus, 'free');
+    assert.equal(defaultSchool.maxStudents, 72);
+
+    // Update Pro pricing from Super Admin
+    const priceRes = store.updateSettings(
+      {
+        proPriceMonthlyIdr: 249000,
+        proPriceSemesterIdr: 999000,
+        proPriceAnnualIdr: 1699000,
+      },
+      'Super Admin Pusat'
+    );
+    assert.equal(priceRes.ok, true);
+    if (!priceRes.ok) return;
+    assert.equal(priceRes.settings.proPriceMonthlyIdr, 249000);
+    assert.equal(priceRes.settings.proPriceSemesterIdr, 999000);
+    assert.equal(priceRes.settings.proPriceAnnualIdr, 1699000);
+
+    const proOverview = store.getSchoolProOverview(DEFAULT_SCHOOL_ID);
+    assert.equal(proOverview.ok, true);
+    if (!proOverview.ok) return;
+    assert.equal(
+      proOverview.payload.plans.find((p) => p.id === 'pro_monthly')?.priceIdr,
+      249000
+    );
+    assert.equal(
+      proOverview.payload.plans.find((p) => p.id === 'pro_semester')?.priceIdr,
+      999000
+    );
+    assert.equal(
+      proOverview.payload.plans.find((p) => p.id === 'pro_annual')?.priceIdr,
+      1699000
+    );
+
+    // Submit & approve Pro request uses updated price
+    const pngBase64 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 2),
+    ]).toString('base64');
+    const submit = store.submitProUpgradeRequest(
+      DEFAULT_SCHOOL_ID,
+      {
+        planId: 'pro_monthly',
+        paymentMethod: 'QRIS',
+        senderName: 'Operator SMAN 1 Kabun',
+        proof: {
+          fileName: 'qris.png',
+          mimeType: 'image/png',
+          dataUrl: `data:image/png;base64,${pngBase64}`,
+        },
+      },
+      'Admin SMAN 1 Kabun'
+    );
+    assert.equal(submit.ok, true);
+    if (!submit.ok) return;
+    assert.equal(submit.request.amountIdr, 249000);
+
+    const approve = store.reviewProUpgradeRequest(
+      submit.request.id,
+      { status: 'approved' },
+      'Super Admin Pusat'
+    );
+    assert.equal(approve.ok, true);
+    if (!approve.ok || !approve.school?.proExpiresAt) return;
+    assert.equal(approve.school.proStatus, 'active');
+    assert.equal(approve.school.maxStudents, 2000);
+
+    // Simulate time passing beyond proExpiresAt -> automatic reversion to Mode Reguler
+    const afterExpiry = Date.parse(approve.school.proExpiresAt) + 60_000;
+    const reverted = store.reconcileExpiredProSubscriptions(afterExpiry);
+    assert.equal(reverted, true);
+
+    const afterSchool = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.ok(afterSchool);
+    assert.equal(afterSchool.proStatus, 'free');
+    assert.equal(afterSchool.maxStudents, 72);
+    assert.equal(afterSchool.proExpiresAt, undefined);
+  });
+});

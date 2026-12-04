@@ -1,4 +1,5 @@
 import type { CBTDatabase } from '../types/cbt';
+import type { PublicSchoolInfo } from '../types/platform';
 import { DEFAULT_SCHOOL_SNAPSHOT } from './defaultSchoolSnapshot';
 
 export const DEFAULT_SCHOOL_LOGO = '/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png';
@@ -13,11 +14,12 @@ export function createInitialSeedDatabase(): CBTDatabase {
     adminAccount: {
       username: 'smansakabun',
       password: 'Smansakabun123!',
-      displayName: 'Super Admin SMA Negeri 1 Kabun',
+      displayName: 'Admin Sekolah SMA Negeri 1 Kabun',
     },
     theme: {
       mode: 'light',
       accent: 'indigo',
+      font: 'plus-jakarta',
     },
     school: {
       schoolName: 'SMA Negeri 1 Kabun',
@@ -25,16 +27,16 @@ export function createInitialSeedDatabase(): CBTDatabase {
       logoUrl: DEFAULT_SCHOOL_LOGO,
       announcementTitle: 'Informasi Pelaksanaan Ujian Berbasis Komputer (CBT)',
       announcementText:
-        'Selamat datang di portal ujian resmi SMA Negeri 1 Kabun. Pastikan kamera perangkat aktif, gunakan browser terbaru, dan kerjakan ujian dengan jujur serta tertib.',
+        'Selamat datang di portal ujian resmi SMA Negeri 1 Kabun. Gunakan browser terbaru dan kerjakan ujian dengan jujur serta tertib.',
       announcementActive: true,
     },
     security: {
       requireFullscreen: true,
       detectTabSwitchAndSplitScreen: true,
       blockRightClickAndCopyPaste: true,
-      enableDynamicWatermark: true,
-      requireCameraMonitoring: true,
-      showScoreAndExplanationAuto: true,
+      enableDynamicWatermark: false,
+      requireCameraMonitoring: false,
+      showScoreAndExplanationAuto: false,
       detectNotificationBarAndScreenshot: true,
       maxViolationTolerance: 3,
     },
@@ -48,7 +50,7 @@ export function createInitialSeedDatabase(): CBTDatabase {
       emergencyForceFinishedAt: null,
     },
     proctorConfig: {
-      enabled: true,
+      enabled: false,
       allowTeacherAccountsAsProctor: true,
       teacherAssignments: {},
     },
@@ -69,6 +71,43 @@ export function createInitialSeedDatabase(): CBTDatabase {
     students: cloneDefaultData(DEFAULT_SCHOOL_SNAPSHOT.students),
     packages: cloneDefaultData(DEFAULT_SCHOOL_SNAPSHOT.packages),
     questions: cloneDefaultData(DEFAULT_SCHOOL_SNAPSHOT.questions),
+    attempts: [],
+    violations: [],
+    toiletRequests: [],
+    auditLogs: [],
+  };
+}
+
+/**
+ * Creates a clean, isolated CBTDatabase for a newly approved tenant school
+ * so it starts with its own registered school identity and empty academic tables.
+ */
+export function createBlankSchoolDatabase(
+  school: PublicSchoolInfo,
+  admin?: { username: string; displayName: string }
+): CBTDatabase {
+  const base = createInitialSeedDatabase();
+  return {
+    ...base,
+    adminAccount: {
+      username: admin?.username || school.slug,
+      password: '',
+      displayName: admin?.displayName || `Admin Sekolah ${school.schoolName}`,
+    },
+    school: {
+      schoolName: school.schoolName,
+      academicYear: school.academicYear || '2026/2027 — Semester Ganjil',
+      logoUrl: school.logoUrl || '',
+      announcementTitle: 'Informasi Pelaksanaan Ujian Berbasis Komputer (CBT)',
+      announcementText: `Selamat datang di portal ujian resmi ${school.schoolName}. Pastikan kamera perangkat aktif, gunakan browser terbaru, dan kerjakan ujian dengan jujur serta tertib.`,
+      announcementActive: true,
+    },
+    classes: [],
+    teachers: [],
+    proctors: [],
+    students: [],
+    packages: [],
+    questions: [],
     attempts: [],
     violations: [],
     toiletRequests: [],
