@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
 import type { ExamAttempt, ExamPackage, StudentRecord } from '../../types/cbt';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { SchoolLogo } from '../LandingPortal';
 
 interface CheckItem {
@@ -240,6 +241,7 @@ export function PreFlightCheck({
             data-testid="preflight-header-actions"
             className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
           >
+            <FullscreenToggleButton variant="header" />
             {onBackToDashboard && (
               <button
                 type="button"

@@ -1,15 +1,409 @@
 /**
- * Synthesizes an unmistakable Web Audio warning chime + Indonesian female voice reprimand
- * whenever a student triggers an anti-cheat security violation.
+ * Unified Web Audio + Indonesian Female Voice (Web Speech API) alert engine.
+ * Engineered to sound consistently like a clear Bahasa Indonesia female voice
+ * across PC/Laptop (Chrome, Edge, Safari) AND HP/Tablet (Android Chrome, iOS Safari).
+ */
+
+const FEMALE_VOICE_EXACT_HINTS = [
+  'damayanti', // iOS / macOS Bahasa Indonesia female
+  'gadis', // Microsoft Edge / Windows Bahasa Indonesia female (id-ID-GadisNeural)
+  'google bahasa indonesia', // Chrome / Android Google TTS Bahasa Indonesia female
+  'id-id-x-idc', // Android Google TTS Indonesian female network/local voice
+  'id-id-x-ide', // Android Google TTS Indonesian female variant
+  'id-id-x-dfz', // Android Google TTS Indonesian female variant
+  'siti',
+  'indah',
+  'putri',
+  'ayu',
+  'sari',
+  'female',
+  'perempuan',
+  'wanita',
+];
+
+const GENERAL_FEMALE_FALLBACK_HINTS = [
+  'samantha',
+  'zira',
+  'jenny',
+  'aria',
+  'sara',
+  'amelie',
+  'karen',
+  'moira',
+  'tessa',
+];
+
+const MALE_VOICE_HINTS = [
+  'ardi', // Microsoft Indonesian male (id-ID-ArdiNeural)
+  'andika',
+  'id-id-x-idd', // Android Google TTS Indonesian male variant
+  'id-id-x-idf', // Android Google TTS Indonesian male variant
+  'male',
+  'pria',
+  'laki',
+  'david',
+  'mark',
+  'daniel',
+  'alex',
+];
+
+export interface VoiceDescriptor {
+  name: string;
+  lang: string;
+  localService?: boolean;
+  default?: boolean;
+}
+
+/**
+ * Pure, deterministic Indonesian female voice picker.
+ * Ranks native Indonesian female voices highest so PC/Laptop and HP/Tablet use
+ * consistent Bahasa Indonesia female pronunciation whenever available.
+ */
+export function selectIndonesianFemaleVoice<T extends VoiceDescriptor>(
+  voices: readonly T[]
+): T | null {
+  if (!voices || voices.length === 0) return null;
+
+  const isIndo = (v: VoiceDescriptor) => {
+    const lang = (v.lang || '').toLowerCase().replace('_', '-');
+    const name = (v.name || '').toLowerCase();
+    return (
+      lang === 'id' ||
+      lang.startsWith('id-') ||
+      name.includes('indonesia') ||
+      name.includes('bahasa indonesia')
+    );
+  };
+
+  const isLikelyMale = (v: VoiceDescriptor) => {
+    const n = (v.name || '').toLowerCase();
+    return MALE_VOICE_HINTS.some((hint) => n.includes(hint));
+  };
+
+  const isExplicitFemale = (v: VoiceDescriptor) => {
+    const n = (v.name || '').toLowerCase();
+    return FEMALE_VOICE_EXACT_HINTS.some((hint) => n.includes(hint));
+  };
+
+  const indoVoices = voices.filter(isIndo);
+  if (indoVoices.length > 0) {
+    // 1. Explicit Indonesian female voice (Damayanti, Gadis, Google Bahasa Indonesia, id-id-x-idc/ide)
+    const exactFemale = indoVoices.find(
+      (v) => isExplicitFemale(v) && !isLikelyMale(v)
+    );
+    if (exactFemale) return exactFemale;
+
+    // 2. Any Indonesian voice that is NOT flagged as male (Android default id-ID voice is female)
+    const nonMaleIndo = indoVoices.find((v) => !isLikelyMale(v));
+    if (nonMaleIndo) return nonMaleIndo;
+
+    // 3. Fallback to first Indonesian voice
+    return indoVoices[0];
+  }
+
+  // 4. Close phonetic neighbor: Malay (ms-MY) female voice
+  const malayFemale = voices.find((v) => {
+    const lang = (v.lang || '').toLowerCase().replace('_', '-');
+    return (lang === 'ms' || lang.startsWith('ms-')) && !isLikelyMale(v);
+  });
+  if (malayFemale) return malayFemale;
+
+  // 5. Any clear female voice as last resort
+  const anyFemale = voices.find((v) => {
+    const n = (v.name || '').toLowerCase();
+    return (
+      (FEMALE_VOICE_EXACT_HINTS.some((h) => n.includes(h)) ||
+        GENERAL_FEMALE_FALLBACK_HINTS.some((h) => n.includes(h))) &&
+      !isLikelyMale(v)
+    );
+  });
+  return anyFemale || null;
+}
+
+// ---------------------------------------------------------------------------
+// Singleton AudioContext & Mobile/Desktop Speech Synthesis Unlock Engine
+// ---------------------------------------------------------------------------
+let sharedAudioCtx: AudioContext | null = null;
+let cachedVoices: SpeechSynthesisVoice[] = [];
+let globalUnlockInstalled = false;
+let speechUnlockedOnGesture = false;
+let pendingSpeechTimer: number | null = null;
+
+// Keeps active utterances referenced until completion so Chrome/Android GC cannot cut off speech
+const activeUtterances = new Set<SpeechSynthesisUtterance>();
+
+// Deduplication sets so identical notifications across multiple components never double-speak
+const spokenToiletRequestIds = new Set<string>();
+const spokenToiletApprovedIds = new Set<string>();
+
+function getOrCreateAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioCtx) return null;
+  if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') {
+    try {
+      sharedAudioCtx = new AudioCtx();
+    } catch {
+      return null;
+    }
+  }
+  if (sharedAudioCtx.state === 'suspended') {
+    void sharedAudioCtx.resume().catch(() => {});
+  }
+  return sharedAudioCtx;
+}
+
+function refreshCachedVoices(): SpeechSynthesisVoice[] {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return [];
+  }
+  try {
+    const list = window.speechSynthesis.getVoices();
+    if (Array.isArray(list) && list.length > 0) {
+      cachedVoices = list;
+    }
+  } catch {
+    // ignore
+  }
+  return cachedVoices;
+}
+
+/**
+ * Unlocks Web Audio & Web Speech API synchronously inside a user gesture.
+ * Critical on Android Chrome and iOS Safari so real-time voice notifications
+ * arriving later (via SSE/polling) play reliably with identical female tone.
+ */
+export function unlockAudioAndSpeech(): void {
+  if (typeof window === 'undefined') return;
+
+  // 1. Unlock singleton AudioContext with a silent 1-sample pulse
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (ctx) {
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const buf = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start(0);
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Warm & unlock SpeechSynthesis on mobile browsers once per session
+  try {
+    if ('speechSynthesis' in window) {
+      const synth = window.speechSynthesis;
+      refreshCachedVoices();
+      if (!speechUnlockedOnGesture) {
+        speechUnlockedOnGesture = true;
+        // Silent 0-volume unlock utterance authorizes future async TTS on iOS/Android
+        const silent = new SpeechSynthesisUtterance(' ');
+        silent.lang = 'id-ID';
+        silent.volume = 0;
+        silent.rate = 10;
+        activeUtterances.add(silent);
+        const cleanup = () => activeUtterances.delete(silent);
+        silent.onend = cleanup;
+        silent.onerror = cleanup;
+        synth.speak(silent);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Installs one-time global user-gesture listeners + voiceschanged caching
+ * across the entire application (PC/Laptop & HP/Tablet).
+ */
+export function installGlobalVoiceUnlock(): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  if ('speechSynthesis' in window) {
+    refreshCachedVoices();
+    const onVoicesChanged = () => {
+      refreshCachedVoices();
+    };
+    try {
+      window.speechSynthesis.addEventListener?.('voiceschanged', onVoicesChanged);
+    } catch {
+      // Fallback for older Safari
+      window.speechSynthesis.onvoiceschanged = onVoicesChanged;
+    }
+  }
+
+  if (globalUnlockInstalled) {
+    return () => {};
+  }
+  globalUnlockInstalled = true;
+
+  const handleFirstGesture = () => {
+    unlockAudioAndSpeech();
+  };
+
+  const events: Array<keyof WindowEventMap> = [
+    'pointerdown',
+    'touchstart',
+    'click',
+    'keydown',
+  ];
+  for (const ev of events) {
+    window.addEventListener(ev, handleFirstGesture, {
+      capture: true,
+      passive: true,
+    });
+  }
+
+  return () => {
+    globalUnlockInstalled = false;
+    for (const ev of events) {
+      window.removeEventListener(ev, handleFirstGesture, { capture: true });
+    }
+  };
+}
+
+/**
+ * Core Indonesian female voice speaker with mobile Chrome/iOS Safari guards.
+ */
+export function speakIndonesianFemale(
+  text: string,
+  options?: { delayMs?: number; pitch?: number; rate?: number }
+): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return;
+
+  const delayMs = options?.delayMs ?? 180;
+  const targetRate = options?.rate ?? 0.98;
+
+  const executeSpeak = () => {
+    try {
+      const synth = window.speechSynthesis;
+      if (!synth) return;
+
+      // Mobile Chrome/Safari guard: resume if paused, cancel stale queue
+      if (synth.paused) {
+        try {
+          synth.resume();
+        } catch {
+          // ignore
+        }
+      }
+
+      if (synth.speaking || synth.pending) {
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+      }
+
+      const dispatchUtterance = () => {
+        try {
+          const voices = refreshCachedVoices();
+          const chosen = selectIndonesianFemaleVoice(voices);
+          const utterance = new SpeechSynthesisUtterance(cleanText);
+          utterance.lang = chosen?.lang || 'id-ID';
+          if (chosen) {
+            utterance.voice = chosen;
+          }
+
+          // Consistent clear female pitch across Desktop & Mobile engines
+          const chosenIsLikelyMale = chosen
+            ? MALE_VOICE_HINTS.some((h) => chosen.name.toLowerCase().includes(h))
+            : false;
+          utterance.pitch =
+            options?.pitch ?? (chosen && !chosenIsLikelyMale ? 1.14 : 1.24);
+          utterance.rate = targetRate;
+          utterance.volume = 1;
+
+          activeUtterances.add(utterance);
+          const release = () => {
+            activeUtterances.delete(utterance);
+          };
+          utterance.onend = release;
+          utterance.onerror = release;
+
+          if (synth.paused) {
+            synth.resume();
+          }
+          synth.speak(utterance);
+
+          // Safety cleanup in case browser never fires onend
+          window.setTimeout(release, 15_000);
+        } catch {
+          // Ignore blocked TTS
+        }
+      };
+
+      // Small 45ms gap after synth.cancel() prevents Chrome/Android bug that silently drops speak()
+      window.setTimeout(dispatchUtterance, 45);
+    } catch {
+      // Ignore on unsupported browsers
+    }
+  };
+
+  if (pendingSpeechTimer !== null) {
+    window.clearTimeout(pendingSpeechTimer);
+    pendingSpeechTimer = null;
+  }
+
+  if (delayMs <= 0) {
+    executeSpeak();
+  } else {
+    pendingSpeechTimer = window.setTimeout(() => {
+      pendingSpeechTimer = null;
+      executeSpeak();
+    }, delayMs);
+  }
+}
+
+/**
+ * Plays a gentle notification chime via the shared AudioContext (wakes mobile speakers).
+ */
+export function playGentleNotificationChime(kind: 'request' | 'approved'): void {
+  try {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    const notes =
+      kind === 'approved' ? [587.33, 783.99, 1046.5] : [659.25, 880.0];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      const start = now + idx * 0.095;
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.11, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.24);
+    });
+  } catch {
+    // Gracefully ignore blocked Web Audio
+  }
+}
+
+/**
+ * Synthesizes an unmistakable Web Audio warning chime whenever a student triggers
+ * an anti-cheat security violation.
  */
 export function playViolationAlarm(severity: 'warning' | 'critical' = 'warning') {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-
-    const ctx = new AudioCtx();
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
     const now = ctx.currentTime;
 
     const beeps = severity === 'critical' ? 3 : 2;
@@ -34,10 +428,6 @@ export function playViolationAlarm(severity: 'warning' | 'critical' = 'warning')
       osc.start(now + i * 0.22);
       osc.stop(now + i * 0.22 + 0.19);
     }
-
-    setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 1000);
   } catch {
     // Gracefully ignore if browser autoplay policy blocks Web Audio before interaction
   }
@@ -62,7 +452,15 @@ export function buildViolationVoiceMessage(params: {
   let base =
     'Perhatian! Sistem mendeteksi pelanggaran tata tertib ujian. Harap kerjakan ujian dengan jujur dan tetap fokus pada layar.';
 
-  if (lower.includes('screenshot') || lower.includes('tangkapan layar') || lower.includes('cetak')) {
+  if (
+    lower.includes('screenshot') ||
+    lower.includes('tangkapan layar') ||
+    lower.includes('cetak') ||
+    lower.includes('gestur 3 jari') ||
+    lower.includes('multi-jari') ||
+    lower.includes('power') ||
+    lower.includes('volume')
+  ) {
     base =
       'Peringatan keras! Mengambil tangkapan layar atau mencetak soal dilarang selama ujian berlangsung. Pelanggaran Anda telah dicatat.';
   } else if (lower.includes('notifikasi') || lower.includes('tepi layar') || lower.includes('kontrol')) {
@@ -91,7 +489,8 @@ export function buildViolationVoiceMessage(params: {
     lower.includes('layar penuh') ||
     lower.includes('pindah tab') ||
     lower.includes('fokus') ||
-    lower.includes('split screen')
+    lower.includes('split screen') ||
+    lower.includes('overlay')
   ) {
     base =
       'Perhatian! Anda terdeteksi meninggalkan layar ujian atau berpindah aplikasi. Harap segera kembali ke halaman ujian dan jangan berpindah layar.';
@@ -114,70 +513,11 @@ export function buildViolationVoiceMessage(params: {
   return base;
 }
 
-const FEMALE_VOICE_HINTS = [
-  'damayanti',
-  'gadis',
-  'siti',
-  'indah',
-  'putri',
-  'female',
-  'perempuan',
-  'wanita',
-  'google bahasa indonesia',
-  'samantha',
-  'zira',
-  'jenny',
-  'aria',
-];
-
-const MALE_VOICE_HINTS = ['ardi', 'andika', 'male', 'pria', 'laki', 'david', 'mark'];
-
-function pickIndonesianFemaleVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
-  if (!voices || voices.length === 0) return null;
-
-  const isIndo = (v: SpeechSynthesisVoice) =>
-    v.lang.toLowerCase().startsWith('id') ||
-    v.name.toLowerCase().includes('indonesia');
-
-  const isLikelyMale = (v: SpeechSynthesisVoice) => {
-    const n = v.name.toLowerCase();
-    return MALE_VOICE_HINTS.some((hint) => n.includes(hint));
-  };
-
-  const isLikelyFemale = (v: SpeechSynthesisVoice) => {
-    const n = v.name.toLowerCase();
-    return FEMALE_VOICE_HINTS.some((hint) => n.includes(hint));
-  };
-
-  const indoVoices = voices.filter(isIndo);
-  if (indoVoices.length > 0) {
-    const indoFemale = indoVoices.find((v) => isLikelyFemale(v) && !isLikelyMale(v));
-    if (indoFemale) return indoFemale;
-    const indoNonMale = indoVoices.find((v) => !isLikelyMale(v));
-    if (indoNonMale) return indoNonMale;
-    return indoVoices[0];
-  }
-
-  // Fallback to Malay (close pronunciation) or any clear female voice
-  const malayFemale = voices.find(
-    (v) => v.lang.toLowerCase().startsWith('ms') && !isLikelyMale(v)
-  );
-  if (malayFemale) return malayFemale;
-
-  return voices.find((v) => isLikelyFemale(v) && !isLikelyMale(v)) || null;
-}
-
 /**
- * Warms up browser speech synthesis voices on user gesture so reprimand voice
- * plays cleanly without delay when a violation occurs.
+ * Warms up browser speech synthesis voices & audio context on user gesture.
  */
 export function primeViolationVoice() {
-  try {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    window.speechSynthesis.getVoices();
-  } catch {
-    // ignore
-  }
+  unlockAudioAndSpeech();
 }
 
 /**
@@ -189,35 +529,58 @@ export function speakViolationWarning(params: {
   count?: number;
   maxTolerance?: number;
 }) {
-  try {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const synth = window.speechSynthesis;
-    const text = buildViolationVoiceMessage(params);
+  const text = buildViolationVoiceMessage(params);
+  // Short delay after alarm chime so chime and female voice don't drown each other out
+  speakIndonesianFemale(text, { delayMs: 260, rate: 0.98 });
+}
 
-    const doSpeak = () => {
-      try {
-        synth.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = 'id-ID';
-        const voices = synth.getVoices();
-        const chosen = pickIndonesianFemaleVoice(voices);
-        if (chosen) {
-          utterance.voice = chosen;
-          if (chosen.lang) utterance.lang = chosen.lang;
-        }
-        // Slightly higher pitch + clear calm rate ensures unmistakable female voice tone
-        utterance.pitch = 1.22;
-        utterance.rate = 0.98;
-        utterance.volume = 1;
-        synth.speak(utterance);
-      } catch {
-        // Gracefully ignore blocked speech
-      }
-    };
+/**
+ * Builds the exact Indonesian female voice announcement for an incoming student permission request.
+ */
+export function buildToiletRequestVoiceMessage(studentName: string): string {
+  const cleanName = String(studentName || 'Siswa').trim() || 'Siswa';
+  return `Pengajuan izin oleh ${cleanName}`;
+}
 
-    // Short delay after chime so chime and female voice don't drown each other out
-    window.setTimeout(doSpeak, 280);
-  } catch {
-    // Ignore on unsupported browsers
+/**
+ * Announces an incoming student permission request on Staff (Panitia / Guru / Pengawas / Admin)
+ * devices using a clear Indonesian female voice: "Pengajuan izin oleh [Nama Siswa]".
+ */
+export function speakToiletRequestAlert(
+  studentName: string,
+  requestId?: string
+): void {
+  if (requestId) {
+    if (spokenToiletRequestIds.has(requestId)) return;
+    spokenToiletRequestIds.add(requestId);
+    if (spokenToiletRequestIds.size > 200) {
+      const oldest = spokenToiletRequestIds.values().next().value;
+      if (oldest) spokenToiletRequestIds.delete(oldest);
+    }
   }
+  playGentleNotificationChime('request');
+  speakIndonesianFemale(buildToiletRequestVoiceMessage(studentName), {
+    delayMs: 220,
+    rate: 0.97,
+  });
+}
+
+/**
+ * Announces permission approval using a clear Indonesian female voice: "Izin disetujui".
+ * Triggered when staff approves the request AND on the student device when status flips to Diizinkan.
+ */
+export function speakToiletApprovedAlert(requestId?: string): void {
+  if (requestId) {
+    if (spokenToiletApprovedIds.has(requestId)) return;
+    spokenToiletApprovedIds.add(requestId);
+    if (spokenToiletApprovedIds.size > 200) {
+      const oldest = spokenToiletApprovedIds.values().next().value;
+      if (oldest) spokenToiletApprovedIds.delete(oldest);
+    }
+  }
+  playGentleNotificationChime('approved');
+  speakIndonesianFemale('Izin disetujui', {
+    delayMs: 200,
+    rate: 0.97,
+  });
 }

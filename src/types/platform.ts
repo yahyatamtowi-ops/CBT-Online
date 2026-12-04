@@ -88,6 +88,7 @@ export interface ManagedSchoolRecord extends PublicSchoolInfo {
 export interface PlatformSettings {
   platformName: string;
   tagline: string;
+  platformLogoUrl?: string;
   allowSelfRegistration: boolean;
   defaultMaxStudents: number;
   announcementActive: boolean;

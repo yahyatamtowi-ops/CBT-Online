@@ -14,6 +14,7 @@ import {
   evaluateQuestionCorrectness,
   isAttemptViolationLocked,
 } from '../../utils/cbtLogic';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { SchoolLogo } from '../LandingPortal';
 
 export function ExamResultView({
@@ -76,6 +77,7 @@ export function ExamResultView({
             data-testid="result-header-actions"
             className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
           >
+            <FullscreenToggleButton variant="header" />
             {onBackToDashboard && (
               <button
                 type="button"

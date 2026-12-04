@@ -3,33 +3,7 @@ import { CheckCircle2, Clock, DoorOpen, UserCheck } from 'lucide-react';
 import { useCBT } from '../context/CBTContext';
 import type { Role } from '../types/cbt';
 import { filterActiveToiletRequests, formatSecondsToClock } from '../utils/cbtLogic';
-
-function playToiletRequestChime() {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(660, ctx.currentTime);
-    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.07, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.3);
-    window.setTimeout(() => {
-      ctx.close().catch(() => {});
-    }, 380);
-  } catch {
-    // Ignore autoplay restriction
-  }
-}
+import { speakToiletRequestAlert } from '../utils/audioAlert';
 
 export function ToiletPermissionNotifications({
   role,
@@ -71,15 +45,16 @@ export function ToiletPermissionNotifications({
       knownIdsRef.current = new Set(pendingIds);
       return;
     }
-    let hasNew = false;
-    for (const id of pendingIds) {
-      if (!knownIdsRef.current.has(id)) {
-        knownIdsRef.current.add(id);
-        hasNew = true;
+    let newestReq: (typeof activeRequests)[number] | null = null;
+    for (const req of activeRequests) {
+      if (req.status !== 'pending') continue;
+      if (!knownIdsRef.current.has(req.id)) {
+        knownIdsRef.current.add(req.id);
+        if (!newestReq) newestReq = req;
       }
     }
-    if (hasNew) {
-      playToiletRequestChime();
+    if (newestReq) {
+      speakToiletRequestAlert(newestReq.studentName, newestReq.id);
     }
   }, [activeRequests]);
 

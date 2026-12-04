@@ -4,12 +4,13 @@ import {
   ArrowLeft,
   CheckCircle2,
   Loader2,
-  Shield,
   ShieldCheck,
 } from 'lucide-react';
 import { usePlatform } from '../../context/PlatformContext';
 import { googleSignOut, signInSuperAdminWithGoogle } from '../../lib/firebase';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { GoogleSignInButton } from '../GoogleSignInButton';
+import { PlatformBrandLogo } from './PlatformBrandLogo';
 
 export function SuperAdminLogin() {
   const { publicStatus, navigate, loginSuperAdminWithGoogle } = usePlatform();
@@ -46,23 +47,29 @@ export function SuperAdminLogin() {
   return (
     <div className="relative z-10 flex min-h-screen flex-col justify-between px-4 py-8 text-slate-900 dark:text-slate-100">
       <div className="mx-auto my-auto w-full max-w-md">
-        <button
-          type="button"
-          onClick={() => navigate('/')}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Kembali ke Gerbang Multi-Sekolah</span>
-        </button>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Kembali ke Gerbang Multi-Sekolah</span>
+          </button>
+          <FullscreenToggleButton variant="landing" />
+        </div>
 
         <div
           data-testid="superadmin-google-login-card"
           className="mt-5 rounded-xl border border-slate-200/90 bg-white/95 p-6 shadow-sm backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/95"
         >
           <div className="flex items-center gap-3">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-white dark:bg-indigo-600">
-              <Shield className="h-5 w-5" />
-            </div>
+            <PlatformBrandLogo
+              logoUrl={publicStatus?.settings.platformLogoUrl}
+              platformName={platformName}
+              variant="master"
+              size="md"
+            />
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 {platformName} · Master Admin

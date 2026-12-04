@@ -70,11 +70,14 @@ import {
   DEFAULT_THEME_MODE,
   REGULAR_LIMITS,
   applyThemeAndFontToDocument,
+  validatePlatformLogoDataUrl,
   validateQrisImageDataUrl,
 } from '../../utils/proEntitlements';
 import { AuditBackupPanel } from '../admin/AuditBackupPanel';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { ScrollToTopButton } from '../ScrollToTopButton';
 import { ThemeFontSelector } from '../ThemeFontSelector';
+import { PlatformBrandLogo } from './PlatformBrandLogo';
 import { ProProofPreviewModal } from './ProProofPreviewModal';
 import { SuperAdminNotificationBar } from './SuperAdminNotificationBar';
 
@@ -577,6 +580,58 @@ export function SuperAdminPortal() {
     await loadOverview();
   };
 
+  const handlePlatformLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !settingsForm) return;
+    const allowedMimes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowedMimes.includes(file.type)) {
+      showToast('error', 'Format logo aplikasi harus berupa PNG, JPEG, atau WebP.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('error', 'Ukuran file logo aplikasi maksimal 2 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      const check = validatePlatformLogoDataUrl(dataUrl);
+      if (!check.ok) {
+        showToast('error', check.error || 'File logo aplikasi tidak valid.');
+        return;
+      }
+      setSettingsForm((prev) => (prev ? { ...prev, platformLogoUrl: dataUrl } : prev));
+      setSavingSettings(true);
+      const res = await updatePlatformSettings({ platformLogoUrl: dataUrl });
+      setSavingSettings(false);
+      if (!res.ok) {
+        showToast('error', res.error || 'Gagal menyimpan logo aplikasi.');
+        return;
+      }
+      showToast(
+        'success',
+        'Logo utama aplikasi diperbarui (tidak mempengaruhi logo masing-masing sekolah).'
+      );
+      await loadOverview();
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleResetPlatformLogo = async () => {
+    if (!settingsForm) return;
+    setSettingsForm((prev) => (prev ? { ...prev, platformLogoUrl: '' } : prev));
+    setSavingSettings(true);
+    const res = await updatePlatformSettings({ platformLogoUrl: '' });
+    setSavingSettings(false);
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal mengembalikan logo aplikasi ke bawaan.');
+      return;
+    }
+    showToast('success', 'Logo utama aplikasi dikembalikan ke ikon bawaan.');
+    await loadOverview();
+  };
+
   const handleSaveProPricing = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settingsForm) return;
@@ -859,9 +914,12 @@ export function SuperAdminPortal() {
         {/* Desktop Sidebar (240px) */}
         <aside className="hidden w-60 shrink-0 flex-col border-r border-slate-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen dark:border-slate-800 dark:bg-slate-900">
           <div className="flex h-14 items-center gap-2.5 border-b border-slate-200 px-4 dark:border-slate-800">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-white dark:bg-indigo-600">
-              <Shield className="h-4 w-4" />
-            </div>
+            <PlatformBrandLogo
+              logoUrl={settingsForm?.platformLogoUrl || overview?.settings.platformLogoUrl}
+              platformName={settingsForm?.platformName || overview?.settings.platformName}
+              variant="master"
+              size="sm"
+            />
             <div className="min-w-0 leading-tight">
               <div className="truncate text-sm font-bold text-slate-900 dark:text-white">
                 Super Admin Pusat
@@ -955,6 +1013,7 @@ export function SuperAdminPortal() {
             </div>
 
             <div className="flex items-center gap-2">
+              <FullscreenToggleButton variant="header" />
               <button
                 type="button"
                 onClick={() => void loadOverview()}
@@ -2826,6 +2885,72 @@ export function SuperAdminPortal() {
                     <h2 className="text-sm font-bold text-slate-900 dark:text-white">
                       Pengaturan Pusat Platform
                     </h2>
+
+                    {/* Ubah Logo Aplikasi Utama (terpisah dari logo sekolah) */}
+                    <div
+                      data-testid="superadmin-platform-logo-card"
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60"
+                    >
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+                        <PlatformBrandLogo
+                          logoUrl={settingsForm.platformLogoUrl}
+                          platformName={settingsForm.platformName}
+                          variant="platform"
+                          size="xl"
+                        />
+                        <div className="min-w-0 flex-1 space-y-2">
+                          <div>
+                            <div className="text-xs font-bold text-slate-900 dark:text-white">
+                              Ubah Logo Aplikasi Utama
+                            </div>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                              Mengubah logo pada halaman utama aplikasi (Gerbang Multi-Sekolah,
+                              Login Super Admin, dan animasi opening pusat).{' '}
+                              <strong className="font-semibold text-slate-700 dark:text-slate-300">
+                                Tidak mempengaruhi logo masing-masing sekolah.
+                              </strong>
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label
+                              data-testid="upload-platform-logo-label"
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                            >
+                              <Upload className="h-3.5 w-3.5" />
+                              <span>
+                                {settingsForm.platformLogoUrl
+                                  ? 'Ganti Logo Aplikasi'
+                                  : 'Unggah Logo Aplikasi'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                data-testid="upload-platform-logo-input"
+                                onChange={handlePlatformLogoUpload}
+                                disabled={savingSettings}
+                                className="sr-only"
+                              />
+                            </label>
+                            {settingsForm.platformLogoUrl && (
+                              <button
+                                type="button"
+                                data-testid="reset-platform-logo-btn"
+                                disabled={savingSettings}
+                                onClick={() => void handleResetPlatformLogo()}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                                <span>Kembalikan Default</span>
+                              </button>
+                            )}
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              PNG / JPEG / WebP · Maks. 2 MB
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
                         Nama Platform

@@ -17,6 +17,7 @@ import type {
   SchoolAdminAuthSession,
 } from '../types/platform';
 import { DEFAULT_SCHOOL_ID, getTenantStorageKeys } from '../utils/multiSchool';
+import { speakToiletApprovedAlert } from '../utils/audioAlert';
 import {
   applyThemeAndFontToDocument,
   canChangeSchoolLogo,
@@ -1078,8 +1079,17 @@ export function CBTProvider({
             buildTenantSeed(school, externalAdminSession),
             tenantKeys.answersBackupKey
           );
-          dbRef.current = parsed;
-          setDb(parsed);
+          const prev = dbRef.current;
+          const merged: CBTDatabase = {
+            ...parsed,
+            violations: mergeLiveViolations(prev.violations, parsed.violations),
+            toiletRequests: mergeLiveToiletRequests(
+              prev.toiletRequests,
+              parsed.toiletRequests
+            ),
+          };
+          dbRef.current = merged;
+          setDb(merged);
         } catch {
           // ignore
         }
@@ -1473,9 +1483,13 @@ export function CBTProvider({
         kind: 'toilet_updated',
         toiletRequest: updatedReq,
       });
+
+      // Immediately persist updated confirmation to server snapshot so mobile/Netlify clients never read stale pending state
+      void pushSchoolDataToServer(dbRef.current, false);
+      speakToiletApprovedAlert(requestId);
       return true;
     },
-    [commitDb, emitLiveEvent, session]
+    [commitDb, emitLiveEvent, pushSchoolDataToServer, session]
   );
 
   const returnFromToiletLeave = useCallback(

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { GraduationCap, Shield, Volume2, VolumeX } from 'lucide-react';
+import { Volume2, VolumeX } from 'lucide-react';
 import { SchoolLogo } from './LandingPortal';
+import { PlatformBrandLogo } from './platform/PlatformBrandLogo';
 import {
   isOpeningSoundMuted,
   playOpeningChime,
@@ -218,14 +219,13 @@ export function OpeningSplash({
             >
               {variant === 'school' ? (
                 <SchoolLogo src={logoUrl} schoolName={schoolName} size="xl" />
-              ) : isMaster ? (
-                <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-slate-900 text-white dark:bg-indigo-600">
-                  <Shield className="h-8 w-8" />
-                </div>
               ) : (
-                <div className="flex h-16 w-16 items-center justify-center rounded-xl bg-indigo-600 text-white">
-                  <GraduationCap className="h-8 w-8" />
-                </div>
+                <PlatformBrandLogo
+                  logoUrl={logoUrl}
+                  platformName={resolvedTitle}
+                  variant={isMaster ? 'master' : 'platform'}
+                  size="xl"
+                />
               )}
             </motion.div>
 

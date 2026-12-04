@@ -34,8 +34,13 @@ import type {
 import {
   playViolationAlarm,
   primeViolationVoice,
+  speakToiletApprovedAlert,
   speakViolationWarning,
 } from '../../utils/audioAlert';
+import {
+  ExamScreenshotDetector,
+  type TouchPointSample,
+} from '../../utils/screenshotDetection';
 import {
   canAutoSubmitExamOnTimeout,
   evaluateCameraBehavior,
@@ -84,6 +89,7 @@ export function ExamWorkspace({
     recordStudentViolation,
     requestToiletLeave,
     returnFromToiletLeave,
+    refreshLiveMonitoringSnapshot,
     submitStudentExam,
   } = useCBT();
 
@@ -161,20 +167,62 @@ export function ExamWorkspace({
   );
 
   // Active toilet permission leave state (pauses all anti-cheat detections while away)
-  const activeToiletRequest = useMemo(
-    () =>
-      (db.toiletRequests || []).find(
-        (r) =>
-          r.attemptId === attempt.id &&
-          (r.status === 'pending' || r.status === 'confirmed')
-      ) || null,
-    [db.toiletRequests, attempt.id]
-  );
+  const activeToiletRequest = useMemo(() => {
+    const candidates = (db.toiletRequests || []).filter((r) => {
+      if (r.status !== 'pending' && r.status !== 'confirmed') return false;
+      if (r.attemptId === attempt.id) return true;
+      return (
+        Boolean(attempt.studentNisn) &&
+        r.studentNisn === attempt.studentNisn &&
+        r.packageId === attempt.packageId
+      );
+    });
+    if (candidates.length === 0) return null;
+    // Prefer confirmed over pending if multiple records exist, then newest requestedAt
+    return [...candidates].sort((a, b) => {
+      const rankA = a.status === 'confirmed' ? 2 : 1;
+      const rankB = b.status === 'confirmed' ? 2 : 1;
+      if (rankB !== rankA) return rankB - rankA;
+      return (Date.parse(b.requestedAt) || 0) - (Date.parse(a.requestedAt) || 0);
+    })[0];
+  }, [db.toiletRequests, attempt.id, attempt.studentNisn, attempt.packageId]);
+
   const isOnToiletLeave = Boolean(activeToiletRequest);
   const isOnToiletLeaveRef = useRef<boolean>(isOnToiletLeave);
   useEffect(() => {
     isOnToiletLeaveRef.current = isOnToiletLeave;
   }, [isOnToiletLeave]);
+
+  // While student is waiting for Izin confirmation, actively poll live hub every 1.2s
+  // so status flips immediately from "Menunggu konfirmasi" -> "Diizinkan" even on mobile/Netlify.
+  useEffect(() => {
+    if (!activeToiletRequest || activeToiletRequest.status !== 'pending') return;
+    void refreshLiveMonitoringSnapshot();
+    const timer = window.setInterval(() => {
+      void refreshLiveMonitoringSnapshot();
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [activeToiletRequest?.id, activeToiletRequest?.status, refreshLiveMonitoringSnapshot]);
+
+  // Speak Indonesian female voice "Izin disetujui" on student device the instant status becomes confirmed
+  const prevToiletStatusRef = useRef<{ id: string; status: string } | null>(null);
+  useEffect(() => {
+    if (!activeToiletRequest) {
+      prevToiletStatusRef.current = null;
+      return;
+    }
+    const prev = prevToiletStatusRef.current;
+    if (
+      activeToiletRequest.status === 'confirmed' &&
+      (!prev || prev.id !== activeToiletRequest.id || prev.status !== 'confirmed')
+    ) {
+      speakToiletApprovedAlert(`student:${activeToiletRequest.id}`);
+    }
+    prevToiletStatusRef.current = {
+      id: activeToiletRequest.id,
+      status: activeToiletRequest.status,
+    };
+  }, [activeToiletRequest?.id, activeToiletRequest?.status]);
 
   useEffect(() => {
     const updateOrientation = () => {
@@ -562,27 +610,44 @@ export function ExamWorkspace({
   ]);
 
   // Anti-Cheat: Notification Bar Pull-Down (HP/Tablet) & Enhanced Screenshot Protection
+  // Covers Power + Volume Down hardware keys, 3-finger / multi-finger gestures, OS touchcancel
+  // interception, Android SystemUI screenshot focus flash, PrintScreen/Snip, and Screen Capture API.
   useEffect(() => {
     const antiNotifScreenshot = db.security.detectNotificationBarAndScreenshot !== false;
     if (!antiNotifScreenshot || attempt.status !== 'in_progress') {
       return;
     }
 
+    const detector = new ExamScreenshotDetector(1500);
+    const isTouchDevice =
+      (typeof navigator !== 'undefined' && (navigator.maxTouchPoints || 0) > 0) ||
+      (typeof window !== 'undefined' && 'ontouchstart' in window);
+
+    const extractTouchSamples = (list: TouchList): TouchPointSample[] => {
+      const samples: TouchPointSample[] = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const t = list.item(i);
+        if (t) {
+          samples.push({ id: t.identifier, x: t.clientX, y: t.clientY });
+        }
+      }
+      return samples;
+    };
+
     const handleTouchStart = (e: TouchEvent) => {
       if (isOnToiletLeaveRef.current) return;
-      // Detect 3-finger screenshot gesture widely used on Android smartphones
-      if (e.touches.length >= 3) {
-        e.preventDefault();
-        activateScreenshotShield(
-          'Percobaan Screenshot (Gestur 3 Jari)',
-          'Terdeteksi gestur 3 jari tangkapan layar pada perangkat HP/tablet.'
-        );
+      const samples = extractTouchSamples(e.touches);
+      const res = detector.evaluateTouchStart(samples, Date.now());
+      if (res.detected) {
+        if (e.cancelable) e.preventDefault();
+        activateScreenshotShield(res.type, res.detail);
         return;
       }
+
       const firstTouch = e.touches[0];
       if (!firstTouch) return;
       // Top-edge swipe down (notification bar / control center zone on phones & tablets)
-      if (firstTouch.clientY <= 44) {
+      if (firstTouch.clientY <= 44 && e.touches.length === 1) {
         touchStartYRef.current = firstTouch.clientY;
       } else {
         touchStartYRef.current = null;
@@ -590,11 +655,21 @@ export function ExamWorkspace({
     };
 
     const handleTouchMove = (e: TouchEvent) => {
+      if (isOnToiletLeaveRef.current) return;
+      const samples = extractTouchSamples(e.touches);
+      const res = detector.evaluateTouchMove(samples, Date.now());
+      if (res.detected) {
+        if (e.cancelable) e.preventDefault();
+        touchStartYRef.current = null;
+        activateScreenshotShield(res.type, res.detail);
+        return;
+      }
+
       if (touchStartYRef.current === null) return;
       const touch = e.touches[0];
       if (!touch) return;
       if (touch.clientY - touchStartYRef.current >= 24) {
-        e.preventDefault();
+        if (e.cancelable) e.preventDefault();
         touchStartYRef.current = null;
         triggerViolation(
           'Membuka Bilah Notifikasi (HP/Tablet)',
@@ -603,34 +678,91 @@ export function ExamWorkspace({
       }
     };
 
-    const handleTouchEnd = () => {
+    const handleTouchCancel = (e: TouchEvent) => {
       touchStartYRef.current = null;
+      if (isOnToiletLeaveRef.current) return;
+      const res = detector.evaluateTouchCancel(e.touches.length, Date.now());
+      if (res.detected) {
+        activateScreenshotShield(res.type, res.detail);
+      }
     };
 
-    // Detect OS notification shade / snipping overlay via focus polling & visualViewport
+    const handleTouchEnd = (e: TouchEvent) => {
+      touchStartYRef.current = null;
+      const remainingIds: number[] = [];
+      for (let i = 0; i < e.touches.length; i += 1) {
+        const t = e.touches.item(i);
+        if (t) remainingIds.push(t.identifier);
+      }
+      detector.evaluateTouchEnd(remainingIds);
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (isOnToiletLeaveRef.current) return;
+      const res = detector.evaluatePointerDown(e.pointerId, e.pointerType, Date.now());
+      if (res.detected) {
+        activateScreenshotShield(res.type, res.detail);
+      }
+    };
+
+    const handlePointerCancel = (e: PointerEvent) => {
+      if (isOnToiletLeaveRef.current) return;
+      const res = detector.evaluatePointerCancel(e.pointerId, e.pointerType, Date.now());
+      if (res.detected) {
+        activateScreenshotShield(res.type, res.detail);
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      detector.evaluatePointerUp(e.pointerId);
+    };
+
+    const checkFocusDrop = () => {
+      if (isOnToiletLeaveRef.current || warningModalOpenRef.current) return;
+      const activeTag = document.activeElement?.tagName;
+      const typingInInput = activeTag === 'TEXTAREA' || activeTag === 'INPUT';
+      const res = detector.evaluateSystemFocusInterruption({
+        nowMs: Date.now(),
+        isTouchDevice,
+        documentHidden: document.hidden,
+        typingInInput,
+        withinMountGrace: Date.now() - examMountedAtRef.current < 3000,
+      });
+      if (res.detected) {
+        activateScreenshotShield(res.type, res.detail);
+      }
+    };
+
+    // Fast 200ms focus poll + blur listener catches brief Android Power+VolDown screenshot SystemUI flashes
     let wasFocused = document.hasFocus();
     const focusPoll = window.setInterval(() => {
       const nowFocused = document.hasFocus();
-      if (
-        Date.now() - examMountedAtRef.current >= 4000 &&
-        !isOnToiletLeaveRef.current &&
-        !warningModalOpenRef.current &&
-        wasFocused &&
-        !nowFocused &&
-        !document.hidden
-      ) {
-        triggerViolation(
-          'Membuka Bilah Notifikasi / Overlay Sistem',
-          'Fokus layar ujian terganggu oleh bilah notifikasi atau panel sistem pada perangkat.'
-        );
+      if (wasFocused && !nowFocused) {
+        checkFocusDrop();
+        if (
+          Date.now() - examMountedAtRef.current >= 3000 &&
+          !isOnToiletLeaveRef.current &&
+          !warningModalOpenRef.current &&
+          !document.hidden &&
+          !isTouchDevice
+        ) {
+          triggerViolation(
+            'Membuka Bilah Notifikasi / Overlay Sistem',
+            'Fokus layar ujian terganggu oleh bilah notifikasi atau panel sistem pada perangkat.'
+          );
+        }
       }
       wasFocused = nowFocused;
-    }, 700);
+    }, 200);
+
+    const handleScreenshotBlur = () => {
+      checkFocusDrop();
+    };
 
     const vv = window.visualViewport;
     const handleVisualViewportChange = () => {
       if (!vv) return;
-      if (Date.now() - examMountedAtRef.current < 4000) return;
+      if (Date.now() - examMountedAtRef.current < 3500) return;
       if (isOnToiletLeaveRef.current) return;
       const activeTag = document.activeElement?.tagName;
       const typingInInput = activeTag === 'TEXTAREA' || activeTag === 'INPUT';
@@ -642,40 +774,47 @@ export function ExamWorkspace({
       }
     };
 
-    const isScreenshotCombo = (e: KeyboardEvent) => {
-      const key = e.key.toLowerCase();
-      const code = e.code || '';
-      const isPrintScreen =
-        e.key === 'PrintScreen' ||
-        code === 'PrintScreen' ||
-        e.keyCode === 44 ||
-        e.key === 'F13';
-      const isWinSnip = (e.metaKey || e.ctrlKey) && e.shiftKey && key === 's';
-      const isMacShot =
-        e.metaKey && e.shiftKey && ['3', '4', '5', '6'].includes(key);
-      const isPrintCombo = (e.ctrlKey || e.metaKey) && key === 'p';
-      return isPrintScreen || isWinSnip || isMacShot || isPrintCombo;
-    };
-
     const handleScreenshotKeyDown = (e: KeyboardEvent) => {
-      if (isScreenshotCombo(e)) {
+      if (isOnToiletLeaveRef.current) return;
+      const res = detector.evaluateKeyEvent(
+        {
+          key: e.key,
+          code: e.code,
+          keyCode: e.keyCode,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          repeat: e.repeat,
+        },
+        Date.now()
+      );
+      if (res.detected) {
         e.preventDefault();
         e.stopPropagation();
-        activateScreenshotShield(
-          'Percobaan Screenshot / Tangkapan Layar',
-          `Kombinasi tombol tangkapan layar (${e.key}) terdeteksi. Layar ujian langsung dikunci dengan tirai hitam.`
-        );
+        activateScreenshotShield(res.type, res.detail);
       }
     };
 
     const handleScreenshotKeyUp = (e: KeyboardEvent) => {
-      if (isScreenshotCombo(e)) {
+      if (isOnToiletLeaveRef.current) return;
+      const res = detector.evaluateKeyEvent(
+        {
+          key: e.key,
+          code: e.code,
+          keyCode: e.keyCode,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+          altKey: e.altKey,
+          repeat: e.repeat,
+        },
+        Date.now()
+      );
+      if (res.detected) {
         e.preventDefault();
         e.stopPropagation();
-        activateScreenshotShield(
-          'Percobaan Screenshot / Tangkapan Layar',
-          `Tangkapan layar (${e.key}) diblokir dan dicatat sebagai pelanggaran.`
-        );
+        activateScreenshotShield(res.type, res.detail);
       }
     };
 
@@ -706,9 +845,14 @@ export function ExamWorkspace({
       }
     }
 
-    window.addEventListener('touchstart', handleTouchStart, { passive: false });
-    window.addEventListener('touchmove', handleTouchMove, { passive: false });
-    window.addEventListener('touchend', handleTouchEnd, { passive: true });
+    window.addEventListener('touchstart', handleTouchStart, { passive: false, capture: true });
+    window.addEventListener('touchmove', handleTouchMove, { passive: false, capture: true });
+    window.addEventListener('touchcancel', handleTouchCancel, { passive: true, capture: true });
+    window.addEventListener('touchend', handleTouchEnd, { passive: true, capture: true });
+    window.addEventListener('pointerdown', handlePointerDown, { passive: true, capture: true });
+    window.addEventListener('pointercancel', handlePointerCancel, { passive: true, capture: true });
+    window.addEventListener('pointerup', handlePointerUp, { passive: true, capture: true });
+    window.addEventListener('blur', handleScreenshotBlur);
     window.addEventListener('keydown', handleScreenshotKeyDown, { capture: true });
     window.addEventListener('keyup', handleScreenshotKeyUp, { capture: true });
     window.addEventListener('beforeprint', handleBeforePrint);
@@ -723,9 +867,14 @@ export function ExamWorkspace({
           // Ignore restore error
         }
       }
-      window.removeEventListener('touchstart', handleTouchStart);
-      window.removeEventListener('touchmove', handleTouchMove);
-      window.removeEventListener('touchend', handleTouchEnd);
+      window.removeEventListener('touchstart', handleTouchStart, { capture: true });
+      window.removeEventListener('touchmove', handleTouchMove, { capture: true });
+      window.removeEventListener('touchcancel', handleTouchCancel, { capture: true });
+      window.removeEventListener('touchend', handleTouchEnd, { capture: true });
+      window.removeEventListener('pointerdown', handlePointerDown, { capture: true });
+      window.removeEventListener('pointercancel', handlePointerCancel, { capture: true });
+      window.removeEventListener('pointerup', handlePointerUp, { capture: true });
+      window.removeEventListener('blur', handleScreenshotBlur);
       window.removeEventListener('keydown', handleScreenshotKeyDown, { capture: true });
       window.removeEventListener('keyup', handleScreenshotKeyUp, { capture: true });
       window.removeEventListener('beforeprint', handleBeforePrint);
@@ -2431,21 +2580,27 @@ export function ExamWorkspace({
             {activeToiletRequest.status === 'confirmed' ? (
               <div
                 data-testid="toilet-leave-confirmed-status"
-                className="flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-4 py-3 text-xs font-semibold text-emerald-300"
+                className="flex flex-col items-center justify-center gap-1 rounded-xl border border-emerald-500/50 bg-emerald-950/60 px-4 py-3.5 text-center"
               >
-                <UserCheck className="h-4 w-4 shrink-0" />
-                <span>
-                  Izin dikonfirmasi oleh {activeToiletRequest.confirmedByName || 'Pengawas'}
+                <div className="inline-flex items-center gap-2 text-sm font-bold text-emerald-300">
+                  <UserCheck className="h-4 w-4 shrink-0" />
+                  <span>Diizinkan</span>
+                </div>
+                <span className="text-[11px] font-medium text-emerald-200/90">
+                  Izin disetujui oleh {activeToiletRequest.confirmedByName || 'Panitia / Pengawas'}
                 </span>
               </div>
             ) : (
               <div
                 data-testid="toilet-leave-pending-status"
-                className="flex items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-3 text-xs font-medium text-amber-200"
+                className="flex flex-col items-center justify-center gap-1 rounded-xl border border-amber-500/40 bg-amber-950/40 px-4 py-3.5 text-center"
               >
-                <Clock className="h-4 w-4 shrink-0 text-amber-400" />
-                <span>
-                  Notifikasi telah dikirim ke Guru, Pengawas &amp; Admin. Menunggu konfirmasi...
+                <div className="inline-flex items-center gap-2 text-sm font-bold text-amber-300">
+                  <Clock className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>Menunggu konfirmasi</span>
+                </div>
+                <span className="text-[11px] font-medium text-amber-200/90">
+                  Notifikasi telah dikirim ke Panitia, Guru, Pengawas &amp; Admin.
                 </span>
               </div>
             )}

@@ -6,6 +6,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertCircle, ArrowLeft, Clock, GraduationCap, XCircle } from 'lucide-react';
 import { AnimatedAppBackground } from './components/AnimatedAppBackground';
+import {
+  AutoFullscreenController,
+  FullscreenToggleButton,
+} from './components/FullscreenToggleButton';
 import { LandingPortal } from './components/LandingPortal';
 import { OfflineStatusBanner } from './components/OfflineStatusBanner';
 import { OpeningSplash } from './components/OpeningSplash';
@@ -21,6 +25,7 @@ import { CBTProvider, useCBT } from './context/CBTContext';
 import { PlatformProvider, usePlatform } from './context/PlatformContext';
 import { FirestoreErrorBoundary } from './components/FirestoreErrorBoundary';
 import type { PublicSchoolInfo } from './types/platform';
+import { installGlobalVoiceUnlock } from './utils/audioAlert';
 import { canSchoolAccessExamPortal } from './utils/multiSchool';
 import { registerExamServiceWorker } from './utils/offlineExamCache';
 
@@ -170,7 +175,10 @@ function SchoolPortalGate({
 
   if (!resolvedSchool) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+      <div className="relative flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+        <div className="fixed top-4 right-4 z-20">
+          <FullscreenToggleButton variant="landing" />
+        </div>
         <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
           <AlertCircle className="mx-auto h-9 w-9 text-rose-500" />
           <h1 className="mt-3 text-lg font-bold text-slate-900 dark:text-white">
@@ -198,7 +206,10 @@ function SchoolPortalGate({
     const isPending = resolvedSchool.status === 'pending';
     const isRejected = resolvedSchool.status === 'rejected';
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+      <div className="relative flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+        <div className="fixed top-4 right-4 z-20">
+          <FullscreenToggleButton variant="landing" />
+        </div>
         <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 text-center dark:border-slate-800 dark:bg-slate-900">
           {isPending ? (
             <Clock className="mx-auto h-9 w-9 text-amber-500" />
@@ -266,6 +277,7 @@ function SuperAdminLoginWithOpening() {
       {showSplash && (
         <OpeningSplash
           variant="super_admin"
+          logoUrl={publicStatus?.settings.platformLogoUrl}
           title={publicStatus?.settings.platformName || 'CerdasExam CBT'}
           subtitle="Kendali Pusat Multi-Sekolah · Login Akun Google"
           onComplete={handleComplete}
@@ -296,6 +308,7 @@ function PlatformGatewayWithOpening({
       {showSplash && (
         <OpeningSplash
           variant="platform"
+          logoUrl={publicStatus?.settings.platformLogoUrl}
           title={publicStatus?.settings.platformName || 'CerdasExam CBT'}
           subtitle={
             publicStatus?.settings.tagline ||
@@ -369,11 +382,16 @@ function MultiSchoolRouter() {
 export default function App() {
   useEffect(() => {
     void registerExamServiceWorker();
+    const uninstallVoiceUnlock = installGlobalVoiceUnlock();
+    return () => {
+      uninstallVoiceUnlock();
+    };
   }, []);
 
   return (
     <FirestoreErrorBoundary>
       <PlatformProvider>
+        <AutoFullscreenController />
         <AnimatedAppBackground />
         <MultiSchoolRouter />
       </PlatformProvider>

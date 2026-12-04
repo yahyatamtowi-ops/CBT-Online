@@ -19,6 +19,7 @@ import type {
   ViolationLog,
 } from '../types/cbt';
 import { filterActiveToiletRequests } from '../utils/cbtLogic';
+import { speakToiletRequestAlert } from '../utils/audioAlert';
 import {
   filterScopedLockedAttempts,
   filterScopedViolations,
@@ -293,7 +294,9 @@ export function StaffNotificationBar({
     if (newlyArrived.length === 0) return;
     for (const r of newlyArrived) knownToiletIdsRef.current.add(r.id);
     const newest = newlyArrived[0];
-    if (soundEnabled) playStaffChime('toilet');
+    if (soundEnabled) {
+      speakToiletRequestAlert(newest.studentName, newest.id);
+    }
     if (desktopPushEnabled) {
       dispatchBrowserNotification(
         `IZIN SISWA — ${newest.studentName} (${newest.className})`,

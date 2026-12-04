@@ -749,6 +749,27 @@ export function validateQrisImageDataUrl(dataUrl: string): { ok: boolean; error?
   return { ok: true };
 }
 
+export function validatePlatformLogoDataUrl(dataUrl: string): { ok: boolean; error?: string } {
+  const trimmed = (dataUrl || '').trim();
+  if (!trimmed) return { ok: true }; // empty resets to default application logo
+  const match = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      error: 'Logo aplikasi harus berformat PNG, JPEG, atau WebP yang valid.',
+    };
+  }
+  const b64 = match[2];
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes < 32 || approxBytes > 2 * 1024 * 1024) {
+    return {
+      ok: false,
+      error: 'Ukuran file logo aplikasi harus antara 32 byte hingga maksimal 2 MB.',
+    };
+  }
+  return { ok: true };
+}
+
 export function applyThemeAndFontToDocument(theme: Required<ThemeConfig>): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;

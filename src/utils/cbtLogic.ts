@@ -13,6 +13,7 @@ import type {
   StudentRecord,
   TeacherAccount,
   ToiletPermissionRequest,
+  ViolationLog,
 } from '../types/cbt';
 
 export const MIN_ESSAY_QUESTIONS = 5;
@@ -3623,6 +3624,8 @@ export function mergeSchoolCBTDatabases<T extends {
   attempts: ExamAttempt[];
   attemptResetMap?: Record<string, string>;
   security: GlobalSecurityConfig;
+  toiletRequests?: ToiletPermissionRequest[];
+  violations?: ViolationLog[];
 }>(local: T, remote: Partial<T>): T {
   const mergedResetMap = mergeAttemptResetMaps(
     local.attemptResetMap,
@@ -3659,6 +3662,58 @@ export function mergeSchoolCBTDatabases<T extends {
           )
       : local.questions;
 
+  // Monotonically merge toiletRequests (pending < confirmed < returned) so a stale
+  // server CBT snapshot can never downgrade an already-confirmed Izin back to pending.
+  const TOILET_RANK: Record<ToiletPermissionRequest['status'], number> = {
+    pending: 1,
+    confirmed: 2,
+    returned: 3,
+  };
+  let mergedToiletRequests = local.toiletRequests;
+  if (Array.isArray(local.toiletRequests) || Array.isArray(remote.toiletRequests)) {
+    const byId = new Map<string, ToiletPermissionRequest>();
+    for (const r of local.toiletRequests || []) {
+      if (r && r.id) byId.set(r.id, r);
+    }
+    for (const inc of remote.toiletRequests || []) {
+      if (!inc || !inc.id) continue;
+      const prev = byId.get(inc.id);
+      if (!prev) {
+        byId.set(inc.id, inc);
+        continue;
+      }
+      const prevRank = TOILET_RANK[prev.status] ?? 0;
+      const incRank = TOILET_RANK[inc.status] ?? 0;
+      if (
+        incRank > prevRank ||
+        (incRank === prevRank &&
+          (inc.confirmedAt !== prev.confirmedAt || inc.returnedAt !== prev.returnedAt))
+      ) {
+        byId.set(inc.id, { ...prev, ...inc });
+      }
+    }
+    mergedToiletRequests = Array.from(byId.values())
+      .sort((a, b) => (Date.parse(b.requestedAt) || 0) - (Date.parse(a.requestedAt) || 0))
+      .slice(0, 150);
+  }
+
+  // Deduplicate and preserve live violations across server CBT snapshot merges
+  let mergedViolations = local.violations;
+  if (Array.isArray(local.violations) || Array.isArray(remote.violations)) {
+    const byId = new Map<string, ViolationLog>();
+    for (const v of local.violations || []) {
+      if (v && v.id) byId.set(v.id, v);
+    }
+    for (const v of remote.violations || []) {
+      if (v && v.id && !byId.has(v.id)) {
+        byId.set(v.id, v);
+      }
+    }
+    mergedViolations = Array.from(byId.values())
+      .sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0))
+      .slice(0, 300);
+  }
+
   return {
     ...local,
     ...remote,
@@ -3667,6 +3722,8 @@ export function mergeSchoolCBTDatabases<T extends {
     questions: nextQuestions,
     attemptResetMap: mergedResetMap,
     attempts: mergedAttempts,
+    ...(mergedToiletRequests !== undefined ? { toiletRequests: mergedToiletRequests } : {}),
+    ...(mergedViolations !== undefined ? { violations: mergedViolations } : {}),
   };
 }
 

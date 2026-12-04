@@ -7,6 +7,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useCBT } from '../context/CBTContext';
+import { FullscreenToggleButton } from './FullscreenToggleButton';
 import { SchoolLogo } from './LandingPortal';
 
 export type StaffRole = 'teacher' | 'proctor';
@@ -60,8 +61,8 @@ export function StaffLoginPage({
       data-testid="staff-login-page"
       className="min-h-screen bg-slate-50/90 dark:bg-slate-950/95 text-slate-900 dark:text-slate-100 flex flex-col batik-shell"
     >
-      {/* Top Bar: Back to Student Portal */}
-      <div className="mx-auto w-full max-w-5xl px-4 pt-5 sm:px-6 flex items-center justify-between">
+      {/* Top Bar: Back to Student Portal + Fullscreen */}
+      <div className="mx-auto w-full max-w-5xl px-4 pt-5 sm:px-6 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={onBackToStudent}
@@ -70,6 +71,7 @@ export function StaffLoginPage({
           <ArrowLeft className="h-4 w-4 shrink-0" />
           <span>Kembali ke Portal Siswa</span>
         </button>
+        <FullscreenToggleButton variant="landing" />
       </div>
 
       {/* Centered Separate Staff Login View (Guru & Pengawas only) */}

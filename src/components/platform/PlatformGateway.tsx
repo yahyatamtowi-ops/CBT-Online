@@ -10,7 +10,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  GraduationCap,
   KeyRound,
   Link2,
   LogIn,
@@ -26,6 +25,8 @@ import {
   buildSchoolPortalPath,
   buildSuperAdminPath,
 } from '../../utils/multiSchool';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
+import { PlatformBrandLogo } from './PlatformBrandLogo';
 
 type GatewayTab = 'login' | 'register' | 'status';
 
@@ -197,8 +198,11 @@ export function PlatformGateway({
 
   return (
     <div className="batik-shell relative flex min-h-screen flex-col bg-slate-100/80 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Subtle floating top-right icon-only entry for Super Admin (no menu bar, no text) */}
-      <div className="pointer-events-none fixed top-4 right-4 z-30 sm:top-5 sm:right-6">
+      {/* Subtle floating top-right icon-only controls: Fullscreen + Super Admin (no menu bar, no text) */}
+      <div className="pointer-events-none fixed top-4 right-4 z-30 flex items-center gap-2 sm:top-5 sm:right-6">
+        <div className="pointer-events-auto">
+          <FullscreenToggleButton variant="icon" />
+        </div>
         <button
           type="button"
           onClick={() => navigate(buildSuperAdminPath())}
@@ -222,10 +226,15 @@ export function PlatformGateway({
                 setTab('login');
                 navigate('/');
               }}
-              className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs transition hover:bg-indigo-700"
+              className="rounded-xl transition hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
               aria-label={platformName}
             >
-              <GraduationCap className="h-6 w-6" />
+              <PlatformBrandLogo
+                logoUrl={publicStatus?.settings.platformLogoUrl}
+                platformName={platformName}
+                variant="platform"
+                size="md"
+              />
             </button>
             <h1 className="mt-3 text-lg font-bold tracking-tight text-slate-900 dark:text-white">
               {platformName}

@@ -37,6 +37,7 @@ import {
   isValidThemeFont,
   isValidThemeMode,
   REGULAR_LIMITS,
+  validatePlatformLogoDataUrl,
   validateQrisImageDataUrl,
 } from './proEntitlements.ts';
 import {
@@ -162,6 +163,7 @@ function createInitialRegistry(): PlatformRegistryFile {
     settings: {
       platformName: 'CerdasExam CBT',
       tagline: 'Platform Ujian Berbasis Komputer Multi-Sekolah Terpadu',
+      platformLogoUrl: '',
       allowSelfRegistration: true,
       defaultMaxStudents: REGULAR_LIMITS.maxStudents,
       announcementActive: false,
@@ -1457,6 +1459,13 @@ export class PlatformRegistryStore {
       }
     }
 
+    if (typeof patch.platformLogoUrl === 'string' && patch.platformLogoUrl.trim()) {
+      const logoCheck = validatePlatformLogoDataUrl(patch.platformLogoUrl);
+      if (!logoCheck.ok) {
+        return { ok: false, status: 400, error: logoCheck.error || 'Logo aplikasi tidak valid.' };
+      }
+    }
+
     const next: PlatformSettings = {
       platformName:
         typeof patch.platformName === 'string' && patch.platformName.trim().length >= 2
@@ -1466,6 +1475,10 @@ export class PlatformRegistryStore {
         typeof patch.tagline === 'string' && patch.tagline.trim().length >= 4
           ? patch.tagline.trim().slice(0, 180)
           : this.data.settings.tagline,
+      platformLogoUrl:
+        typeof patch.platformLogoUrl === 'string'
+          ? patch.platformLogoUrl.trim()
+          : this.data.settings.platformLogoUrl || '',
       allowSelfRegistration:
         typeof patch.allowSelfRegistration === 'boolean'
           ? patch.allowSelfRegistration

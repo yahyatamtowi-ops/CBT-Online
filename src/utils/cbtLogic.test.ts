@@ -2271,6 +2271,57 @@ test('0-soal regression: normalized class labels, packageId trimming, and non-de
   }
 });
 
+test('mergeSchoolCBTDatabases preserves confirmed Izin status when stale pending snapshot arrives', () => {
+  const localDb = createInitialSeedDatabase();
+  const remoteDb = createInitialSeedDatabase();
+
+  localDb.toiletRequests = [
+    {
+      id: 'izin-live-1',
+      attemptId: 'att-1',
+      packageId: 'pkg-1',
+      packageTitle: 'Ujian Biologi',
+      studentNisn: '0081000001',
+      studentName: 'Alya Putri',
+      className: 'X-IPA-1',
+      requestedAt: '2026-12-04T08:00:00.000Z',
+      confirmedAt: '2026-12-04T08:00:10.000Z',
+      confirmedBy: 'Ibu Pengawas',
+      status: 'confirmed',
+    },
+  ];
+
+  // Stale remote snapshot still says pending
+  remoteDb.toiletRequests = [
+    {
+      id: 'izin-live-1',
+      attemptId: 'att-1',
+      packageId: 'pkg-1',
+      packageTitle: 'Ujian Biologi',
+      studentNisn: '0081000001',
+      studentName: 'Alya Putri',
+      className: 'X-IPA-1',
+      requestedAt: '2026-12-04T08:00:00.000Z',
+      status: 'pending',
+    },
+  ];
+
+  const merged = mergeSchoolCBTDatabases(localDb, remoteDb);
+  assert.equal(merged.toiletRequests.length, 1);
+  assert.equal(merged.toiletRequests[0].status, 'confirmed');
+  assert.equal(merged.toiletRequests[0].confirmedBy, 'Ibu Pengawas');
+
+  // Conversely, when remote has confirmed and local is still pending, merged upgrades to confirmed
+  const localPendingDb = createInitialSeedDatabase();
+  localPendingDb.toiletRequests = remoteDb.toiletRequests;
+  const remoteConfirmedDb = createInitialSeedDatabase();
+  remoteConfirmedDb.toiletRequests = localDb.toiletRequests;
+
+  const mergedUp = mergeSchoolCBTDatabases(localPendingDb, remoteConfirmedDb);
+  assert.equal(mergedUp.toiletRequests[0].status, 'confirmed');
+  assert.equal(mergedUp.toiletRequests[0].confirmedBy, 'Ibu Pengawas');
+});
+
 
 
 

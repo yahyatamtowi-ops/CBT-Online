@@ -545,5 +545,48 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     instanceA.hydrateRegistryState(instanceB.exportRegistryState());
     assert.equal(instanceA.verifyBearerToken(`Bearer ${login.session.token}`), null);
   });
+
+  it('validates and persists platformLogoUrl without affecting individual school logos', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      sessionSecret: 'logo-isolation-test',
+      getEnvSuperAdmin: () => null,
+    });
+
+    const schoolBefore = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.ok(schoolBefore);
+    const originalSchoolLogo = schoolBefore.logoUrl;
+
+    // Reject SVG/invalid logo payload
+    const badRes = store.updateSettings(
+      { platformLogoUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+      'Super Admin Pusat'
+    );
+    assert.equal(badRes.ok, false);
+
+    // Accept valid PNG logo data URL
+    const validPng = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 7),
+    ]).toString('base64');
+    const logoDataUrl = `data:image/png;base64,${validPng}`;
+
+    const okRes = store.updateSettings({ platformLogoUrl: logoDataUrl }, 'Super Admin Pusat');
+    assert.equal(okRes.ok, true);
+    if (!okRes.ok) return;
+    assert.equal(okRes.settings.platformLogoUrl, logoDataUrl);
+    assert.equal(store.getPublicStatus().settings.platformLogoUrl, logoDataUrl);
+
+    // Individual school logo MUST remain completely unaffected!
+    const schoolAfter = store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun');
+    assert.equal(schoolAfter?.logoUrl, originalSchoolLogo);
+    assert.notEqual(schoolAfter?.logoUrl, logoDataUrl);
+
+    // Clearing resets platformLogoUrl back to empty default
+    const resetRes = store.updateSettings({ platformLogoUrl: '' }, 'Super Admin Pusat');
+    assert.equal(resetRes.ok, true);
+    assert.equal(store.getPublicStatus().settings.platformLogoUrl, '');
+  });
 });
+
 

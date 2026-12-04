@@ -15,6 +15,7 @@ import {
   computeStudentExamProgress,
   type AssignedExamProgressItem,
 } from '../../utils/cbtLogic';
+import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { SchoolLogo } from '../LandingPortal';
 import { ExamProgressBar, type ProgressTone } from './ExamProgressBar';
 
@@ -149,6 +150,7 @@ export function StudentExamDashboard({
             data-testid="student-header-actions"
             className="flex flex-wrap items-center gap-2 border-t border-slate-100 dark:border-slate-800 pt-2.5"
           >
+            <FullscreenToggleButton variant="header" />
             <button
               type="button"
               onClick={onLogout}
