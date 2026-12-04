@@ -613,6 +613,7 @@ export interface CBTProviderProps {
   children: React.ReactNode;
   school?: PublicSchoolInfo;
   platformSettings?: PlatformSettings | null;
+  preserveDocumentTheme?: boolean;
   externalAdminSession?: SchoolAdminAuthSession | null;
   onExternalAdminLogout?: () => void;
   onSyncSchoolAdminCredentials?: (payload: {
@@ -626,6 +627,7 @@ export function CBTProvider({
   children,
   school,
   platformSettings = null,
+  preserveDocumentTheme = false,
   externalAdminSession = null,
   onExternalAdminLogout,
   onSyncSchoolAdminCredentials,
@@ -740,10 +742,19 @@ export function CBTProvider({
   );
 
   // Sync global theme accent, font family, background animation, and light/dark mode onto <html> (strictly enforcing Default in Mode Reguler)
+  // Skipped when mounted inside Super Admin Cloud & Audit inspection so Master Admin's chosen theme is never overwritten.
   useEffect(() => {
+    if (preserveDocumentTheme) return;
     const effective = resolveEffectiveTheme(db.theme, isProActive);
     applyThemeAndFontToDocument(effective);
-  }, [db.theme.accent, db.theme.mode, db.theme.font, db.theme.backgroundAnimation, isProActive]);
+  }, [
+    preserveDocumentTheme,
+    db.theme.accent,
+    db.theme.mode,
+    db.theme.font,
+    db.theme.backgroundAnimation,
+    isProActive,
+  ]);
 
   // Live expiration watcher: flips isProActive automatically the moment proExpiresAt passes
   useEffect(() => {

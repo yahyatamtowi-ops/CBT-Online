@@ -23,9 +23,23 @@ export async function registerExamServiceWorker(): Promise<ServiceWorkerRegistra
     return null;
   }
   try {
+    // Proactively remove legacy v1 caches that may have cached stale dev/prod scripts
+    if ('caches' in window) {
+      const keys = await window.caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k === 'cerdasexam-app-shell-v1' || k === 'cerdasexam-runtime-v1')
+          .map((k) => window.caches.delete(k))
+      );
+    }
     const registration = await navigator.serviceWorker.register('/sw.js', {
       scope: '/',
+      updateViaCache: 'none',
     });
+    if (registration.waiting) {
+      registration.waiting.postMessage({ type: 'SKIP_WAITING' });
+    }
+    void registration.update().catch(() => {});
     return registration;
   } catch {
     return null;

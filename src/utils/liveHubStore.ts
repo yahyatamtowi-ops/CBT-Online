@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_SCHOOL_ID } from './multiSchool.ts';
 
+export const PLATFORM_LIVE_CHANNEL_ID = '__platform__';
+
 export type LiveHubEventKind =
   | 'violation_recorded'
   | 'toilet_request'
@@ -9,7 +11,8 @@ export type LiveHubEventKind =
   | 'attempt_updated'
   | 'attempt_reset'
   | 'attempts_cleared'
-  | 'cbt_content_updated';
+  | 'cbt_content_updated'
+  | 'platform_updated';
 
 export interface LiveHubRawRecord {
   id?: string;
@@ -28,6 +31,7 @@ export interface LiveHubEventPayload {
   deletedAttemptId?: string;
   deletedAttemptKey?: string;
   clearedAt?: string;
+  platformChange?: string;
 }
 
 export interface LiveHubSequencedEvent {
@@ -65,6 +69,7 @@ const ALLOWED_EVENT_KINDS = new Set<LiveHubEventKind>([
   'attempt_reset',
   'attempts_cleared',
   'cbt_content_updated',
+  'platform_updated',
 ]);
 
 const TOILET_STATUS_RANK: Record<string, number> = {

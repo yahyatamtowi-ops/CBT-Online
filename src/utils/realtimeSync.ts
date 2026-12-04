@@ -11,6 +11,8 @@ import {
   mergeExamAttempts,
 } from './cbtLogic';
 
+export const PLATFORM_LIVE_CHANNEL_ID = '__platform__';
+
 export type LiveExamEventKind =
   | 'violation_recorded'
   | 'toilet_request'
@@ -18,7 +20,8 @@ export type LiveExamEventKind =
   | 'attempt_updated'
   | 'attempt_reset'
   | 'attempts_cleared'
-  | 'cbt_content_updated';
+  | 'cbt_content_updated'
+  | 'platform_updated';
 
 export interface LiveExamEvent {
   eventId: string;
@@ -32,6 +35,7 @@ export interface LiveExamEvent {
   deletedAttemptId?: string;
   deletedAttemptKey?: string;
   clearedAt?: string;
+  platformChange?: string;
 }
 
 export interface LiveSnapshotPayload {

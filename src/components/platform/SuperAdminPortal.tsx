@@ -76,6 +76,7 @@ import { AuditBackupPanel } from '../admin/AuditBackupPanel';
 import { ScrollToTopButton } from '../ScrollToTopButton';
 import { ThemeFontSelector } from '../ThemeFontSelector';
 import { ProProofPreviewModal } from './ProProofPreviewModal';
+import { SuperAdminNotificationBar } from './SuperAdminNotificationBar';
 
 type SuperAdminTab = 'overview' | 'approvals' | 'schools' | 'pro' | 'audit_backup' | 'settings';
 
@@ -123,6 +124,8 @@ function StatusText({ status }: { status: SchoolApprovalStatus }) {
 
 export function SuperAdminPortal() {
   const {
+    publicStatus,
+    platformSyncTick,
     superAdminSession,
     navigate,
     logoutSuperAdmin,
@@ -306,6 +309,37 @@ export function SuperAdminPortal() {
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  // Real-time auto-refresh whenever another device or school mutates platform state (including Netlify)
+  useEffect(() => {
+    if (platformSyncTick === 0 || savingSettings) return;
+    void loadOverview();
+  }, [loadOverview, platformSyncTick, savingSettings]);
+
+  // Keep Master Admin's chosen theme, font, mode, and background animation strictly locked on <html>
+  // across every tab transition (including Menu Audit -> Cloud & Audit Sekolah).
+  useEffect(() => {
+    const src = settingsForm || publicStatus?.settings;
+    if (!src) return;
+    applyThemeAndFontToDocument({
+      mode: src.platformThemeMode || DEFAULT_THEME_MODE,
+      accent: src.platformThemeAccent || DEFAULT_THEME_ACCENT,
+      font: src.platformFontFamily || DEFAULT_THEME_FONT,
+      backgroundAnimation: src.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
+    });
+  }, [
+    activeTab,
+    auditSubTab,
+    selectedAuditSchoolId,
+    settingsForm?.platformThemeMode,
+    settingsForm?.platformThemeAccent,
+    settingsForm?.platformFontFamily,
+    settingsForm?.platformBackgroundAnimation,
+    publicStatus?.settings?.platformThemeMode,
+    publicStatus?.settings?.platformThemeAccent,
+    publicStatus?.settings?.platformFontFamily,
+    publicStatus?.settings?.platformBackgroundAnimation,
+  ]);
 
   const pendingSchools = useMemo(
     () => (overview?.schools || []).filter((s) => s.status === 'pending'),
@@ -671,21 +705,30 @@ export function SuperAdminPortal() {
 
   const handleSaveThemeFontOnly = async () => {
     if (!settingsForm) return;
-    setSavingSettings(true);
-    const res = await updatePlatformSettings({
+    const payload = {
       platformThemeMode: settingsForm.platformThemeMode || DEFAULT_THEME_MODE,
       platformThemeAccent: settingsForm.platformThemeAccent || DEFAULT_THEME_ACCENT,
       platformFontFamily: settingsForm.platformFontFamily || DEFAULT_THEME_FONT,
       platformBackgroundAnimation:
         settingsForm.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
-    });
+    };
+    setSavingSettings(true);
+    const res = await updatePlatformSettings(payload);
     setSavingSettings(false);
     if (!res.ok) {
       showToast('error', res.error || 'Gagal menyimpan pengaturan Tema, Font & Animasi Latar.');
       return;
     }
+    const saved = res.data || { ...settingsForm, ...payload };
+    applyThemeAndFontToDocument({
+      mode: saved.platformThemeMode || DEFAULT_THEME_MODE,
+      accent: saved.platformThemeAccent || DEFAULT_THEME_ACCENT,
+      font: saved.platformFontFamily || DEFAULT_THEME_FONT,
+      backgroundAnimation: saved.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
+    });
+    setSettingsForm((prev) => (prev ? { ...prev, ...saved } : prev));
+    setOverview((prev) => (prev ? { ...prev, settings: { ...prev.settings, ...saved } } : prev));
     showToast('success', 'Pengaturan Tema, Font & Animasi Latar Super Admin berhasil disimpan.');
-    await loadOverview();
   };
 
   const handleSaveSaPassword = async (e: React.FormEvent) => {
@@ -921,6 +964,22 @@ export function SuperAdminPortal() {
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                 <span className="hidden sm:inline">Segarkan</span>
               </button>
+              <SuperAdminNotificationBar
+                pendingSchools={pendingSchools}
+                pendingProRequests={pendingProRequests}
+                auditLogs={overview?.auditLogs || []}
+                loading={loading}
+                onRefresh={() => void loadOverview()}
+                onNavigateToApprovals={() => setActiveTab('approvals')}
+                onNavigateToProRequests={() => {
+                  setActiveTab('pro');
+                  setProSubTab('requests');
+                }}
+                onNavigateToAuditLogs={() => {
+                  setActiveTab('settings');
+                  setSettingsSubTab('logs');
+                }}
+              />
               <button
                 type="button"
                 onClick={() => setShowAddModal(true)}
@@ -2709,7 +2768,12 @@ export function SuperAdminPortal() {
                       </select>
                     </div>
 
-                    <CBTProvider key={`sa-audit-${selectedAuditSchool.id}`} school={selectedAuditSchool}>
+                    <CBTProvider
+                      key={`sa-audit-${selectedAuditSchool.id}`}
+                      school={selectedAuditSchool}
+                      platformSettings={publicStatus?.settings}
+                      preserveDocumentTheme={true}
+                    >
                       <AuditBackupPanel mode="super_admin" initialSubMenu="cloud" />
                     </CBTProvider>
                   </div>

@@ -1,16 +1,125 @@
-import { PlatformRegistryStore, type VerifiedBearerSession } from '../../src/utils/platformStore.ts';
+import { getStore } from '@netlify/blobs';
+import {
+  PlatformRegistryStore,
+  type PlatformRegistryFile,
+  type VerifiedBearerSession,
+} from '../../src/utils/platformStore.ts';
 import { verifySuperAdminGoogleIdToken } from '../../src/utils/googleIdTokenVerifier.ts';
+import {
+  applyLiveEventToHubState,
+  createEmptyLiveHubState,
+  PLATFORM_LIVE_CHANNEL_ID,
+  readLiveHubStateFromFile,
+  sanitizeLiveHubState,
+  writeLiveHubStateToFile,
+} from '../../src/utils/liveHubStore.ts';
+
+const PLATFORM_BLOB_STORE_NAME = 'cerdasexam-platform-registry-v1';
+const PLATFORM_BLOB_KEY = 'registry_v1';
+const LIVE_EVENTS_BLOB_STORE_NAME = 'cerdasexam-live-events-v1';
 
 const store = new PlatformRegistryStore({
   dataFilePath: '/tmp/cerdasexam-platform-registry.json',
 });
+
+function getPlatformBlobStore() {
+  try {
+    return getStore({
+      name: PLATFORM_BLOB_STORE_NAME,
+      consistency: 'strong',
+    });
+  } catch {
+    return null;
+  }
+}
+
+function getLiveEventsBlobStore() {
+  try {
+    return getStore({
+      name: LIVE_EVENTS_BLOB_STORE_NAME,
+      consistency: 'strong',
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function hydratePlatformStoreFromBlobs(): Promise<void> {
+  const blobStore = getPlatformBlobStore();
+  if (!blobStore) return;
+  try {
+    const raw = await blobStore.get(PLATFORM_BLOB_KEY, { type: 'json' });
+    if (raw) {
+      store.hydrateRegistryState(raw);
+    }
+  } catch {
+    // Fallback to local /tmp file state when Blobs is unavailable
+  }
+}
+
+async function persistPlatformStoreToBlobs(
+  platformChange?: string
+): Promise<void> {
+  const snapshot: PlatformRegistryFile = store.exportRegistryState();
+  const blobStore = getPlatformBlobStore();
+  if (blobStore) {
+    try {
+      await blobStore.setJSON(PLATFORM_BLOB_KEY, snapshot);
+    } catch {
+      // Fallback already persisted to /tmp by PlatformRegistryStore
+    }
+  }
+
+  if (platformChange) {
+    await emitPlatformLiveUpdate(platformChange);
+  }
+}
+
+async function emitPlatformLiveUpdate(platformChange: string): Promise<void> {
+  const event = {
+    eventId: `plat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    senderId: 'server-platform',
+    sentAt: new Date().toISOString(),
+    schoolId: PLATFORM_LIVE_CHANNEL_ID,
+    kind: 'platform_updated' as const,
+    platformChange,
+  };
+
+  const liveBlobStore = getLiveEventsBlobStore();
+  if (liveBlobStore) {
+    try {
+      const key = `hub_${PLATFORM_LIVE_CHANNEL_ID}`;
+      const existing = await liveBlobStore.get(key, { type: 'json' });
+      const prevState = existing
+        ? sanitizeLiveHubState(existing, PLATFORM_LIVE_CHANNEL_ID)
+        : createEmptyLiveHubState(PLATFORM_LIVE_CHANNEL_ID);
+      const applied = applyLiveEventToHubState(prevState, event);
+      if (applied.accepted) {
+        await liveBlobStore.setJSON(key, applied.state);
+      }
+      return;
+    } catch {
+      // Fall through to file store
+    }
+  }
+
+  try {
+    const prevState = readLiveHubStateFromFile(PLATFORM_LIVE_CHANNEL_ID);
+    const applied = applyLiveEventToHubState(prevState, event);
+    if (applied.accepted) {
+      writeLiveHubStateToFile(applied.state);
+    }
+  } catch {
+    // Non-blocking best-effort broadcast
+  }
+}
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
       ...(extraHeaders || {}),
     },
   });
@@ -73,6 +182,9 @@ export default async function handler(req: Request): Promise<Response> {
     return new Response(null, { status: 204 });
   }
 
+  // Always hydrate strongly-consistent registry state from Netlify Blobs before handling any route
+  await hydratePlatformStoreFromBlobs();
+
   // Public platform routes
   if (method === 'GET' && subpath === '/status') {
     return jsonResponse({ ok: true, ...store.getPublicStatus() });
@@ -102,6 +214,7 @@ export default async function handler(req: Request): Promise<Response> {
     const body = await readJsonBody(req);
     const result = store.registerSchool(body);
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_registered');
     return jsonResponse({ ok: true, school: result.school }, 201);
   }
 
@@ -113,6 +226,7 @@ export default async function handler(req: Request): Promise<Response> {
       displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('super_admin_bootstrapped');
     return jsonResponse(
       {
         ok: true,
@@ -134,6 +248,7 @@ export default async function handler(req: Request): Promise<Response> {
       password: String(body.password || ''),
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs();
     const status = store.getPublicStatus();
     return jsonResponse({
       ok: true,
@@ -160,6 +275,7 @@ export default async function handler(req: Request): Promise<Response> {
       photoUrl: verified.identity.photoUrl,
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs();
     return jsonResponse({
       ok: true,
       session: {
@@ -182,6 +298,7 @@ export default async function handler(req: Request): Promise<Response> {
       password: String(body.password || ''),
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs();
     return jsonResponse({
       ok: true,
       session: {
@@ -198,6 +315,7 @@ export default async function handler(req: Request): Promise<Response> {
 
   if (method === 'POST' && subpath === '/logout') {
     store.revokeBearerToken(req.headers.get('authorization') || undefined);
+    await persistPlatformStoreToBlobs();
     return jsonResponse({ ok: true });
   }
 
@@ -217,6 +335,7 @@ export default async function handler(req: Request): Promise<Response> {
       'school_admin'
     );
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_credentials_updated');
     return jsonResponse({ ok: true, school: result.school });
   }
 
@@ -234,6 +353,7 @@ export default async function handler(req: Request): Promise<Response> {
     const body = await readJsonBody(req);
     const result = store.submitProUpgradeRequest(session.schoolId!, body, session.displayName);
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('pro_request_submitted');
     return jsonResponse({ ok: true, request: result.request, school: result.school }, 201);
   }
 
@@ -266,6 +386,7 @@ export default async function handler(req: Request): Promise<Response> {
       autoApproveBySuperAdmin: session.displayName,
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_created');
     return jsonResponse({ ok: true, school: result.managedSchool }, 201);
   }
 
@@ -285,6 +406,7 @@ export default async function handler(req: Request): Promise<Response> {
       }
     );
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_status_updated');
     return jsonResponse({ ok: true, school: result.school });
   }
 
@@ -304,6 +426,7 @@ export default async function handler(req: Request): Promise<Response> {
       'super_admin'
     );
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_credentials_updated');
     return jsonResponse({ ok: true, school: result.school });
   }
 
@@ -316,6 +439,7 @@ export default async function handler(req: Request): Promise<Response> {
       const body = await readJsonBody(req);
       const result = store.updateSchoolDetails(schoolId, body, session.displayName);
       if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+      await persistPlatformStoreToBlobs('school_details_updated');
       return jsonResponse({ ok: true, school: result.school });
     }
     if (method === 'DELETE') {
@@ -323,6 +447,7 @@ export default async function handler(req: Request): Promise<Response> {
       if (session instanceof Response) return session;
       const result = store.deleteSchool(schoolId, session.displayName);
       if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+      await persistPlatformStoreToBlobs('school_deleted');
       return jsonResponse({ ok: true });
     }
   }
@@ -343,6 +468,7 @@ export default async function handler(req: Request): Promise<Response> {
       session.displayName
     );
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('pro_request_reviewed');
     return jsonResponse({ ok: true, request: result.request, school: result.school });
   }
 
@@ -352,6 +478,7 @@ export default async function handler(req: Request): Promise<Response> {
     const body = await readJsonBody(req);
     const result = store.updateSettings(body, session.displayName);
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('platform_settings_updated');
     return jsonResponse({ ok: true, settings: result.settings });
   }
 
@@ -366,6 +493,7 @@ export default async function handler(req: Request): Promise<Response> {
       newDisplayName: typeof body.newDisplayName === 'string' ? body.newDisplayName : undefined,
     });
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('super_admin_credentials_updated');
     return jsonResponse({ ok: true });
   }
 

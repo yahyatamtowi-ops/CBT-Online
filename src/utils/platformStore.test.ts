@@ -479,4 +479,71 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     assert.equal(revertedSchool?.proStatus, 'free');
     assert.equal(revertedSchool?.maxStudents, 108);
   });
+
+  it('verifies stateless HMAC bearer tokens across separate serverless instances and syncs theme/state via export/hydrate', () => {
+    const sharedSecret = 'netlify-multi-lambda-test-secret';
+    const instanceA = new PlatformRegistryStore({
+      dataFilePath: null,
+      sessionSecret: sharedSecret,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const login = instanceA.loginSuperAdminWithGoogle({
+      email: 'tamtowiyahya65@gmail.com',
+      displayName: 'Master Admin Google',
+      photoUrl: 'https://lh3.googleusercontent.com/avatar.png',
+    });
+    assert.equal(login.ok, true);
+    if (!login.ok) return;
+
+    assert.ok(login.session.token.startsWith('ce1.'));
+
+    // Instance A saves appearance settings
+    const saved = instanceA.updateSettings(
+      {
+        platformThemeMode: 'dark',
+        platformThemeAccent: 'emerald',
+        platformFontFamily: 'outfit',
+        platformBackgroundAnimation: 'aurora',
+      },
+      login.session.displayName
+    );
+    assert.equal(saved.ok, true);
+
+    // Brand-new Instance B (simulating another Netlify Lambda container or cold start)
+    const instanceB = new PlatformRegistryStore({
+      dataFilePath: null,
+      sessionSecret: sharedSecret,
+      getEnvSuperAdmin: () => null,
+    });
+
+    // Hydrate Blobs snapshot from Instance A into Instance B
+    const exported = instanceA.exportRegistryState();
+    assert.equal(instanceB.hydrateRegistryState(exported), true);
+
+    // Token issued by Instance A MUST stay valid on Instance B without logging out
+    const verified = instanceB.verifyBearerToken(`Bearer ${login.session.token}`);
+    assert.ok(verified);
+    assert.equal(verified.role, 'super_admin');
+    assert.equal(verified.email, 'tamtowiyahya65@gmail.com');
+    assert.equal(verified.authProvider, 'google');
+
+    // Hydrated appearance settings match Instance A
+    const pubStatus = instanceB.getPublicStatus();
+    assert.equal(pubStatus.settings.platformThemeMode, 'dark');
+    assert.equal(pubStatus.settings.platformThemeAccent, 'emerald');
+    assert.equal(pubStatus.settings.platformFontFamily, 'outfit');
+    assert.equal(pubStatus.settings.platformBackgroundAnimation, 'aurora');
+
+    // Tampered token MUST be rejected
+    const tampered = `${login.session.token.slice(0, -4)}AAAA`;
+    assert.equal(instanceB.verifyBearerToken(`Bearer ${tampered}`), null);
+
+    // Explicit logout on Instance B revokes token and propagates via export/hydrate back to Instance A
+    instanceB.revokeBearerToken(`Bearer ${login.session.token}`);
+    assert.equal(instanceB.verifyBearerToken(`Bearer ${login.session.token}`), null);
+    instanceA.hydrateRegistryState(instanceB.exportRegistryState());
+    assert.equal(instanceA.verifyBearerToken(`Bearer ${login.session.token}`), null);
+  });
 });
+

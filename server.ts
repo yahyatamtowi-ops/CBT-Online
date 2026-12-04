@@ -25,6 +25,7 @@ import {
   getDeltaEventsSince,
   isValidLiveEventPayload,
   normalizeLiveSchoolId,
+  PLATFORM_LIVE_CHANNEL_ID,
   toLiveHubSnapshot,
   type LiveHubEventPayload,
   type LiveHubPersistedState,
@@ -40,6 +41,63 @@ async function startServer() {
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '15mb' }));
+  app.use('/sw.js', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Real-Time Live Proctoring & Platform Event Hub (SSE + Delta Poll + Snapshot)
+  // Isolated per schoolId; `__platform__` relays global platform/theme/Pro updates.
+  // ---------------------------------------------------------------------------
+  interface SchoolLiveHub {
+    sseClients: Set<express.Response>;
+    state: LiveHubPersistedState;
+  }
+
+  const schoolLiveHubs = new Map<string, SchoolLiveHub>();
+
+  const getSchoolLiveHub = (rawSchoolId: unknown): SchoolLiveHub => {
+    const schoolId = normalizeLiveSchoolId(rawSchoolId);
+    let hub = schoolLiveHubs.get(schoolId);
+    if (!hub) {
+      hub = {
+        sseClients: new Set<express.Response>(),
+        state: createEmptyLiveHubState(schoolId),
+      };
+      schoolLiveHubs.set(schoolId, hub);
+    }
+    return hub;
+  };
+
+  const broadcastToSchoolHub = (hub: SchoolLiveHub, seq: number, event: LiveHubEventPayload) => {
+    if (hub.sseClients.size === 0) return;
+    const frame = `id: ${seq}\ndata: ${JSON.stringify({ type: 'live_event', seq, event })}\n\n`;
+    for (const client of hub.sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        hub.sseClients.delete(client);
+      }
+    }
+  };
+
+  const emitPlatformLiveEvent = (platformChange: string) => {
+    const hub = getSchoolLiveHub(PLATFORM_LIVE_CHANNEL_ID);
+    const event: LiveHubEventPayload = {
+      eventId: `plat-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: 'server-platform',
+      sentAt: new Date().toISOString(),
+      schoolId: PLATFORM_LIVE_CHANNEL_ID,
+      kind: 'platform_updated',
+      platformChange,
+    };
+    const applied = applyLiveEventToHubState(hub.state, event);
+    hub.state = applied.state;
+    if (applied.accepted) {
+      broadcastToSchoolHub(hub, applied.seq, applied.scopedEvent);
+    }
+  };
 
   // ---------------------------------------------------------------------------
   // Multi-School Platform Registry & Auth API (Super Admin Pusat + Admin Sekolah)
@@ -111,6 +169,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('school_registered');
     res.status(201).json({ ok: true, school: result.school });
   });
 
@@ -286,6 +345,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('pro_request_submitted');
     res.status(201).json({ ok: true, request: result.request, school: result.school });
   });
 
@@ -310,6 +370,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('pro_request_reviewed');
     res.json({ ok: true, request: result.request, school: result.school });
   });
 
@@ -338,6 +399,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('school_created');
     res.status(201).json({ ok: true, school: result.managedSchool });
   });
 
@@ -365,6 +427,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('school_status_updated');
     res.json({ ok: true, school: result.school });
   });
 
@@ -381,6 +444,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('school_details_updated');
     res.json({ ok: true, school: result.school });
   });
 
@@ -419,6 +483,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('school_deleted');
     res.json({ ok: true });
   });
 
@@ -431,6 +496,7 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('platform_settings_updated');
     res.json({ ok: true, settings: result.settings });
   });
 
@@ -454,44 +520,9 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    emitPlatformLiveEvent('super_admin_credentials_updated');
     res.json({ ok: true });
   });
-
-  // ---------------------------------------------------------------------------
-  // Real-Time Live Proctoring Event Hub (SSE + Delta Poll + Buffered Snapshot)
-  // Isolated per schoolId so multi-school exam monitoring never leaks across tenants.
-  // ---------------------------------------------------------------------------
-  interface SchoolLiveHub {
-    sseClients: Set<express.Response>;
-    state: LiveHubPersistedState;
-  }
-
-  const schoolLiveHubs = new Map<string, SchoolLiveHub>();
-
-  const getSchoolLiveHub = (rawSchoolId: unknown): SchoolLiveHub => {
-    const schoolId = normalizeLiveSchoolId(rawSchoolId);
-    let hub = schoolLiveHubs.get(schoolId);
-    if (!hub) {
-      hub = {
-        sseClients: new Set<express.Response>(),
-        state: createEmptyLiveHubState(schoolId),
-      };
-      schoolLiveHubs.set(schoolId, hub);
-    }
-    return hub;
-  };
-
-  const broadcastToSchoolHub = (hub: SchoolLiveHub, seq: number, event: LiveHubEventPayload) => {
-    if (hub.sseClients.size === 0) return;
-    const frame = `id: ${seq}\ndata: ${JSON.stringify({ type: 'live_event', seq, event })}\n\n`;
-    for (const client of hub.sseClients) {
-      try {
-        client.write(frame);
-      } catch {
-        hub.sseClients.delete(client);
-      }
-    }
-  };
 
   app.get('/api/live-events', (req, res) => {
     const schoolId = normalizeLiveSchoolId(req.query.schoolId);
@@ -774,7 +805,11 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: hmrDisabled ? false : { server: httpServer },
-        watch: hmrDisabled ? null : undefined,
+        watch: hmrDisabled
+          ? null
+          : {
+              ignored: ['**/.data/**', '**/.playwright-cli/**'],
+            },
       },
       appType: 'spa',
     });

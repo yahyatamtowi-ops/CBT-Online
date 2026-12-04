@@ -39,7 +39,11 @@ import {
   REGULAR_LIMITS,
   validateQrisImageDataUrl,
 } from './proEntitlements.ts';
-import { getAuthorizedSuperAdminEmails } from './googleIdTokenVerifier.ts';
+import {
+  DEFAULT_SUPER_ADMIN_EMAIL,
+  getAuthorizedSuperAdminEmails,
+  getFirebaseProjectId,
+} from './googleIdTokenVerifier.ts';
 
 const DEFAULT_SCHOOL_LOGO = '/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png';
 
@@ -54,13 +58,19 @@ interface StoredSchoolRecord extends ManagedSchoolRecord {
   adminPasswordHash: string;
 }
 
-interface PlatformRegistryFile {
+export interface RevokedSessionRecord {
+  jti: string;
+  exp: number;
+}
+
+export interface PlatformRegistryFile {
   version: number;
   superAdmin: StoredSuperAdmin | null;
   settings: PlatformSettings;
   schools: StoredSchoolRecord[];
   proRequests: ProUpgradeRequest[];
   auditLogs: PlatformAuditEntry[];
+  revokedJtis?: RevokedSessionRecord[];
 }
 
 export interface VerifiedBearerSession {
@@ -232,21 +242,89 @@ function createInitialRegistry(): PlatformRegistryFile {
 
 export interface PlatformStoreOptions {
   dataFilePath?: string | null;
+  sessionSecret?: string;
   getEnvSuperAdmin?: () => { username: string; password: string; displayName: string } | null;
+}
+
+interface SignedTokenPayload {
+  jti: string;
+  role: 'super_admin' | 'school_admin';
+  username: string;
+  displayName: string;
+  email?: string;
+  photoUrl?: string;
+  authProvider?: 'google' | 'password';
+  schoolId?: string;
+  schoolSlug?: string;
+  exp: number;
+}
+
+function resolveSessionSigningKey(customSecret?: string): Buffer {
+  const explicit = (customSecret || process.env.PLATFORM_SESSION_SECRET || '').trim();
+  if (explicit) {
+    return crypto.createHash('sha256').update(`cerdasexam:session:v1:${explicit}`).digest();
+  }
+  const envPass = (process.env.SUPER_ADMIN_PASSWORD || '').trim();
+  const projectId = getFirebaseProjectId();
+  const material = `cerdasexam:session:v1:${projectId}:${DEFAULT_SUPER_ADMIN_EMAIL}:${envPass || 'default-key'}`;
+  return crypto.createHash('sha256').update(material).digest();
+}
+
+function encodeBase64Url(input: Buffer | string): string {
+  const buf = typeof input === 'string' ? Buffer.from(input, 'utf8') : input;
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function decodeBase64Url(segment: string): Buffer {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + pad, 'base64');
+}
+
+function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parsed = raw as Partial<PlatformRegistryFile>;
+  if (!Array.isArray(parsed.schools)) return null;
+  const initial = createInitialRegistry();
+  const now = Date.now();
+  const revokedJtis = Array.isArray(parsed.revokedJtis)
+    ? parsed.revokedJtis
+        .filter(
+          (item): item is RevokedSessionRecord =>
+            Boolean(item) &&
+            typeof item.jti === 'string' &&
+            item.jti.length > 0 &&
+            typeof item.exp === 'number' &&
+            item.exp > now
+        )
+        .slice(-200)
+    : [];
+  return {
+    version: 1,
+    superAdmin: parsed.superAdmin ?? null,
+    settings: { ...initial.settings, ...(parsed.settings || {}) },
+    schools: parsed.schools.length > 0 ? parsed.schools : initial.schools,
+    proRequests: Array.isArray(parsed.proRequests) ? parsed.proRequests : [],
+    auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    revokedJtis,
+  };
 }
 
 export class PlatformRegistryStore {
   private data: PlatformRegistryFile;
   private readonly dataFilePath: string | null;
+  private readonly signingKey: Buffer;
   private readonly getEnvSuperAdmin: () => {
     username: string;
     password: string;
     displayName: string;
   } | null;
   private readonly sessions = new Map<string, VerifiedBearerSession>();
+  private readonly revokedJtis = new Map<string, number>();
 
   constructor(options: PlatformStoreOptions = {}) {
     this.dataFilePath = options.dataFilePath ?? null;
+    this.signingKey = resolveSessionSigningKey(options.sessionSecret);
     this.getEnvSuperAdmin =
       options.getEnvSuperAdmin ??
       (() => {
@@ -259,7 +337,45 @@ export class PlatformRegistryStore {
         };
       });
     this.data = this.load();
+    this.syncRevokedMapFromData();
     this.reconcileExpiredProSubscriptions();
+  }
+
+  private syncRevokedMapFromData(): void {
+    const now = Date.now();
+    for (const [jti, exp] of this.revokedJtis.entries()) {
+      if (exp <= now) this.revokedJtis.delete(jti);
+    }
+    if (Array.isArray(this.data.revokedJtis)) {
+      for (const item of this.data.revokedJtis) {
+        if (item && typeof item.jti === 'string' && typeof item.exp === 'number' && item.exp > now) {
+          this.revokedJtis.set(item.jti, item.exp);
+        }
+      }
+    }
+  }
+
+  public exportRegistryState(): PlatformRegistryFile {
+    const now = Date.now();
+    const activeRevoked: RevokedSessionRecord[] = [];
+    for (const [jti, exp] of this.revokedJtis.entries()) {
+      if (exp > now) activeRevoked.push({ jti, exp });
+    }
+    return JSON.parse(
+      JSON.stringify({
+        ...this.data,
+        revokedJtis: activeRevoked.slice(-200),
+      })
+    ) as PlatformRegistryFile;
+  }
+
+  public hydrateRegistryState(raw: unknown): boolean {
+    const sanitized = sanitizeRegistryFile(raw);
+    if (!sanitized) return false;
+    this.data = sanitized;
+    this.syncRevokedMapFromData();
+    this.reconcileExpiredProSubscriptions();
+    return true;
   }
 
   /**
@@ -309,18 +425,8 @@ export class PlatformRegistryStore {
       try {
         if (fs.existsSync(this.dataFilePath)) {
           const raw = fs.readFileSync(this.dataFilePath, 'utf8');
-          const parsed = JSON.parse(raw) as Partial<PlatformRegistryFile>;
-          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.schools)) {
-            const initial = createInitialRegistry();
-            return {
-              version: 1,
-              superAdmin: parsed.superAdmin ?? null,
-              settings: { ...initial.settings, ...(parsed.settings || {}) },
-              schools: parsed.schools.length > 0 ? parsed.schools : initial.schools,
-              proRequests: Array.isArray(parsed.proRequests) ? parsed.proRequests : [],
-              auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-            };
-          }
+          const sanitized = sanitizeRegistryFile(JSON.parse(raw));
+          if (sanitized) return sanitized;
         }
       } catch {
         // fallback to fresh registry
@@ -336,7 +442,7 @@ export class PlatformRegistryStore {
     try {
       const dir = path.dirname(this.dataFilePath);
       fs.mkdirSync(dir, { recursive: true });
-      const tmpPath = `${this.dataFilePath}.tmp`;
+      const tmpPath = `${this.dataFilePath}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, JSON.stringify(target, null, 2), 'utf8');
       fs.renameSync(tmpPath, this.dataFilePath);
     } catch {
@@ -365,12 +471,66 @@ export class PlatformRegistryStore {
     ].slice(0, 250);
   }
 
+  private signTokenPayload(payload: SignedTokenPayload): string {
+    const encodedPayload = encodeBase64Url(JSON.stringify(payload));
+    const signingInput = `ce1.${encodedPayload}`;
+    const sig = crypto.createHmac('sha256', this.signingKey).update(signingInput).digest();
+    return `${signingInput}.${encodeBase64Url(sig)}`;
+  }
+
+  private parseSignedToken(token: string): SignedTokenPayload | null {
+    const parts = token.split('.');
+    if (parts.length !== 3 || parts[0] !== 'ce1') return null;
+    const [, encodedPayload, encodedSig] = parts;
+    if (!encodedPayload || !encodedSig) return null;
+    try {
+      const signingInput = `ce1.${encodedPayload}`;
+      const expectedSig = crypto
+        .createHmac('sha256', this.signingKey)
+        .update(signingInput)
+        .digest();
+      const actualSig = decodeBase64Url(encodedSig);
+      if (actualSig.length !== expectedSig.length) return null;
+      if (!crypto.timingSafeEqual(actualSig, expectedSig)) return null;
+
+      const parsed = JSON.parse(decodeBase64Url(encodedPayload).toString('utf8')) as Partial<SignedTokenPayload>;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof parsed.jti !== 'string' ||
+        (parsed.role !== 'super_admin' && parsed.role !== 'school_admin') ||
+        typeof parsed.username !== 'string' ||
+        typeof parsed.displayName !== 'string' ||
+        typeof parsed.exp !== 'number' ||
+        !Number.isFinite(parsed.exp)
+      ) {
+        return null;
+      }
+      return parsed as SignedTokenPayload;
+    } catch {
+      return null;
+    }
+  }
+
   private issueSession(params: Omit<VerifiedBearerSession, 'token' | 'expiresAt'>): VerifiedBearerSession {
-    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
+    const payload: SignedTokenPayload = {
+      jti: crypto.randomBytes(12).toString('hex'),
+      role: params.role,
+      username: params.username,
+      displayName: params.displayName,
+      email: params.email,
+      photoUrl: params.photoUrl,
+      authProvider: params.authProvider,
+      schoolId: params.schoolId,
+      schoolSlug: params.schoolSlug,
+      exp: expiresAt,
+    };
+    const token = this.signTokenPayload(payload);
     const session: VerifiedBearerSession = {
       ...params,
       token,
-      expiresAt: Date.now() + 12 * 60 * 60 * 1000, // 12 hours
+      expiresAt,
     };
     this.sessions.set(token, session);
     // Prune expired sessions
@@ -387,9 +547,39 @@ export class PlatformRegistryStore {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
     const token = authHeader.slice(7).trim();
     if (!token) return null;
+
+    const now = Date.now();
+    // Always verify stateless HMAC token first when present so revocations apply consistently across instances
+    if (token.startsWith('ce1.')) {
+      const payload = this.parseSignedToken(token);
+      if (!payload || payload.exp <= now) {
+        this.sessions.delete(token);
+        return null;
+      }
+      const revokedExp = this.revokedJtis.get(payload.jti);
+      if (revokedExp && revokedExp > now) {
+        this.sessions.delete(token);
+        return null;
+      }
+      const session: VerifiedBearerSession = {
+        token,
+        role: payload.role,
+        username: payload.username,
+        displayName: payload.displayName,
+        email: payload.email,
+        photoUrl: payload.photoUrl,
+        authProvider: payload.authProvider,
+        schoolId: payload.schoolId,
+        schoolSlug: payload.schoolSlug,
+        expiresAt: payload.exp,
+      };
+      this.sessions.set(token, session);
+      return session;
+    }
+
     const session = this.sessions.get(token);
     if (!session) return null;
-    if (session.expiresAt <= Date.now()) {
+    if (session.expiresAt <= now) {
       this.sessions.delete(token);
       return null;
     }
@@ -399,7 +589,21 @@ export class PlatformRegistryStore {
   public revokeBearerToken(authHeader?: string): void {
     if (!authHeader || !authHeader.startsWith('Bearer ')) return;
     const token = authHeader.slice(7).trim();
-    if (token) this.sessions.delete(token);
+    if (!token) return;
+    this.sessions.delete(token);
+    if (token.startsWith('ce1.')) {
+      const payload = this.parseSignedToken(token);
+      if (payload && payload.exp > Date.now()) {
+        this.revokedJtis.set(payload.jti, payload.exp);
+        const now = Date.now();
+        const pruned = Array.from(this.revokedJtis.entries())
+          .filter(([, exp]) => exp > now)
+          .map(([jti, exp]) => ({ jti, exp }))
+          .slice(-200);
+        this.data.revokedJtis = pruned;
+        this.persist();
+      }
+    }
   }
 
   public getPublicStatus(): PlatformPublicStatus {

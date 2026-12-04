@@ -29,9 +29,17 @@ import {
   applyThemeAndFontToDocument,
   resolveEffectiveTheme,
 } from '../utils/proEntitlements';
-import { googleSignOut } from '../lib/firebase';
+import {
+  PLATFORM_LIVE_CHANNEL_ID,
+  subscribeToLiveExamEvents,
+} from '../utils/realtimeSync';
+import { onAuthStateChanged } from 'firebase/auth';
+import { firebaseAuth, googleSignOut } from '../lib/firebase';
 
 const PUBLIC_SCHOOLS_MIRROR_KEY = 'cerdasexam_platform_schools_mirror_v1';
+const PLATFORM_BROADCAST_CHANNEL = 'cerdasexam_platform_sync_v1';
+// Non-sensitive flag only (never stores tokens) indicating Google Master Admin did not explicitly sign out
+const SA_GOOGLE_ACTIVE_FLAG_KEY = 'cerdasexam_sa_google_active_v1';
 
 interface ApiResult<T = void> {
   ok: boolean;
@@ -45,6 +53,7 @@ interface PlatformContextValue {
   publicStatus: PlatformPublicStatus | null;
   publicSchools: PublicSchoolInfo[];
   loadingPlatform: boolean;
+  platformSyncTick: number;
   superAdminSession: SuperAdminAuthSession | null;
   schoolAdminSession: SchoolAdminAuthSession | null;
   activeSchoolAdminSchool: PublicSchoolInfo | null;
@@ -221,12 +230,24 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     readLocalSchoolsMirror()
   );
   const [loadingPlatform, setLoadingPlatform] = useState<boolean>(true);
+  const [platformSyncTick, setPlatformSyncTick] = useState<number>(0);
   // Bearer tokens live strictly in memory (never written to localStorage/sessionStorage)
   const [superAdminSession, setSuperAdminSession] = useState<SuperAdminAuthSession | null>(null);
   const [schoolAdminSession, setSchoolAdminSession] = useState<SchoolAdminAuthSession | null>(null);
   const [activeSchoolAdminSchool, setActiveSchoolAdminSchool] = useState<PublicSchoolInfo | null>(
     null
   );
+
+  const notifyLocalPlatformTabs = useCallback((reason: string) => {
+    if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+    try {
+      const bc = new BroadcastChannel(PLATFORM_BROADCAST_CHANNEL);
+      bc.postMessage({ type: 'platform_updated', reason, ts: Date.now() });
+      bc.close();
+    } catch {
+      // Ignore unsupported BroadcastChannel contexts
+    }
+  }, []);
 
   const syncRouteFromWindow = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -250,7 +271,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   // Apply Super Admin / Platform theme & font when viewing Gateway or Super Admin console
   useEffect(() => {
-    const insideSchoolPortal = route.kind === 'school_portal' || Boolean(schoolAdminSession);
+    const insideSchoolPortal =
+      route.kind === 'school_portal' ||
+      (route.kind !== 'super_admin' && Boolean(schoolAdminSession));
     if (insideSchoolPortal) return;
     const settings = publicStatus?.settings;
     const resolved = resolveEffectiveTheme(
@@ -288,8 +311,14 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const refreshPublicPlatform = useCallback(async () => {
     try {
       const [statusRes, schoolsRes] = await Promise.all([
-        fetch('/api/platform/status', { headers: { Accept: 'application/json' } }),
-        fetch('/api/platform/schools/public', { headers: { Accept: 'application/json' } }),
+        fetch('/api/platform/status', {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        }),
+        fetch('/api/platform/schools/public', {
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        }),
       ]);
       if (statusRes.ok) {
         const { isJson, data: statusJson } = await parseJsonSafe(statusRes);
@@ -310,6 +339,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           const list = schoolsJson.schools as PublicSchoolInfo[];
           setPublicSchools(list);
           writeLocalSchoolsMirror(list);
+          setActiveSchoolAdminSchool((prev) => {
+            if (!prev) return prev;
+            const latest = list.find((s) => s.id === prev.id);
+            return latest || prev;
+          });
         }
       }
     } catch {
@@ -322,6 +356,71 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void refreshPublicPlatform();
+  }, [refreshPublicPlatform]);
+
+  // Real-time platform sync across Express SSE, Netlify Blobs delta polling, and same-browser tabs
+  useEffect(() => {
+    let lastRefreshAt = 0;
+    const triggerLiveRefresh = () => {
+      const now = Date.now();
+      if (now - lastRefreshAt < 400) return;
+      lastRefreshAt = now;
+      void refreshPublicPlatform();
+      setPlatformSyncTick((prev) => prev + 1);
+    };
+
+    const unsubscribeLive = subscribeToLiveExamEvents({
+      schoolId: PLATFORM_LIVE_CHANNEL_ID,
+      onEvent: (evt) => {
+        if (evt.kind === 'platform_updated') {
+          triggerLiveRefresh();
+        }
+      },
+    });
+
+    let bc: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+      try {
+        bc = new BroadcastChannel(PLATFORM_BROADCAST_CHANNEL);
+        bc.onmessage = (msg) => {
+          if (msg.data && typeof msg.data === 'object' && msg.data.type === 'platform_updated') {
+            triggerLiveRefresh();
+          }
+        };
+      } catch {
+        bc = null;
+      }
+    }
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void refreshPublicPlatform();
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', handleVisibilityOrFocus);
+      window.addEventListener('online', handleVisibilityOrFocus);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    }
+
+    return () => {
+      unsubscribeLive();
+      if (bc) {
+        try {
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', handleVisibilityOrFocus);
+        window.removeEventListener('online', handleVisibilityOrFocus);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+    };
   }, [refreshPublicPlatform]);
 
   const lookupSchool = useCallback(
@@ -459,6 +558,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
           body: JSON.stringify({ idToken }),
+          cache: 'no-store',
         });
         const { isJson, data: json } = await parseJsonSafe(res);
         if (!res.ok || !isJson || !json.ok || !json.session) {
@@ -472,6 +572,11 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         }
         const sess = json.session as SuperAdminAuthSession;
         setSuperAdminSession(sess);
+        try {
+          window.sessionStorage.setItem(SA_GOOGLE_ACTIVE_FLAG_KEY, '1');
+        } catch {
+          // ignore storage errors
+        }
         return { ok: true, data: sess };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat saat memverifikasi Akun Google.' };
@@ -480,9 +585,45 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  // If browser reloads on /super-admin while Google Master Admin is still signed in (and did not click logout),
+  // seamlessly re-verify their Firebase Google ID token on the server without storing any bearer token in storage.
+  useEffect(() => {
+    if (route.kind !== 'super_admin' || superAdminSession) return;
+    let shouldRestore = false;
+    try {
+      shouldRestore = window.sessionStorage.getItem(SA_GOOGLE_ACTIVE_FLAG_KEY) === '1';
+    } catch {
+      shouldRestore = false;
+    }
+    if (!shouldRestore) return;
+
+    let cancelled = false;
+    const unsubscribe = onAuthStateChanged(firebaseAuth, (user) => {
+      if (cancelled || !user) return;
+      void user
+        .getIdToken(false)
+        .then((idToken) => {
+          if (cancelled || !idToken) return;
+          return loginSuperAdminWithGoogle(idToken);
+        })
+        .catch(() => {
+          // Stay on Google login screen if silent re-auth fails
+        });
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [loginSuperAdminWithGoogle, route.kind, superAdminSession]);
+
   const logoutSuperAdmin = useCallback(async () => {
     const token = superAdminSession?.token;
     const usedGoogle = superAdminSession?.authProvider === 'google';
+    try {
+      window.sessionStorage.removeItem(SA_GOOGLE_ACTIVE_FLAG_KEY);
+    } catch {
+      // ignore
+    }
     setSuperAdminSession(null);
     if (token) {
       try {
@@ -672,6 +813,30 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     [refreshPublicPlatform, schoolAdminSession?.token]
   );
 
+  const refreshGoogleSuperAdminSession = useCallback(async (): Promise<SuperAdminAuthSession | null> => {
+    try {
+      const user = firebaseAuth.currentUser;
+      if (!user) return null;
+      const freshIdToken = await user.getIdToken(true);
+      if (!freshIdToken) return null;
+      const res = await fetch('/api/platform/super-admin/google-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ idToken: freshIdToken }),
+        cache: 'no-store',
+      });
+      const { isJson, data: json } = await parseJsonSafe(res);
+      if (res.ok && isJson && json.ok && json.session) {
+        const renewed = json.session as SuperAdminAuthSession;
+        setSuperAdminSession(renewed);
+        return renewed;
+      }
+    } catch {
+      // Silent fallback to normal 401 handling
+    }
+    return null;
+  }, []);
+
   const superAdminFetch = useCallback(
     async (
       url: string,
@@ -684,22 +849,38 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           json: { error: 'Sesi Super Admin Pusat belum aktif.' },
         };
       }
-      const res = await fetch(url, {
-        ...init,
-        headers: {
-          Accept: 'application/json',
-          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-          ...(init.headers || {}),
-          Authorization: `Bearer ${superAdminSession.token}`,
-        },
-      });
-      const { isJson, data: json } = await parseJsonSafe(res);
-      if (res.status === 401) {
+      const performRequest = async (bearerToken: string) => {
+        const res = await fetch(url, {
+          ...init,
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+            ...(init.headers || {}),
+            Authorization: `Bearer ${bearerToken}`,
+          },
+        });
+        const { isJson, data: json } = await parseJsonSafe(res);
+        return { res, isJson, json };
+      };
+
+      let attempt = await performRequest(superAdminSession.token);
+      if (attempt.res.status === 401 && superAdminSession.authProvider === 'google') {
+        const renewed = await refreshGoogleSuperAdminSession();
+        if (renewed?.token) {
+          attempt = await performRequest(renewed.token);
+        }
+      }
+      if (attempt.res.status === 401) {
         setSuperAdminSession(null);
       }
-      return { ok: res.ok && isJson && Boolean(json.ok), json, status: res.status };
+      return {
+        ok: attempt.res.ok && attempt.isJson && Boolean(attempt.json.ok),
+        json: attempt.json,
+        status: attempt.res.status,
+      };
     },
-    [superAdminSession?.token]
+    [refreshGoogleSuperAdminSession, superAdminSession?.authProvider, superAdminSession?.token]
   );
 
   const fetchSuperAdminOverview = useCallback(async (): Promise<
@@ -928,13 +1109,20 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         if (!ok || !json.settings) {
           return { ok: false, error: String(json.error || 'Gagal menyimpan pengaturan pusat.') };
         }
-        await refreshPublicPlatform();
-        return { ok: true, data: json.settings as PlatformSettings };
+        const savedSettings = json.settings as PlatformSettings;
+        setPublicStatus((prev) =>
+          prev
+            ? { ...prev, settings: savedSettings }
+            : prev
+        );
+        notifyLocalPlatformTabs('platform_settings_updated');
+        void refreshPublicPlatform();
+        return { ok: true, data: savedSettings };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat.' };
       }
     },
-    [refreshPublicPlatform, superAdminFetch]
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
   );
 
   const changeSuperAdminPassword = useCallback(
@@ -982,6 +1170,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         publicStatus,
         publicSchools,
         loadingPlatform,
+        platformSyncTick,
         superAdminSession,
         schoolAdminSession,
         activeSchoolAdminSchool,

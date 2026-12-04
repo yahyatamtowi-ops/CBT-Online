@@ -135,7 +135,30 @@ test('liveHubStore: applies violation & toilet_request events with monotonic seq
 
 test('liveHubStore: validates payload and normalizes school IDs safely', () => {
   assert.equal(normalizeLiveSchoolId('School-SMA-1!@#'), 'school-sma-1');
+  assert.equal(normalizeLiveSchoolId('__platform__'), '__platform__');
   assert.equal(isValidLiveEventPayload({ eventId: 'e1', kind: 'violation_recorded' }), true);
+  assert.equal(isValidLiveEventPayload({ eventId: 'e2', kind: 'platform_updated' }), true);
   assert.equal(isValidLiveEventPayload({ eventId: 'e1', kind: 'invalid_kind' }), false);
   assert.equal(isValidLiveEventPayload(null), false);
+
+  const hub = createEmptyLiveHubState('__platform__');
+  const applied = applyLiveEventToHubState(
+    hub,
+    {
+      eventId: 'plat-1',
+      senderId: 'server-platform',
+      sentAt: '2026-12-04T10:00:00.000Z',
+      schoolId: '__platform__',
+      kind: 'platform_updated',
+      platformChange: 'platform_settings_updated',
+    },
+    5000
+  );
+  assert.equal(applied.accepted, true);
+  assert.equal(applied.seq, 1);
+  const delta = getDeltaEventsSince(applied.state, 0);
+  assert.equal(delta.events.length, 1);
+  assert.equal(delta.events[0].event.kind, 'platform_updated');
+  assert.equal(delta.events[0].event.platformChange, 'platform_settings_updated');
 });
+
