@@ -1,5 +1,10 @@
 import { getStore } from '@netlify/blobs';
 import {
+  isPostgresConfigured,
+  readPlatformRegistryFromPostgres,
+  writePlatformRegistryToPostgres,
+} from '../../src/db/postgresPool.ts';
+import {
   PlatformRegistryStore,
   type PlatformRegistryFile,
   type VerifiedBearerSession,
@@ -45,6 +50,17 @@ function getLiveEventsBlobStore() {
 }
 
 async function hydratePlatformStoreFromBlobs(): Promise<void> {
+  if (isPostgresConfigured()) {
+    try {
+      const pgRaw = await readPlatformRegistryFromPostgres(PLATFORM_BLOB_KEY);
+      if (pgRaw) {
+        store.hydrateRegistryState(pgRaw);
+        return;
+      }
+    } catch (err) {
+      console.error('[platform-api] Cloud SQL hydrate error:', err instanceof Error ? err.message : err);
+    }
+  }
   const blobStore = getPlatformBlobStore();
   if (!blobStore) return;
   try {
@@ -61,6 +77,13 @@ async function persistPlatformStoreToBlobs(
   platformChange?: string
 ): Promise<void> {
   const snapshot: PlatformRegistryFile = store.exportRegistryState();
+  if (isPostgresConfigured()) {
+    try {
+      await writePlatformRegistryToPostgres(snapshot, PLATFORM_BLOB_KEY);
+    } catch (err) {
+      console.error('[platform-api] Cloud SQL persist error:', err instanceof Error ? err.message : err);
+    }
+  }
   const blobStore = getPlatformBlobStore();
   if (blobStore) {
     try {
@@ -81,7 +104,10 @@ async function emitPlatformLiveUpdate(platformChange: string): Promise<void> {
     senderId: 'server-platform',
     sentAt: new Date().toISOString(),
     schoolId: PLATFORM_LIVE_CHANNEL_ID,
-    kind: 'platform_updated' as const,
+    kind:
+      platformChange === 'support_chat_updated'
+        ? ('support_chat_updated' as const)
+        : ('platform_updated' as const),
     platformChange,
   };
 
@@ -357,6 +383,40 @@ export default async function handler(req: Request): Promise<Response> {
     return jsonResponse({ ok: true, request: result.request, school: result.school }, 201);
   }
 
+  // School Admin realtime support chat ("Hubungi Developer")
+  if (method === 'GET' && subpath === '/school-admin/support-chat') {
+    const session = requireSchoolAdmin(req);
+    if (session instanceof Response) return session;
+    const result = store.getSchoolSupportChat(session.schoolId!);
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    return jsonResponse({ ok: true, data: result.payload });
+  }
+
+  if (method === 'POST' && subpath === '/school-admin/support-chat/messages') {
+    const session = requireSchoolAdmin(req);
+    if (session instanceof Response) return session;
+    const body = await readJsonBody(req);
+    const result = store.sendSchoolSupportMessage(
+      session.schoolId!,
+      typeof body.body === 'string' ? body.body : '',
+      session.displayName
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('support_chat_updated');
+    return jsonResponse({ ok: true, message: result.message, data: result.payload }, 201);
+  }
+
+  if (method === 'POST' && subpath === '/school-admin/support-chat/read') {
+    const session = requireSchoolAdmin(req);
+    if (session instanceof Response) return session;
+    const result = store.markSchoolSupportRead(session.schoolId!);
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    if (result.changed) {
+      await persistPlatformStoreToBlobs('support_chat_updated');
+    }
+    return jsonResponse({ ok: true });
+  }
+
   // Super Admin protected routes
   if (method === 'GET' && subpath === '/admin/overview') {
     const session = requireSuperAdmin(req);
@@ -470,6 +530,39 @@ export default async function handler(req: Request): Promise<Response> {
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
     await persistPlatformStoreToBlobs('pro_request_reviewed');
     return jsonResponse({ ok: true, request: result.request, school: result.school });
+  }
+
+  if (method === 'GET' && subpath === '/admin/support-chat') {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    return jsonResponse({ ok: true, data: store.getSuperAdminSupportInbox() });
+  }
+
+  const supportMsgMatch = subpath.match(/^\/admin\/support-chat\/([^/]+)\/messages$/);
+  if (method === 'POST' && supportMsgMatch) {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const body = await readJsonBody(req);
+    const result = store.sendSuperAdminSupportMessage(
+      decodeURIComponent(supportMsgMatch[1]),
+      typeof body.body === 'string' ? body.body : '',
+      session.displayName
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('support_chat_updated');
+    return jsonResponse({ ok: true, message: result.message, data: result.inbox }, 201);
+  }
+
+  const supportReadMatch = subpath.match(/^\/admin\/support-chat\/([^/]+)\/read$/);
+  if (method === 'POST' && supportReadMatch) {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const result = store.markSuperAdminSupportRead(decodeURIComponent(supportReadMatch[1]));
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    if (result.changed) {
+      await persistPlatformStoreToBlobs('support_chat_updated');
+    }
+    return jsonResponse({ ok: true });
   }
 
   if (method === 'PATCH' && subpath === '/admin/settings') {

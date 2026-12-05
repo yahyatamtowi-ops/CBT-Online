@@ -4,6 +4,7 @@
   "settings": {
     "platformName": "CerdasExam CBT",
     "tagline": "Platform Ujian Berbasis Komputer Multi-Sekolah Terpadu",
+    "platformLogoUrl": "",
     "allowSelfRegistration": true,
     "defaultMaxStudents": 72,
     "announcementActive": true,
@@ -32,10 +33,10 @@
     "proPaymentDanaNumber": "0812-3456-7890",
     "proPaymentDanaHolder": "Pengelola Pusat CerdasExam CBT",
     "proPaymentInstruction": "Pilih metode pembayaran (Rekening Bank, QRIS, atau DANA) sesuai nominal paket Mode Pro, lalu unggah bukti transfer (JPEG, PNG, atau PDF maks. 5 MB) untuk diverifikasi Super Admin Pusat.",
-    "platformThemeMode": "light",
+    "platformThemeMode": "dark",
     "platformThemeAccent": "cyan",
     "platformFontFamily": "manrope",
-    "platformBackgroundAnimation": "none"
+    "platformBackgroundAnimation": "particles"
   },
   "schools": [
     {
@@ -66,6 +67,55 @@
   ],
   "proRequests": [],
   "auditLogs": [
+    {
+      "id": "paud-1796477781577-70eb1a",
+      "timestamp": "2026-12-05T13:36:21.577Z",
+      "actorRole": "super_admin",
+      "actorName": "Yahya Tamtowi",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: cyan/dark · Font: manrope · Animasi Latar: particles."
+    },
+    {
+      "id": "paud-1796477768169-871681",
+      "timestamp": "2026-12-05T13:36:08.170Z",
+      "actorRole": "super_admin",
+      "actorName": "Yahya Tamtowi",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: cyan/dark · Font: manrope · Animasi Latar: particles."
+    },
+    {
+      "id": "paud-1796477731640-691629",
+      "timestamp": "2026-12-05T13:35:31.640Z",
+      "actorRole": "super_admin",
+      "actorName": "Yahya Tamtowi",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: cyan/light · Font: manrope · Animasi Latar: none."
+    },
+    {
+      "id": "paud-1796477713489-dcc92f",
+      "timestamp": "2026-12-05T13:35:13.490Z",
+      "actorRole": "super_admin",
+      "actorName": "Yahya Tamtowi",
+      "action": "Perbarui Pengaturan Pusat Platform",
+      "detail": "Pendaftaran mandiri: Dibuka · Tema: cyan/light · Font: manrope · Animasi Latar: none."
+    },
+    {
+      "id": "paud-1796477554433-0398fd",
+      "timestamp": "2026-12-05T13:32:34.434Z",
+      "actorRole": "super_admin",
+      "actorName": "Yahya Tamtowi",
+      "action": "Login Super Admin Pusat (Akun Google)",
+      "detail": "Super Admin masuk ke Konsol Pusat menggunakan Akun Google terverifikasi (tamtowiyahya65@gmail.com)."
+    },
+    {
+      "id": "paud-1796477542512-b0cd2c",
+      "timestamp": "2026-12-05T13:32:22.513Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
     {
       "id": "paud-1796378599307-2595fc",
       "timestamp": "2026-12-04T10:03:19.308Z",
@@ -159,6 +209,12 @@
       "action": "Inisialisasi Platform Multi-Sekolah",
       "detail": "SMA Negeri 1 Kabun terdaftar sebagai sekolah aktif bawaan (Admin Sekolah: smansakabun).",
       "schoolId": "school-sma-negeri-1-kabun"
+    }
+  ],
+  "revokedJtis": [
+    {
+      "jti": "5851eccc63445865b0e7f16e",
+      "exp": 1796520754434
     }
   ]
 }

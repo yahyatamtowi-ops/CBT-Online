@@ -4,11 +4,17 @@ import type {
   ProPaymentProofMeta,
   ProPlanOption,
   ProPlanTier,
+  ProPromoOffer,
+  ProQuotaTierOption,
+  ProTierPricingResult,
   PublicSchoolInfo,
   SchoolApprovalStatus,
   SchoolLevel,
   SchoolRegistrationInput,
 } from '../types/platform.ts';
+
+export const DEFAULT_PLATFORM_LOGO_URL =
+  '/assets/aistudio/Logo_Monogram_TY_Metalik_Modern_5798d2f7.png';
 
 export const DEFAULT_SCHOOL_ID = 'school-sma-negeri-1-kabun';
 export const DEFAULT_SCHOOL_SLUG = 'sma-negeri-1-kabun';
@@ -52,6 +58,101 @@ export const DEFAULT_PRO_QUOTAS = {
   pro_annual: 5000,
 } as const;
 
+export const DEFAULT_PRO_QUOTA_TIERS: readonly ProQuotaTierOption[] = [
+  // Mode Pro Bulanan
+  {
+    id: 'pro_monthly_150',
+    planId: 'pro_monthly',
+    label: 'Starter 150 Siswa',
+    maxStudentsQuota: 150,
+    priceIdr: 99000,
+  },
+  {
+    id: 'pro_monthly_500',
+    planId: 'pro_monthly',
+    label: 'Standar 500 Siswa',
+    maxStudentsQuota: 500,
+    priceIdr: 149000,
+    badge: 'Populer',
+  },
+  {
+    id: 'pro_monthly_1000',
+    planId: 'pro_monthly',
+    label: 'Menengah 1.000 Siswa',
+    maxStudentsQuota: 1000,
+    priceIdr: 199000,
+  },
+  {
+    id: 'pro_monthly_2000',
+    planId: 'pro_monthly',
+    label: 'Besar 2.000 Siswa',
+    maxStudentsQuota: 2000,
+    priceIdr: 299000,
+  },
+  // Mode Pro Semester
+  {
+    id: 'pro_semester_200',
+    planId: 'pro_semester',
+    label: 'Starter 200 Siswa',
+    maxStudentsQuota: 200,
+    priceIdr: 449000,
+  },
+  {
+    id: 'pro_semester_600',
+    planId: 'pro_semester',
+    label: 'Standar 600 Siswa',
+    maxStudentsQuota: 600,
+    priceIdr: 699000,
+    badge: 'Populer',
+  },
+  {
+    id: 'pro_semester_1500',
+    planId: 'pro_semester',
+    label: 'Menengah 1.500 Siswa',
+    maxStudentsQuota: 1500,
+    priceIdr: 899000,
+  },
+  {
+    id: 'pro_semester_3500',
+    planId: 'pro_semester',
+    label: 'Besar 3.500 Siswa',
+    maxStudentsQuota: 3500,
+    priceIdr: 1299000,
+  },
+  // Mode Pro Tahunan
+  {
+    id: 'pro_annual_250',
+    planId: 'pro_annual',
+    label: 'Starter 250 Siswa',
+    maxStudentsQuota: 250,
+    priceIdr: 799000,
+  },
+  {
+    id: 'pro_annual_750',
+    planId: 'pro_annual',
+    label: 'Standar 750 Siswa',
+    maxStudentsQuota: 750,
+    priceIdr: 1199000,
+    badge: 'Terlaris',
+  },
+  {
+    id: 'pro_annual_2000',
+    planId: 'pro_annual',
+    label: 'Menengah 2.000 Siswa',
+    maxStudentsQuota: 2000,
+    priceIdr: 1499000,
+  },
+  {
+    id: 'pro_annual_5000',
+    planId: 'pro_annual',
+    label: 'Besar 5.000 Siswa',
+    maxStudentsQuota: 5000,
+    priceIdr: 2199000,
+  },
+];
+
+const PRO_PLAN_ORDER: readonly ProPlanTier[] = ['pro_monthly', 'pro_semester', 'pro_annual'];
+
 export const PRO_PLAN_OPTIONS: readonly ProPlanOption[] = [
   {
     id: 'pro_monthly',
@@ -61,11 +162,12 @@ export const PRO_PLAN_OPTIONS: readonly ProPlanOption[] = [
     durationMonths: 1,
     maxStudentsQuota: 2000,
     highlights: [
-      'Kuota hingga 2.000 siswa, kelas & guru tanpa batas',
+      'Pilihan kuota fleksibel hingga 2.000 siswa, kelas & guru tanpa batas',
       'Jadwal ujian tanpa batas per guru + Pengawas Ujian',
       'Kamera AI, deteksi mengobrol, nilai otomatis & toleransi 4x–5x',
-      '10 tema warna, Mode Gelap, 7 font & ganti logo sekolah',
+      '10 tema warna, Mode Gelap, 7 font, animasi latar & ganti logo sekolah',
     ],
+    tiers: DEFAULT_PRO_QUOTA_TIERS.filter((t) => t.planId === 'pro_monthly'),
   },
   {
     id: 'pro_semester',
@@ -75,11 +177,12 @@ export const PRO_PLAN_OPTIONS: readonly ProPlanOption[] = [
     durationMonths: 6,
     maxStudentsQuota: 3500,
     highlights: [
-      'Kuota hingga 3.500 siswa, kelas & guru tanpa batas',
+      'Pilihan kuota fleksibel hingga 3.500 siswa, kelas & guru tanpa batas',
       'Cetak PDF, ekspor laporan & import massal CSV/XLSX',
       'Kamera AI, deteksi mengobrol, nilai otomatis & watermark',
       'Akses penuh Sub Menu Pengawas Ujian & semua tema/font',
     ],
+    tiers: DEFAULT_PRO_QUOTA_TIERS.filter((t) => t.planId === 'pro_semester'),
   },
   {
     id: 'pro_annual',
@@ -89,11 +192,12 @@ export const PRO_PLAN_OPTIONS: readonly ProPlanOption[] = [
     durationMonths: 12,
     maxStudentsQuota: 5000,
     highlights: [
-      'Kuota hingga 5.000 siswa, kelas, guru & jadwal tanpa batas',
+      'Pilihan kuota fleksibel hingga 5.000 siswa, kelas, guru & jadwal tanpa batas',
       'Hemat maksimal untuk 1 tahun ajaran penuh',
-      'Kustomisasi penuh logo sekolah, tema warna & tipografi',
+      'Kustomisasi penuh logo sekolah, tema warna, animasi & tipografi',
       'Semua fitur keamanan lanjutan, pengawas & cetak PDF aktif',
     ],
+    tiers: DEFAULT_PRO_QUOTA_TIERS.filter((t) => t.planId === 'pro_annual'),
   },
 ];
 
@@ -113,6 +217,270 @@ export function isValidNpsn(npsn: string): boolean {
   return NPSN_REGEX.test(String(npsn || '').replace(/\s+/g, '').trim());
 }
 
+export function sanitizeProQuotaTiers(
+  raw: unknown,
+  legacySettings?: Pick<
+    PlatformSettings,
+    | 'proPriceMonthlyIdr'
+    | 'proPriceSemesterIdr'
+    | 'proPriceAnnualIdr'
+    | 'proQuotaMonthly'
+    | 'proQuotaSemester'
+    | 'proQuotaAnnual'
+  > | null
+): ProQuotaTierOption[] {
+  const validPlanSet = new Set<string>(PRO_PLAN_ORDER);
+  const byPlan: Record<ProPlanTier, ProQuotaTierOption[]> = {
+    pro_monthly: [],
+    pro_semester: [],
+    pro_annual: [],
+  };
+
+  const seenIds = new Set<string>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const candidate = item as Partial<ProQuotaTierOption>;
+      const planId = String(candidate.planId || '').trim() as ProPlanTier;
+      if (!validPlanSet.has(planId)) continue;
+      if (byPlan[planId].length >= 12) continue;
+
+      const rawQuota = Number(candidate.maxStudentsQuota);
+      const rawPrice = Number(candidate.priceIdr);
+      if (!Number.isFinite(rawQuota) || rawQuota < 50) continue;
+      if (!Number.isFinite(rawPrice) || rawPrice < 1000) continue;
+
+      const maxStudentsQuota = Math.min(50000, Math.max(50, Math.round(rawQuota)));
+      const priceIdr = Math.min(100000000, Math.max(1000, Math.round(rawPrice)));
+
+      const baseId =
+        String(candidate.id || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, '_')
+          .slice(0, 64) || `${planId}_${maxStudentsQuota}`;
+      let uniqueId = baseId;
+      let suffix = 2;
+      while (seenIds.has(uniqueId)) {
+        uniqueId = `${baseId}_${suffix}`;
+        suffix += 1;
+      }
+      seenIds.add(uniqueId);
+
+      const label =
+        String(candidate.label || '').trim().slice(0, 60) ||
+        `Kuota ${maxStudentsQuota.toLocaleString('id-ID')} Siswa`;
+      const badge = String(candidate.badge || '').trim().slice(0, 24) || undefined;
+
+      byPlan[planId].push({
+        id: uniqueId,
+        planId,
+        label,
+        maxStudentsQuota,
+        priceIdr,
+        ...(badge ? { badge } : {}),
+      });
+    }
+  }
+
+  const legacyPriceMap: Record<ProPlanTier, number | undefined> = {
+    pro_monthly: legacySettings?.proPriceMonthlyIdr,
+    pro_semester: legacySettings?.proPriceSemesterIdr,
+    pro_annual: legacySettings?.proPriceAnnualIdr,
+  };
+  const legacyQuotaMap: Record<ProPlanTier, number | undefined> = {
+    pro_monthly: legacySettings?.proQuotaMonthly,
+    pro_semester: legacySettings?.proQuotaSemester,
+    pro_annual: legacySettings?.proQuotaAnnual,
+  };
+
+  const result: ProQuotaTierOption[] = [];
+  for (const planId of PRO_PLAN_ORDER) {
+    let planTiers = byPlan[planId];
+    if (planTiers.length === 0) {
+      planTiers = DEFAULT_PRO_QUOTA_TIERS.filter((t) => t.planId === planId).map((t) => ({ ...t }));
+      const legacyQuota = legacyQuotaMap[planId];
+      const legacyPrice = legacyPriceMap[planId];
+      if (
+        typeof legacyQuota === 'number' &&
+        Number.isFinite(legacyQuota) &&
+        legacyQuota >= 100 &&
+        legacyQuota !== DEFAULT_PRO_QUOTAS[planId]
+      ) {
+        const clampedQuota = Math.min(50000, Math.round(legacyQuota));
+        const top = planTiers[planTiers.length - 1];
+        top.maxStudentsQuota = clampedQuota;
+        top.label = `Besar ${clampedQuota.toLocaleString('id-ID')} Siswa`;
+      }
+      if (
+        typeof legacyPrice === 'number' &&
+        Number.isFinite(legacyPrice) &&
+        legacyPrice >= 1000 &&
+        legacyPrice !== DEFAULT_PRO_PRICES[planId]
+      ) {
+        const clampedPrice = Math.min(100000000, Math.round(legacyPrice));
+        planTiers[0].priceIdr = clampedPrice;
+      }
+    }
+    planTiers.sort((a, b) => a.maxStudentsQuota - b.maxStudentsQuota || a.priceIdr - b.priceIdr);
+    result.push(...planTiers);
+  }
+  return result;
+}
+
+export function sanitizeProPromos(raw: unknown): ProPromoOffer[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const out: ProPromoOffer[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    if (out.length >= 40) break;
+    const c = item as Partial<ProPromoOffer>;
+    const title = String(c.title || '').trim().slice(0, 100);
+    const code = String(c.code || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '')
+      .slice(0, 32);
+    if (!title || !code) continue;
+
+    const discountType = c.discountType === 'fixed' ? 'fixed' : 'percent';
+    const rawVal = Number(c.discountValue);
+    if (!Number.isFinite(rawVal) || rawVal <= 0) continue;
+    const discountValue =
+      discountType === 'percent'
+        ? Math.min(95, Math.max(1, Math.round(rawVal)))
+        : Math.min(50000000, Math.max(1000, Math.round(rawVal)));
+
+    const scope = c.scope === 'selected' ? 'selected' : 'all';
+    const targetTierIds =
+      scope === 'selected' && Array.isArray(c.targetTierIds)
+        ? Array.from(
+            new Set(
+              c.targetTierIds
+                .map((id) => String(id || '').trim().slice(0, 64))
+                .filter(Boolean)
+            )
+          ).slice(0, 50)
+        : [];
+
+    let id =
+      String(c.id || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64) || `promo_${code.toLowerCase()}`;
+    if (seenIds.has(id)) {
+      id = `${id}_${out.length + 1}`;
+    }
+    seenIds.add(id);
+
+    const startsAt =
+      typeof c.startsAt === 'string' && c.startsAt.trim() && Number.isFinite(Date.parse(c.startsAt))
+        ? c.startsAt.trim().slice(0, 40)
+        : undefined;
+    const endsAt =
+      typeof c.endsAt === 'string' && c.endsAt.trim() && Number.isFinite(Date.parse(c.endsAt))
+        ? c.endsAt.trim().slice(0, 40)
+        : undefined;
+    const description = String(c.description || '').trim().slice(0, 220) || undefined;
+    const createdAt =
+      typeof c.createdAt === 'string' && Number.isFinite(Date.parse(c.createdAt))
+        ? c.createdAt
+        : new Date().toISOString();
+
+    out.push({
+      id,
+      code,
+      title,
+      ...(description ? { description } : {}),
+      discountType,
+      discountValue,
+      scope,
+      targetTierIds,
+      active: c.active !== false,
+      ...(startsAt ? { startsAt } : {}),
+      ...(endsAt ? { endsAt } : {}),
+      createdAt,
+    });
+  }
+  return out;
+}
+
+export function isPromoCurrentlyActive(promo: ProPromoOffer, nowMs = Date.now()): boolean {
+  if (!promo || !promo.active) return false;
+  if (promo.startsAt) {
+    const startMs = Date.parse(promo.startsAt);
+    if (Number.isFinite(startMs) && nowMs < startMs) return false;
+  }
+  if (promo.endsAt) {
+    const rawEnd = promo.endsAt.trim();
+    const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd);
+    const endMs = Date.parse(isDateOnly ? `${rawEnd}T23:59:59.999Z` : rawEnd);
+    if (Number.isFinite(endMs) && nowMs > endMs) return false;
+  }
+  return true;
+}
+
+export function doesPromoApplyToTier(
+  promo: ProPromoOffer,
+  tier: Pick<ProQuotaTierOption, 'id' | 'planId'>
+): boolean {
+  if (promo.scope === 'all') return true;
+  if (!Array.isArray(promo.targetTierIds) || promo.targetTierIds.length === 0) return false;
+  return promo.targetTierIds.includes(tier.id) || promo.targetTierIds.includes(tier.planId);
+}
+
+function computeSinglePromoDiscount(originalPriceIdr: number, promo: ProPromoOffer): number {
+  const safeBase = Math.max(0, Math.round(originalPriceIdr));
+  if (safeBase <= 0) return 0;
+  if (promo.discountType === 'percent') {
+    const pct = Math.min(95, Math.max(0, promo.discountValue));
+    return Math.min(safeBase, Math.round((safeBase * pct) / 100));
+  }
+  return Math.min(safeBase, Math.max(0, Math.round(promo.discountValue)));
+}
+
+export function calculateTierPromoPricing(
+  tier: ProQuotaTierOption,
+  promos: readonly ProPromoOffer[] | null | undefined,
+  options?: { promoId?: string; promoCode?: string; nowMs?: number }
+): ProTierPricingResult {
+  const originalPriceIdr = Math.max(0, Math.round(tier.priceIdr));
+  const nowMs = options?.nowMs ?? Date.now();
+  const activeApplicable = (promos || []).filter(
+    (p) => isPromoCurrentlyActive(p, nowMs) && doesPromoApplyToTier(p, tier)
+  );
+
+  let chosen: ProPromoOffer | null = null;
+  if (options?.promoId) {
+    chosen = activeApplicable.find((p) => p.id === options.promoId) || null;
+  } else if (options?.promoCode) {
+    const targetCode = options.promoCode.trim().toUpperCase();
+    chosen = activeApplicable.find((p) => p.code.toUpperCase() === targetCode) || null;
+  } else if (activeApplicable.length > 0) {
+    // Automatically choose the active applicable promo with the largest discount
+    let bestDiscount = -1;
+    for (const promo of activeApplicable) {
+      const d = computeSinglePromoDiscount(originalPriceIdr, promo);
+      if (d > bestDiscount) {
+        bestDiscount = d;
+        chosen = promo;
+      }
+    }
+  }
+
+  const discountAmountIdr = chosen ? computeSinglePromoDiscount(originalPriceIdr, chosen) : 0;
+  const finalPriceIdr = Math.max(0, originalPriceIdr - discountAmountIdr);
+
+  return {
+    tier,
+    originalPriceIdr,
+    discountAmountIdr,
+    finalPriceIdr,
+    appliedPromo: discountAmountIdr > 0 ? chosen : null,
+  };
+}
+
 export function buildProPlanOptions(
   settings?: Pick<
     PlatformSettings,
@@ -122,70 +490,54 @@ export function buildProPlanOptions(
     | 'proQuotaMonthly'
     | 'proQuotaSemester'
     | 'proQuotaAnnual'
+    | 'proQuotaTiers'
   > | null
 ): ProPlanOption[] {
-  const monthly =
-    typeof settings?.proPriceMonthlyIdr === 'number' &&
-    Number.isFinite(settings.proPriceMonthlyIdr) &&
-    settings.proPriceMonthlyIdr >= 1000
-      ? Math.round(settings.proPriceMonthlyIdr)
-      : DEFAULT_PRO_PRICES.pro_monthly;
-  const semester =
-    typeof settings?.proPriceSemesterIdr === 'number' &&
-    Number.isFinite(settings.proPriceSemesterIdr) &&
-    settings.proPriceSemesterIdr >= 1000
-      ? Math.round(settings.proPriceSemesterIdr)
-      : DEFAULT_PRO_PRICES.pro_semester;
-  const annual =
-    typeof settings?.proPriceAnnualIdr === 'number' &&
-    Number.isFinite(settings.proPriceAnnualIdr) &&
-    settings.proPriceAnnualIdr >= 1000
-      ? Math.round(settings.proPriceAnnualIdr)
-      : DEFAULT_PRO_PRICES.pro_annual;
+  const allTiers = sanitizeProQuotaTiers(settings?.proQuotaTiers, settings);
+  const hasExplicitTiers = Array.isArray(settings?.proQuotaTiers) && settings!.proQuotaTiers.length > 0;
 
-  const quotaMonthly =
-    typeof settings?.proQuotaMonthly === 'number' &&
-    Number.isFinite(settings.proQuotaMonthly) &&
-    settings.proQuotaMonthly >= 100
-      ? Math.min(50000, Math.round(settings.proQuotaMonthly))
-      : DEFAULT_PRO_QUOTAS.pro_monthly;
-  const quotaSemester =
-    typeof settings?.proQuotaSemester === 'number' &&
-    Number.isFinite(settings.proQuotaSemester) &&
-    settings.proQuotaSemester >= 100
-      ? Math.min(50000, Math.round(settings.proQuotaSemester))
-      : DEFAULT_PRO_QUOTAS.pro_semester;
-  const quotaAnnual =
-    typeof settings?.proQuotaAnnual === 'number' &&
-    Number.isFinite(settings.proQuotaAnnual) &&
-    settings.proQuotaAnnual >= 100
-      ? Math.min(50000, Math.round(settings.proQuotaAnnual))
-      : DEFAULT_PRO_QUOTAS.pro_annual;
-
-  const priceMap: Record<ProPlanTier, number> = {
-    pro_monthly: monthly,
-    pro_semester: semester,
-    pro_annual: annual,
-  };
-  const quotaMap: Record<ProPlanTier, number> = {
-    pro_monthly: quotaMonthly,
-    pro_semester: quotaSemester,
-    pro_annual: quotaAnnual,
+  const legacyPriceMap: Record<ProPlanTier, number | undefined> = {
+    pro_monthly:
+      typeof settings?.proPriceMonthlyIdr === 'number' &&
+      Number.isFinite(settings.proPriceMonthlyIdr) &&
+      settings.proPriceMonthlyIdr >= 1000
+        ? Math.round(settings.proPriceMonthlyIdr)
+        : undefined,
+    pro_semester:
+      typeof settings?.proPriceSemesterIdr === 'number' &&
+      Number.isFinite(settings.proPriceSemesterIdr) &&
+      settings.proPriceSemesterIdr >= 1000
+        ? Math.round(settings.proPriceSemesterIdr)
+        : undefined,
+    pro_annual:
+      typeof settings?.proPriceAnnualIdr === 'number' &&
+      Number.isFinite(settings.proPriceAnnualIdr) &&
+      settings.proPriceAnnualIdr >= 1000
+        ? Math.round(settings.proPriceAnnualIdr)
+        : undefined,
   };
 
   return PRO_PLAN_OPTIONS.map((plan) => {
-    const resolvedQuota = quotaMap[plan.id] ?? plan.maxStudentsQuota;
-    const formattedQuota = resolvedQuota.toLocaleString('id-ID');
+    const tiers = allTiers.filter((t) => t.planId === plan.id);
+    const minPrice = tiers.length > 0 ? Math.min(...tiers.map((t) => t.priceIdr)) : plan.priceIdr;
+    const maxQuota =
+      tiers.length > 0 ? Math.max(...tiers.map((t) => t.maxStudentsQuota)) : plan.maxStudentsQuota;
+    const resolvedPrice =
+      !hasExplicitTiers && legacyPriceMap[plan.id] !== undefined
+        ? legacyPriceMap[plan.id]!
+        : minPrice;
+    const formattedQuota = maxQuota.toLocaleString('id-ID');
     const updatedHighlights = plan.highlights.map((item, idx) =>
       idx === 0
-        ? item.replace(/Kuota hingga [0-9.,]+ siswa/i, `Kuota hingga ${formattedQuota} siswa`)
+        ? item.replace(/hingga [0-9.,]+ siswa/i, `hingga ${formattedQuota} siswa`)
         : item
     );
     return {
       ...plan,
-      priceIdr: priceMap[plan.id] ?? plan.priceIdr,
-      maxStudentsQuota: resolvedQuota,
+      priceIdr: resolvedPrice,
+      maxStudentsQuota: maxQuota,
       highlights: updatedHighlights,
+      tiers,
     };
   });
 }
@@ -200,10 +552,34 @@ export function getProPlanById(
     | 'proQuotaMonthly'
     | 'proQuotaSemester'
     | 'proQuotaAnnual'
+    | 'proQuotaTiers'
   > | null
 ): ProPlanOption | null {
   const plans = buildProPlanOptions(settings);
   return plans.find((p) => p.id === planId) || null;
+}
+
+export function resolveProTierSelection(
+  planId: string,
+  tierId?: string | null,
+  settings?: Pick<
+    PlatformSettings,
+    | 'proPriceMonthlyIdr'
+    | 'proPriceSemesterIdr'
+    | 'proPriceAnnualIdr'
+    | 'proQuotaMonthly'
+    | 'proQuotaSemester'
+    | 'proQuotaAnnual'
+    | 'proQuotaTiers'
+  > | null
+): { plan: ProPlanOption; tier: ProQuotaTierOption } | null {
+  const plan = getProPlanById(planId, settings);
+  if (!plan || plan.tiers.length === 0) return null;
+  if (tierId) {
+    const exact = plan.tiers.find((t) => t.id === tierId);
+    if (exact) return { plan, tier: exact };
+  }
+  return { plan, tier: plan.tiers[0] };
 }
 
 export function formatIdr(amount: number): string {

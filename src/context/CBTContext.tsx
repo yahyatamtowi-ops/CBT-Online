@@ -110,21 +110,29 @@ import {
 } from '../utils/realtimeSync';
 import type { ParsedExamScheduleRow } from '../utils/examScheduleImport';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { firebaseAuth, isFirestoreQuotaError } from '../lib/firebase';
+import { firebaseAuth } from '../lib/firebase';
 import {
   mergeSpreadsheetSyncWithDefaults,
   resolveAutoSyncDefaults,
   type ServerAutoSyncStatus,
 } from '../config/autoSyncConfig';
 import {
-  computeFirestoreMetadataFingerprint,
-  isFirestoreWriteQuotaPaused,
-  loadStudentsFromFirestoreSnapshot,
-  saveCbtSnapshotToFirestore,
-  subscribeToPublicSchoolPortal,
-  subscribeToUserSnapshot,
+  buildCloudSnapshotSummaryFromDb,
   type CloudSnapshotSummary,
 } from '../services/firestoreSyncService';
+import {
+  emitFirestoreSyncSignal,
+  fetchDeltaHybridRecords,
+  fetchInitialHybridRecords,
+  mutateHybridRecords,
+  subscribeToGlobalSyncSignal,
+} from '../services/hybridSyncClient';
+import {
+  applyHybridDeltaToCBTDatabase,
+  diffCBTDatabaseForHybridSync,
+  extractHybridRowsFromCBTDatabase,
+  getOrCreateDeviceSessionId,
+} from '../utils/hybridSync';
 import type {
   TransitionLoaderKind,
   TransitionOverlayState,
@@ -288,6 +296,7 @@ function persistDbToLocalStorage(next: CBTDatabase, dbKey = DB_STORAGE_KEY): boo
 
 interface CBTContextValue {
   db: CBTDatabase;
+  tenantSchoolId: string;
   schoolInfo?: PublicSchoolInfo;
   isProActive: boolean;
   regularLimits: ResolvedRegularLimits;
@@ -680,9 +689,6 @@ export function CBTProvider({
   const dbRef = useRef<CBTDatabase>(db);
   const serverAutoSyncRef = useRef<ServerAutoSyncStatus>(serverAutoSyncStatus);
   const firebaseUserRef = useRef<User | null>(null);
-  const firestoreHydratedRef = useRef(false);
-  const portalInitialPullDoneRef = useRef(false);
-  const firestorePushInFlightRef = useRef(false);
   const syncInFlightRef = useRef(false);
   const mutationVersionRef = useRef(0);
   const hasUnpushedChangesRef = useRef<boolean>(readUnpushedFlag(tenantKeys.unpushedKey));
@@ -776,6 +782,9 @@ export function CBTProvider({
   }, [school?.proStatus, school?.proExpiresAt, proClockMs]);
 
   const serverLastUpdatedAtRef = useRef<number>(0);
+  const hybridLastSyncTimeRef = useRef<string | null>(null);
+  const hybridLastSyncedDbRef = useRef<CBTDatabase | null>(null);
+  const hybridDeltaInFlightRef = useRef<boolean>(false);
   const serverHydrationPromiseRef = useRef<Promise<boolean> | null>(null);
   const serverPushTimerRef = useRef<number | null>(null);
   const serverForceNextPushRef = useRef<boolean>(false);
@@ -783,8 +792,49 @@ export function CBTProvider({
   const pushSchoolDataToServer = useCallback(
     async (snapshotDb: CBTDatabase, forceOverwrite = false) => {
       try {
+        // 1. Primary Cloud SQL PostgreSQL mutation via Netlify Function (`/.netlify/functions/hybrid-sync`)
+        const diff =
+          forceOverwrite || !hybridLastSyncedDbRef.current
+            ? {
+                upserts: extractHybridRowsFromCBTDatabase(tenantSchoolId, snapshotDb),
+                deletes: [],
+              }
+            : diffCBTDatabaseForHybridSync(
+                tenantSchoolId,
+                hybridLastSyncedDbRef.current,
+                snapshotDb
+              );
+
+        let hybridSucceeded = false;
+        if (diff.upserts.length > 0 || diff.deletes.length > 0) {
+          const hybridRes = await mutateHybridRecords({
+            schoolId: tenantSchoolId,
+            upserts: diff.upserts,
+            deletes: diff.deletes,
+            // Emits `sync_signals/global` in Firestore strictly AFTER Cloud SQL succeeds
+            emitSignal: true,
+          });
+          if (hybridRes?.ok) {
+            hybridSucceeded = true;
+            hybridLastSyncTimeRef.current = hybridRes.serverTime;
+            hybridLastSyncedDbRef.current = snapshotDb;
+            setFirestoreAutoSync((prev) => ({
+              ...prev,
+              connected: true,
+              status: 'synced',
+              lastSyncedAt: new Date(hybridRes.serverTime).toLocaleString('id-ID'),
+              portalSummary: buildCloudSnapshotSummaryFromDb(
+                tenantSchoolId,
+                snapshotDb,
+                hybridRes.serverTime
+              ),
+            }));
+          }
+        }
+
+        // 2. Keep tenant snapshot endpoint in sync via relative Netlify Function path
         const resp = await fetch(
-          `/api/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
+          `/.netlify/functions/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
           {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -803,20 +853,82 @@ export function CBTProvider({
               serverLastUpdatedAtRef.current,
               json.updatedAt
             );
+            if (!hybridSucceeded) {
+              void emitFirestoreSyncSignal(getOrCreateDeviceSessionId());
+            }
             emitLiveEvent({ kind: 'cbt_content_updated' });
           }
         }
       } catch {
-        // Offline or static-only mode; localStorage & IndexedDB remain authoritative locally
+        // Offline mode; localStorage & IndexedDB remain authoritative locally until reconnected
       }
     },
     [emitLiveEvent, tenantSchoolId]
   );
 
+  const pullHybridDeltaFromCloudSql = useCallback(async (): Promise<boolean> => {
+    if (hybridDeltaInFlightRef.current) return false;
+    hybridDeltaInFlightRef.current = true;
+    try {
+      const sinceIso = hybridLastSyncTimeRef.current;
+      const res = sinceIso
+        ? await fetchDeltaHybridRecords(tenantSchoolId, sinceIso)
+        : await fetchInitialHybridRecords(tenantSchoolId);
+
+      if (!res || !res.ok) return false;
+
+      hybridLastSyncTimeRef.current = res.serverTime;
+
+      if (res.records.length === 0 && res.deletedRecords.length === 0) {
+        return false;
+      }
+
+      const applied = applyHybridDeltaToCBTDatabase(
+        dbRef.current,
+        res.records,
+        res.deletedRecords
+      );
+      if (!applied.changed) return false;
+
+      const normalized = normalizeDB(
+        applied.nextDb,
+        buildTenantSeed(school, externalAdminSession),
+        tenantKeys.answersBackupKey
+      );
+      hybridLastSyncedDbRef.current = normalized;
+      dbRef.current = normalized;
+      persistDbToLocalStorage(normalized, tenantKeys.dbKey);
+      setDb(normalized);
+      setFirestoreAutoSync((prev) => ({
+        ...prev,
+        connected: true,
+        status: 'synced',
+        lastSyncedAt: new Date(res.serverTime).toLocaleString('id-ID'),
+        portalSummary: buildCloudSnapshotSummaryFromDb(
+          tenantSchoolId,
+          normalized,
+          res.serverTime
+        ),
+      }));
+      return true;
+    } catch {
+      return false;
+    } finally {
+      hybridDeltaInFlightRef.current = false;
+    }
+  }, [externalAdminSession, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
+
   const refreshSchoolDataFromServer = useCallback(async (): Promise<boolean> => {
     try {
+      // 1. Primary Cloud SQL PostgreSQL fetch (full on first load, incremental ?since= afterwards)
+      const hybridChanged = await pullHybridDeltaFromCloudSql();
+      if (hybridChanged) {
+        return true;
+      }
+
+      // 2. Compatibility hydration from tenant snapshot if cbt_records has not been seeded yet
       const resp = await fetch(
-        `/api/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
+        `/.netlify/functions/school-cbt/${encodeURIComponent(tenantSchoolId)}`,
         {
           method: 'GET',
           headers: { Accept: 'application/json' },
@@ -854,14 +966,29 @@ export function CBTProvider({
       );
       const prev = dbRef.current;
       const merged = mergeSchoolCBTDatabases(prev, normalizedRemote);
+      hybridLastSyncedDbRef.current = merged;
       dbRef.current = merged;
       persistDbToLocalStorage(merged, tenantKeys.dbKey);
       setDb(merged);
+      setFirestoreAutoSync((prevSync) => ({
+        ...prevSync,
+        connected: true,
+        status: 'synced',
+        lastSyncedAt: new Date().toLocaleString('id-ID'),
+        portalSummary: buildCloudSnapshotSummaryFromDb(tenantSchoolId, merged),
+      }));
       return true;
     } catch {
       return false;
     }
-  }, [externalAdminSession, school, tenantKeys.answersBackupKey, tenantKeys.dbKey, tenantSchoolId]);
+  }, [
+    externalAdminSession,
+    pullHybridDeltaFromCloudSql,
+    school,
+    tenantKeys.answersBackupKey,
+    tenantKeys.dbKey,
+    tenantSchoolId,
+  ]);
 
   // Hydrate from IndexedDB (if localStorage missed large question banks) AND from server /api/school-cbt/:schoolId
   useEffect(() => {
@@ -2901,14 +3028,9 @@ export function CBTProvider({
         }),
         { triggerAutoSync: false }
       );
-      const activeUser = firebaseUserRef.current;
-      if (activeUser && activeUser.emailVerified) {
-        void saveCbtSnapshotToFirestore(activeUser, dbRef.current).catch(() => {
-          // Structured error logged in firestoreSyncService
-        });
-      }
+      void pushSchoolDataToServer(dbRef.current, false);
     },
-    [commitDb, session]
+    [commitDb, pushSchoolDataToServer, session]
   );
 
   const callAppsScriptApi = useCallback(
@@ -3580,306 +3702,47 @@ export function CBTProvider({
     hasLockedStudentAttempt,
   ]);
 
-  // Automatic Zero-Sign-In Shared Device Connection via Public School Portal (default school only)
+  // Hybrid Real-Time Sync Signal Listener (Firebase Firestore `sync_signals/global` ONLY)
+  // Primary data never touches Firestore: when another device updates `sync_signals/global`,
+  // we immediately fetch ONLY changed/deleted rows via `GET /.netlify/functions/hybrid-sync?since=...`.
   useEffect(() => {
-    if (!isDefaultTenant) return;
-    const unsubPortal = subscribeToPublicSchoolPortal(
-      (portal) => {
-        if (!portal) return;
-
+    const localDeviceId = getOrCreateDeviceSessionId();
+    const unsubSignal = subscribeToGlobalSyncSignal({
+      localDeviceId,
+      onConnected: () => {
         setFirestoreAutoSync((prev) => ({
           ...prev,
           connected: true,
           mode: firebaseUserRef.current ? 'admin' : 'shared',
-          status: prev.status === 'syncing' ? 'syncing' : 'synced',
-          lastSyncedAt: portal.updatedAtLabel || prev.lastSyncedAt || new Date().toLocaleString('id-ID'),
-          portalSummary: portal,
+          status: prev.status === 'idle' ? 'synced' : prev.status,
+          portalSummary:
+            prev.portalSummary ||
+            buildCloudSnapshotSummaryFromDb(tenantSchoolId, dbRef.current),
         }));
-
-        // Hydrate shared school identity, classes, and Apps Script / Spreadsheet URLs without requiring sign-in
-        const local = dbRef.current;
-        const remoteAppsScript = portal.appsScriptWebAppUrl.trim();
-        const remoteSheetUrl = portal.spreadsheetUrl.trim();
-        const validRemoteAppsScript = validateAppsScriptUrl(remoteAppsScript).ok;
-        const localWebAppUrl = local.spreadsheetSync.webAppUrl.trim();
-        const needsUrlHydration =
-          (validRemoteAppsScript &&
-            (!localWebAppUrl ||
-              !local.spreadsheetSync.enabled ||
-              (!hasUnpushedChangesRef.current && localWebAppUrl !== remoteAppsScript))) ||
-          (Boolean(remoteSheetUrl) &&
-            (!local.spreadsheetSync.spreadsheetUrl.trim() ||
-              (!hasUnpushedChangesRef.current &&
-                local.spreadsheetSync.spreadsheetUrl.trim() !== remoteSheetUrl)));
-        const needsSchoolHydration =
-          !hasUnpushedChangesRef.current &&
-          local.students.length === 0 &&
-          (Boolean(portal.schoolName) || (portal.classes && portal.classes.length > 0));
-
-        const nextSyncCfg: SpreadsheetSyncConfig = {
-          ...local.spreadsheetSync,
-          enabled: local.spreadsheetSync.enabled || validRemoteAppsScript,
-          autoPushOnChange: validRemoteAppsScript ? true : local.spreadsheetSync.autoPushOnChange,
-          autoPullOnLoad: validRemoteAppsScript ? true : local.spreadsheetSync.autoPullOnLoad,
-          webAppUrl:
-            validRemoteAppsScript &&
-            (!localWebAppUrl || !hasUnpushedChangesRef.current)
-              ? remoteAppsScript
-              : localWebAppUrl,
-          spreadsheetUrl:
-            remoteSheetUrl &&
-            (!local.spreadsheetSync.spreadsheetUrl.trim() || !hasUnpushedChangesRef.current)
-              ? remoteSheetUrl
-              : local.spreadsheetSync.spreadsheetUrl.trim(),
-        };
-
-        if (needsUrlHydration || needsSchoolHydration) {
-          commitDb(
-            (prev) => {
-              const mergedClasses = new Set(prev.classes);
-              (portal.classes || []).forEach((c) => mergedClasses.add(c));
-              return {
-                ...prev,
-                school: needsSchoolHydration
-                  ? {
-                      ...prev.school,
-                      schoolName: portal.schoolName || prev.school.schoolName,
-                      academicYear: portal.academicYear || prev.school.academicYear,
-                      announcementTitle: portal.announcementTitle ?? prev.school.announcementTitle,
-                      announcementText: portal.announcementText ?? prev.school.announcementText,
-                      announcementActive:
-                        typeof portal.announcementActive === 'boolean'
-                          ? portal.announcementActive
-                          : prev.school.announcementActive,
-                    }
-                  : prev.school,
-                theme:
-                  needsSchoolHydration && portal.themeMode && portal.themeAccent
-                    ? { mode: portal.themeMode, accent: portal.themeAccent }
-                    : prev.theme,
-                classes: Array.from(mergedClasses),
-                spreadsheetSync: nextSyncCfg,
-              };
-            },
-            { triggerAutoSync: false }
-          );
-        }
-
-        // Automatically pull full database on Netlify boot once portal URL is available (no Google login needed)
-        const shouldAutoPullFromPortal =
-          !portalInitialPullDoneRef.current &&
-          nextSyncCfg.enabled &&
-          nextSyncCfg.autoPullOnLoad &&
-          validRemoteAppsScript &&
-          !hasUnpushedChangesRef.current &&
-          !syncInFlightRef.current;
-
-        if (shouldAutoPullFromPortal) {
-          portalInitialPullDoneRef.current = true;
-          void pullDatabaseFromSpreadsheet(nextSyncCfg, { manual: false });
-        }
       },
-      () => {
-        // Keep silent if portal doc hasn't been published yet
-      }
-    );
-    return unsubPortal;
-  }, [commitDb, pullDatabaseFromSpreadsheet]);
+      onRemoteUpdate: () => {
+        void pullHybridDeltaFromCloudSql();
+      },
+      onError: () => {
+        // Fallback live-events & focus sync continue transparently
+      },
+    });
+    return unsubSignal;
+  }, [pullHybridDeltaFromCloudSql, tenantSchoolId]);
 
-  // Automatic Firebase Firestore Connection, Cross-Device Config Hydration & Auto-Push (Authenticated Admin)
+  // Keep Firebase Authentication session status tracked cleanly (Auth only — zero Firestore data writes)
   useEffect(() => {
-    let unsubSnapshot: (() => void) | null = null;
-
     const unsubAuth = onAuthStateChanged(firebaseAuth, (user) => {
-      if (unsubSnapshot) {
-        unsubSnapshot();
-        unsubSnapshot = null;
-      }
-
-      if (!user || !user.emailVerified) {
-        firebaseUserRef.current = null;
-        firestoreHydratedRef.current = false;
-        setFirestoreAutoSync((prev) => ({
-          ...prev,
-          connected: Boolean(prev.portalSummary),
-          mode: prev.portalSummary ? 'shared' : 'offline',
-          status: prev.portalSummary ? 'synced' : 'idle',
-          email: null,
-        }));
-        return;
-      }
-
       firebaseUserRef.current = user;
       setFirestoreAutoSync((prev) => ({
         ...prev,
         connected: true,
-        mode: 'admin',
-        status: 'syncing',
-        email: user.email || user.displayName || null,
+        mode: user ? 'admin' : 'shared',
+        email: user ? user.email || user.displayName || null : null,
       }));
-
-      unsubSnapshot = subscribeToUserSnapshot(
-        user,
-        (summary) => {
-          setFirestoreAutoSync((prev) => ({
-            ...prev,
-            connected: true,
-            mode: 'admin',
-            status: 'synced',
-            lastSyncedAt: summary?.updatedAtLabel || prev.lastSyncedAt || new Date().toLocaleString('id-ID'),
-            email: user.email || user.displayName || null,
-            portalSummary: summary || prev.portalSummary,
-          }));
-
-          if (!summary) return;
-
-          // Auto-hydrate Google Apps Script & Spreadsheet URLs from Firestore if local config is empty
-          const localSync = dbRef.current.spreadsheetSync;
-          const remoteAppsScript = summary.appsScriptWebAppUrl.trim();
-          const remoteSheetUrl = summary.spreadsheetUrl.trim();
-          const needsUrlHydration =
-            (!localSync.webAppUrl.trim() && validateAppsScriptUrl(remoteAppsScript).ok) ||
-            (!localSync.spreadsheetUrl.trim() && Boolean(remoteSheetUrl));
-
-          if (needsUrlHydration) {
-            const nextCfg: SpreadsheetSyncConfig = {
-              ...localSync,
-              enabled:
-                localSync.enabled || validateAppsScriptUrl(remoteAppsScript).ok,
-              webAppUrl: localSync.webAppUrl.trim() || remoteAppsScript,
-              spreadsheetUrl: localSync.spreadsheetUrl.trim() || remoteSheetUrl,
-            };
-            commitDb(
-              (prev) => ({
-                ...prev,
-                spreadsheetSync: nextCfg,
-              }),
-              { triggerAutoSync: false }
-            );
-            if (nextCfg.enabled && nextCfg.autoPullOnLoad && !hasUnpushedChangesRef.current) {
-              void pullDatabaseFromSpreadsheet(nextCfg, { manual: false });
-            }
-          }
-
-          // Auto-hydrate empty local device from Firestore snapshot once per session
-          if (
-            !firestoreHydratedRef.current &&
-            dbRef.current.students.length === 0 &&
-            summary.studentCount > 0
-          ) {
-            firestoreHydratedRef.current = true;
-            void loadStudentsFromFirestoreSnapshot(user)
-              .then((res) => {
-                if (!res.snapshotFound) return;
-                commitDb(
-                  (prev) => {
-                    const existingClasses = new Set(prev.classes);
-                    res.classes.forEach((c) => existingClasses.add(c));
-                    const existingNisns = new Set(prev.students.map((s) => s.nisn));
-                    const newStudents: StudentRecord[] = res.students
-                      .filter((s) => s.nisn && !existingNisns.has(s.nisn))
-                      .map((s, idx) => ({
-                        ...s,
-                        id: `stu-fs-${Date.now()}-${idx}`,
-                      }));
-                    return {
-                      ...prev,
-                      classes: Array.from(existingClasses),
-                      students: [...prev.students, ...newStudents],
-                    };
-                  },
-                  { triggerAutoSync: false }
-                );
-              })
-              .catch(() => {
-                // Handled by structured logger in firestoreSyncService
-              });
-          } else {
-            firestoreHydratedRef.current = true;
-          }
-        },
-        () => {
-          setFirestoreAutoSync((prev) => ({
-            ...prev,
-            connected: true,
-            mode: 'admin',
-            status: 'error',
-          }));
-        }
-      );
     });
-
-    return () => {
-      if (unsubSnapshot) unsubSnapshot();
-      unsubAuth();
-    };
-  }, [commitDb, pullDatabaseFromSpreadsheet]);
-
-  const firestoreMetaFingerprint = computeFirestoreMetadataFingerprint(db);
-  const lastAutoPushedMetaRef = useRef<string>(firestoreMetaFingerprint);
-
-  // Automatic Debounced Lightweight Metadata Push to Firebase Firestore only when school/master metadata changes
-  // (Never re-writes 498 student subcollection docs on high-frequency exam answers/violations/navigation)
-  useEffect(() => {
-    if (mutationVersion === 0) return;
-    if (firestoreMetaFingerprint === lastAutoPushedMetaRef.current) return;
-    if (isFirestoreWriteQuotaPaused()) {
-      setFirestoreAutoSync((prev) =>
-        prev.status === 'quota_exceeded' ? prev : { ...prev, status: 'quota_exceeded' }
-      );
-      return;
-    }
-    const user = firebaseUserRef.current;
-    if (!user || !user.emailVerified || firestorePushInFlightRef.current) return;
-
-    const timer = window.setTimeout(() => {
-      const activeUser = firebaseUserRef.current;
-      if (
-        !activeUser ||
-        !activeUser.emailVerified ||
-        firestorePushInFlightRef.current ||
-        isFirestoreWriteQuotaPaused()
-      ) {
-        return;
-      }
-      firestorePushInFlightRef.current = true;
-      setFirestoreAutoSync((prev) => ({ ...prev, status: 'syncing' }));
-      void saveCbtSnapshotToFirestore(activeUser, dbRef.current, undefined, {
-        syncSubcollections: false,
-      })
-        .then((res) => {
-          lastAutoPushedMetaRef.current = firestoreMetaFingerprint;
-          if (!res.skipped) {
-            setFirestoreAutoSync((prev) => ({
-              ...prev,
-              connected: true,
-              mode: 'admin',
-              status: 'synced',
-              lastSyncedAt: new Date().toLocaleString('id-ID'),
-              email: activeUser.email || activeUser.displayName || null,
-            }));
-          } else {
-            setFirestoreAutoSync((prev) => ({
-              ...prev,
-              status: isFirestoreWriteQuotaPaused() ? 'quota_exceeded' : 'synced',
-            }));
-          }
-        })
-        .catch((err) => {
-          setFirestoreAutoSync((prev) => ({
-            ...prev,
-            status: isFirestoreQuotaError(err) || isFirestoreWriteQuotaPaused()
-              ? 'quota_exceeded'
-              : 'error',
-          }));
-        })
-        .finally(() => {
-          firestorePushInFlightRef.current = false;
-        });
-    }, 8000);
-
-    return () => window.clearTimeout(timer);
-  }, [firestoreMetaFingerprint, mutationVersion]);
+    return unsubAuth;
+  }, []);
 
   const bulkAddQuestions = useCallback(
     (questions: Question[]) => {
@@ -4820,6 +4683,7 @@ export function CBTProvider({
     <CBTContext.Provider
       value={{
         db,
+        tenantSchoolId,
         schoolInfo: school,
         isProActive,
         regularLimits,

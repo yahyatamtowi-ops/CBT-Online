@@ -12,7 +12,8 @@ export type LiveHubEventKind =
   | 'attempt_reset'
   | 'attempts_cleared'
   | 'cbt_content_updated'
-  | 'platform_updated';
+  | 'platform_updated'
+  | 'support_chat_updated';
 
 export interface LiveHubRawRecord {
   id?: string;
@@ -70,6 +71,7 @@ const ALLOWED_EVENT_KINDS = new Set<LiveHubEventKind>([
   'attempts_cleared',
   'cbt_content_updated',
   'platform_updated',
+  'support_chat_updated',
 ]);
 
 const TOILET_STATUS_RANK: Record<string, number> = {

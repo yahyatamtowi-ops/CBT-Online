@@ -2281,12 +2281,14 @@ test('mergeSchoolCBTDatabases preserves confirmed Izin status when stale pending
       attemptId: 'att-1',
       packageId: 'pkg-1',
       packageTitle: 'Ujian Biologi',
+      studentId: 'stu-1',
       studentNisn: '0081000001',
       studentName: 'Alya Putri',
       className: 'X-IPA-1',
+      reason: 'Izin ke toilet',
       requestedAt: '2026-12-04T08:00:00.000Z',
       confirmedAt: '2026-12-04T08:00:10.000Z',
-      confirmedBy: 'Ibu Pengawas',
+      confirmedByName: 'Ibu Pengawas',
       status: 'confirmed',
     },
   ];
@@ -2298,9 +2300,11 @@ test('mergeSchoolCBTDatabases preserves confirmed Izin status when stale pending
       attemptId: 'att-1',
       packageId: 'pkg-1',
       packageTitle: 'Ujian Biologi',
+      studentId: 'stu-1',
       studentNisn: '0081000001',
       studentName: 'Alya Putri',
       className: 'X-IPA-1',
+      reason: 'Izin ke toilet',
       requestedAt: '2026-12-04T08:00:00.000Z',
       status: 'pending',
     },
@@ -2309,7 +2313,7 @@ test('mergeSchoolCBTDatabases preserves confirmed Izin status when stale pending
   const merged = mergeSchoolCBTDatabases(localDb, remoteDb);
   assert.equal(merged.toiletRequests.length, 1);
   assert.equal(merged.toiletRequests[0].status, 'confirmed');
-  assert.equal(merged.toiletRequests[0].confirmedBy, 'Ibu Pengawas');
+  assert.equal(merged.toiletRequests[0].confirmedByName, 'Ibu Pengawas');
 
   // Conversely, when remote has confirmed and local is still pending, merged upgrades to confirmed
   const localPendingDb = createInitialSeedDatabase();
@@ -2319,7 +2323,7 @@ test('mergeSchoolCBTDatabases preserves confirmed Izin status when stale pending
 
   const mergedUp = mergeSchoolCBTDatabases(localPendingDb, remoteConfirmedDb);
   assert.equal(mergedUp.toiletRequests[0].status, 'confirmed');
-  assert.equal(mergedUp.toiletRequests[0].confirmedBy, 'Ibu Pengawas');
+  assert.equal(mergedUp.toiletRequests[0].confirmedByName, 'Ibu Pengawas');
 });
 
 

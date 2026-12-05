@@ -1,5 +1,10 @@
 import { getStore } from '@netlify/blobs';
 import {
+  isPostgresConfigured,
+  readSchoolSnapshotFromPostgres,
+  writeSchoolSnapshotToPostgres,
+} from '../../src/db/postgresPool.ts';
+import {
   readSchoolCBTSnapshot,
   sanitizeSchoolCbtId,
   writeSchoolCBTSnapshot,
@@ -46,6 +51,14 @@ function getCbtBlobStore() {
 }
 
 async function readSnapshotDurable(safeId: string): Promise<SchoolCBTServerSnapshot | null> {
+  if (isPostgresConfigured()) {
+    try {
+      const pgSnap = await readSchoolSnapshotFromPostgres(safeId);
+      if (pgSnap) return pgSnap;
+    } catch (err) {
+      console.error('[school-cbt] Cloud SQL read error:', err instanceof Error ? err.message : err);
+    }
+  }
   const store = getCbtBlobStore();
   if (store) {
     try {
@@ -152,30 +165,50 @@ export default async function handler(req: Request): Promise<Response> {
     }
 
     const now = Date.now();
-    const saved: SchoolCBTServerSnapshot = {
+    let saved: SchoolCBTServerSnapshot = {
       schoolId: safeId,
       updatedAt: Math.max(now, (existing?.updatedAt || 0) + 1),
       version: (existing?.version || 0) + 1,
       data: dataToStore,
     };
 
-    const store = getCbtBlobStore();
-    if (store) {
+    let savedToPostgres = false;
+    if (isPostgresConfigured()) {
       try {
-        await store.setJSON(`cbt_${safeId}`, saved);
-      } catch {
-        writeSchoolCBTSnapshot(safeId, dataToStore, {
+        const pgSaved = await writeSchoolSnapshotToPostgres(safeId, dataToStore);
+        if (pgSaved) {
+          saved = {
+            schoolId: pgSaved.schoolId,
+            updatedAt: pgSaved.updatedAt,
+            version: pgSaved.version,
+            data: dataToStore,
+          };
+          savedToPostgres = true;
+        }
+      } catch (err) {
+        console.error('[school-cbt] Cloud SQL write error:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    if (!savedToPostgres) {
+      const store = getCbtBlobStore();
+      if (store) {
+        try {
+          await store.setJSON(`cbt_${safeId}`, saved);
+        } catch {
+          writeSchoolCBTSnapshot(safeId, dataToStore, {
+            forceOverwrite: Boolean(body.forceOverwrite),
+            clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
+          });
+        }
+      } else {
+        const localSaved = writeSchoolCBTSnapshot(safeId, dataToStore, {
           forceOverwrite: Boolean(body.forceOverwrite),
           clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
         });
-      }
-    } else {
-      const localSaved = writeSchoolCBTSnapshot(safeId, dataToStore, {
-        forceOverwrite: Boolean(body.forceOverwrite),
-        clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
-      });
-      if (!localSaved) {
-        return jsonResponse({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' }, 500);
+        if (!localSaved) {
+          return jsonResponse({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' }, 500);
+        }
       }
     }
 

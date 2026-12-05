@@ -12,6 +12,38 @@ export type ProPlanTier = 'pro_monthly' | 'pro_semester' | 'pro_annual';
 
 export type ProSubscriptionStatus = 'free' | 'pending' | 'active' | 'rejected';
 
+export interface ProQuotaTierOption {
+  id: string;
+  planId: ProPlanTier;
+  label: string;
+  maxStudentsQuota: number;
+  priceIdr: number;
+  badge?: string;
+}
+
+export interface ProPromoOffer {
+  id: string;
+  code: string;
+  title: string;
+  description?: string;
+  discountType: 'percent' | 'fixed';
+  discountValue: number;
+  scope: 'all' | 'selected';
+  targetTierIds: string[];
+  active: boolean;
+  startsAt?: string;
+  endsAt?: string;
+  createdAt: string;
+}
+
+export interface ProTierPricingResult {
+  tier: ProQuotaTierOption;
+  originalPriceIdr: number;
+  discountAmountIdr: number;
+  finalPriceIdr: number;
+  appliedPromo: ProPromoOffer | null;
+}
+
 export interface ProPlanOption {
   id: ProPlanTier;
   name: string;
@@ -20,6 +52,48 @@ export interface ProPlanOption {
   durationMonths: number;
   maxStudentsQuota: number;
   highlights: string[];
+  tiers: ProQuotaTierOption[];
+}
+
+export interface SupportChatMessage {
+  id: string;
+  schoolId: string;
+  schoolName: string;
+  npsn: string;
+  senderRole: 'school_admin' | 'super_admin';
+  senderName: string;
+  body: string;
+  createdAt: string;
+  readBySuperAdmin: boolean;
+  readBySchoolAdmin: boolean;
+}
+
+export interface SupportChatThreadSummary {
+  schoolId: string;
+  schoolName: string;
+  schoolSlug: string;
+  npsn: string;
+  city: string;
+  adminDisplayName: string;
+  status: SchoolApprovalStatus;
+  proStatus?: ProSubscriptionStatus;
+  lastMessage: SupportChatMessage | null;
+  unreadForSuperAdmin: number;
+  unreadForSchoolAdmin: number;
+  totalMessages: number;
+}
+
+export interface SchoolSupportChatPayload {
+  schoolId: string;
+  schoolName: string;
+  messages: SupportChatMessage[];
+  unreadCount: number;
+}
+
+export interface SuperAdminSupportInboxPayload {
+  threads: SupportChatThreadSummary[];
+  messagesBySchool: Record<string, SupportChatMessage[]>;
+  totalUnread: number;
 }
 
 export interface ProPaymentProofMeta {
@@ -39,6 +113,14 @@ export interface ProUpgradeRequest {
   requestedBy: string;
   planId: ProPlanTier;
   planName: string;
+  tierId?: string;
+  tierLabel?: string;
+  maxStudentsQuota?: number;
+  originalAmountIdr?: number;
+  discountAmountIdr?: number;
+  appliedPromoId?: string;
+  appliedPromoCode?: string;
+  appliedPromoTitle?: string;
   amountIdr: number;
   durationMonths: number;
   paymentMethod: string;
@@ -94,14 +176,18 @@ export interface PlatformSettings {
   announcementActive: boolean;
   announcementTitle: string;
   announcementText: string;
-  // Pengaturan Harga Paket Mode Pro (Rupiah)
+  // Pengaturan Harga Paket Mode Pro (Rupiah - legacy & ringkasan)
   proPriceMonthlyIdr?: number;
   proPriceSemesterIdr?: number;
   proPriceAnnualIdr?: number;
-  // Pengatur Kuota Siswa Paket Mode Pro
+  // Pengatur Kuota Siswa Paket Mode Pro (legacy & ringkasan)
   proQuotaMonthly?: number;
   proQuotaSemester?: number;
   proQuotaAnnual?: number;
+  // Paket Multi-Kuota per Mode Pro (Bulanan, Semester, Tahunan)
+  proQuotaTiers?: ProQuotaTierOption[];
+  // Pengaturan Promo Potongan Harga Mode Pro
+  proPromos?: ProPromoOffer[];
   // Pengatur Kuota Mode Reguler (Bawaan)
   regularMaxStudents?: number;
   regularMaxClasses?: number;
@@ -195,6 +281,7 @@ export interface SchoolProPaymentInfo {
 export interface SchoolProOverviewPayload {
   school: PublicSchoolInfo;
   plans: ProPlanOption[];
+  promos: ProPromoOffer[];
   paymentInfo: SchoolProPaymentInfo;
   requests: ProUpgradeRequest[];
 }
@@ -222,6 +309,7 @@ export interface SuperAdminOverviewPayload {
     totalStudentQuota: number;
     proActiveSchools: number;
     pendingProRequests: number;
+    supportUnreadCount?: number;
   };
 }
 
@@ -242,6 +330,9 @@ export interface SchoolRegistrationInput {
 
 export interface ProRequestSubmitInput {
   planId: ProPlanTier;
+  tierId?: string;
+  promoId?: string;
+  promoCode?: string;
   paymentMethod: string;
   senderName: string;
   transferNote?: string;

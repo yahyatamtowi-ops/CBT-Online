@@ -21,7 +21,8 @@ export type LiveExamEventKind =
   | 'attempt_reset'
   | 'attempts_cleared'
   | 'cbt_content_updated'
-  | 'platform_updated';
+  | 'platform_updated'
+  | 'support_chat_updated';
 
 export interface LiveExamEvent {
   eventId: string;

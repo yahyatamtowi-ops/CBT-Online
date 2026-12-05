@@ -2,18 +2,24 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAbsoluteUrl,
+  buildProPlanOptions,
   buildSchoolAdminLoginPath,
   buildSchoolPortalPath,
   buildSchoolStaffPath,
   buildSuperAdminPath,
+  calculateTierPromoPricing,
   canSchoolAccessExamPortal,
   canSchoolAdminLogin,
+  DEFAULT_PLATFORM_LOGO_URL,
+  DEFAULT_PRO_QUOTA_TIERS,
   DEFAULT_SCHOOL_ID,
   DEFAULT_SCHOOL_SLUG,
   ensureUniqueSchoolSlug,
   getTenantStorageKeys,
   isValidSchoolSlug,
   parsePlatformRoute,
+  sanitizeProPromos,
+  sanitizeProQuotaTiers,
   slugifySchoolName,
   validateProProofPayload,
   validateSchoolRegistrationInput,
@@ -197,5 +203,84 @@ describe('multiSchool routing & tenant helpers', () => {
       dataUrl: `data:image/png;base64,${Buffer.from('<html>alert(1)</html>').toString('base64')}`,
     });
     assert.equal(spoofedPng.ok, false);
+  });
+
+  it('points DEFAULT_PLATFORM_LOGO_URL to the uploaded TY monogram logo asset', () => {
+    assert.equal(
+      DEFAULT_PLATFORM_LOGO_URL,
+      '/assets/aistudio/Logo_Monogram_TY_Metalik_Modern_5798d2f7.png'
+    );
+  });
+
+  it('provides multiple quota tiers per Mode Pro plan and computes all-package & selected-package Promo discounts', () => {
+    const plans = buildProPlanOptions();
+    assert.equal(plans.length, 3);
+    for (const plan of plans) {
+      assert.ok(plan.tiers.length >= 3, `Expected >=3 quota tiers for ${plan.id}`);
+      // Sorted ascending by maxStudentsQuota
+      for (let i = 1; i < plan.tiers.length; i++) {
+        assert.ok(plan.tiers[i].maxStudentsQuota >= plan.tiers[i - 1].maxStudentsQuota);
+      }
+    }
+
+    const sanitizedTiers = sanitizeProQuotaTiers(DEFAULT_PRO_QUOTA_TIERS);
+    assert.ok(sanitizedTiers.length >= 9);
+
+    const semester600 = plans
+      .find((p) => p.id === 'pro_semester')!
+      .tiers.find((t) => t.maxStudentsQuota === 600)!;
+    const monthly200 = plans
+      .find((p) => p.id === 'pro_monthly')!
+      .tiers[0]!;
+
+    const promos = sanitizeProPromos([
+      {
+        id: 'promo-all-10',
+        code: 'HEMAT10',
+        title: 'Promo Semua Paket 10%',
+        discountType: 'percent',
+        discountValue: 10,
+        scope: 'all',
+        targetTierIds: [],
+        active: true,
+      },
+      {
+        id: 'promo-sem-fixed',
+        code: 'SEMESTER200',
+        title: 'Potongan Khusus Semester 600',
+        discountType: 'fixed',
+        discountValue: 200000,
+        scope: 'selected',
+        targetTierIds: [semester600.id],
+        active: true,
+      },
+      {
+        id: 'promo-expired',
+        code: 'EXPIRED50',
+        title: 'Promo Kadaluarsa',
+        discountType: 'percent',
+        discountValue: 50,
+        scope: 'all',
+        targetTierIds: [],
+        active: true,
+        endsAt: '2020-01-01',
+      },
+    ]);
+
+    // For semester600, best discount between 10% and Rp 200.000 is Rp 200.000
+    const semPricing = calculateTierPromoPricing(semester600, promos);
+    assert.equal(semPricing.appliedPromo?.code, 'SEMESTER200');
+    assert.equal(semPricing.discountAmountIdr, 200000);
+    assert.equal(semPricing.finalPriceIdr, semester600.priceIdr - 200000);
+
+    // For monthly200, selected promo doesn't apply -> falls back to 10% all-package promo
+    const monPricing = calculateTierPromoPricing(monthly200, promos);
+    assert.equal(monPricing.appliedPromo?.code, 'HEMAT10');
+    assert.equal(monPricing.discountAmountIdr, Math.round(monthly200.priceIdr * 0.1));
+
+    // Expired promo is never applied even if explicitly requested
+    const expPricing = calculateTierPromoPricing(monthly200, promos, { promoCode: 'EXPIRED50' });
+    assert.equal(expPricing.appliedPromo, null);
+    assert.equal(expPricing.finalPriceIdr, monthly200.priceIdr);
   });
 });

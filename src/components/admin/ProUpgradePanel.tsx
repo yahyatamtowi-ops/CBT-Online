@@ -14,7 +14,9 @@ import {
   QrCode,
   RefreshCw,
   Send,
+  Tag,
   Upload,
+  Users,
   Wallet,
   XCircle,
 } from 'lucide-react';
@@ -28,6 +30,7 @@ import {
   ALLOWED_PRO_PROOF_MIMES,
   MAX_PRO_PROOF_BYTES,
   PRO_PLAN_OPTIONS,
+  calculateTierPromoPricing,
   formatIdr,
 } from '../../utils/multiSchool';
 import {
@@ -65,6 +68,8 @@ export function ProUpgradePanel() {
 
   // Request form state
   const [selectedPlanId, setSelectedPlanId] = useState<ProPlanTier>('pro_semester');
+  const [selectedTierId, setSelectedTierId] = useState<string>('');
+  const [promoCodeInput, setPromoCodeInput] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<string>(CHANNEL_TO_METHOD_LABEL.bank);
   const [senderName, setSenderName] = useState('');
   const [transferNote, setTransferNote] = useState('');
@@ -123,7 +128,36 @@ export function ProUpgradePanel() {
   };
 
   const plans = overview?.plans?.length ? overview.plans : PRO_PLAN_OPTIONS;
+  const promos = overview?.promos || [];
   const activePlan = plans.find((p) => p.id === selectedPlanId) || plans[0];
+  const activePlanTiers = activePlan?.tiers || [];
+  const activeTier =
+    activePlanTiers.find((t) => t.id === selectedTierId) ||
+    activePlanTiers.find((t) => Boolean(t.badge)) ||
+    activePlanTiers[0] || {
+      id: `${activePlan.id}_default`,
+      planId: activePlan.id,
+      label: `Kuota ${activePlan.maxStudentsQuota.toLocaleString('id-ID')} Siswa`,
+      maxStudentsQuota: activePlan.maxStudentsQuota,
+      priceIdr: activePlan.priceIdr,
+    };
+
+  useEffect(() => {
+    if (activePlanTiers.length > 0 && !activePlanTiers.some((t) => t.id === selectedTierId)) {
+      const preferred = activePlanTiers.find((t) => Boolean(t.badge)) || activePlanTiers[0];
+      setSelectedTierId(preferred.id);
+    }
+  }, [activePlanTiers, selectedTierId]);
+
+  const trimmedPromoCode = promoCodeInput.trim().toUpperCase();
+  const activePricing = useMemo(
+    () =>
+      calculateTierPromoPricing(activeTier, promos, {
+        ...(trimmedPromoCode ? { promoCode: trimmedPromoCode } : {}),
+      }),
+    [activeTier, promos, trimmedPromoCode]
+  );
+  const invalidManualPromo = Boolean(trimmedPromoCode && !activePricing.appliedPromo);
 
   const handleCopyText = (key: string, value: string) => {
     if (!value) return;
@@ -187,6 +221,9 @@ export function ProUpgradePanel() {
     setSubmitting(true);
     const res = await submitProUpgradeRequest({
       planId: selectedPlanId,
+      tierId: activeTier.id,
+      promoId: activePricing.appliedPromo?.id,
+      promoCode: trimmedPromoCode || undefined,
       paymentMethod,
       senderName: senderName.trim(),
       transferNote: transferNote.trim() || undefined,
@@ -421,20 +458,75 @@ export function ProUpgradePanel() {
         </div>
       </section>
 
-      {/* Plan Selection Grid */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
+      {/* Active Promos Highlight Banner */}
+      {promos.length > 0 && (
+        <section
+          data-testid="admin-pro-active-promos-banner"
+          className="rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/30"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white">
+              <Tag className="h-3.5 w-3.5" />
+              Promo Aktif Tersedia
+            </span>
+            <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+              Potongan harga otomatis diterapkan pada paket kuota yang memenuhi syarat!
+            </span>
+          </div>
+          <div className="mt-2.5 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {promos.map((p) => (
+              <div
+                key={p.id}
+                className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200/90 bg-white px-3 py-2 text-xs dark:border-emerald-900/50 dark:bg-slate-900/90"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="rounded bg-indigo-100 px-1.5 py-0.5 font-mono text-[11px] font-bold text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">
+                      {p.code}
+                    </span>
+                    <span className="truncate font-bold text-slate-900 dark:text-white">
+                      {p.title}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    {p.scope === 'all'
+                      ? 'Berlaku untuk seluruh paket Mode Pro'
+                      : `Berlaku untuk ${p.targetTierIds.length} paket pilihan`}
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-md bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                  {p.discountType === 'percent'
+                    ? `-${p.discountValue}%`
+                    : `-${formatIdr(p.discountValue)}`}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Plan & Quota Tier Selection Grid */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-            1. Pilih Paket Mode Pro
+            1. Pilih Durasi &amp; Kuota Maksimal Siswa Mode Pro
           </h2>
           <span className="text-xs text-slate-500 dark:text-slate-400">
             Aktivasi diverifikasi langsung oleh Super Admin Pusat
           </span>
         </div>
 
+        {/* Step 1A: Mode Pro Duration Tabs */}
         <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
           {plans.map((plan) => {
             const selected = selectedPlanId === plan.id;
+            const planTiers = plan.tiers || [];
+            const tierPricings = planTiers.map((t) => calculateTierPromoPricing(t, promos));
+            const lowestFinal =
+              tierPricings.length > 0
+                ? Math.min(...tierPricings.map((tp) => tp.finalPriceIdr))
+                : plan.priceIdr;
+            const hasAnyPromo = tierPricings.some((tp) => tp.appliedPromo !== null);
             return (
               <button
                 key={plan.id}
@@ -452,23 +544,35 @@ export function ProUpgradePanel() {
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
                       {plan.name}
                     </span>
-                    <span
-                      className={`h-4 w-4 rounded-full border-2 ${
-                        selected
-                          ? 'border-indigo-600 bg-indigo-600'
-                          : 'border-slate-300 dark:border-slate-600'
-                      }`}
-                    />
+                    <div className="flex items-center gap-1.5">
+                      {hasAnyPromo && (
+                        <span className="rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                          PROMO
+                        </span>
+                      )}
+                      <span
+                        className={`h-4 w-4 rounded-full border-2 ${
+                          selected
+                            ? 'border-indigo-600 bg-indigo-600'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      />
+                    </div>
                   </div>
-                  <div className="mt-2 font-mono text-xl font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
-                    {formatIdr(plan.priceIdr)}
+                  <div className="mt-2 flex items-baseline gap-1.5">
+                    <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Mulai
+                    </span>
+                    <span className="font-mono text-xl font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
+                      {formatIdr(lowestFinal)}
+                    </span>
                   </div>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Masa aktif {plan.durationMonths} bulan · Kuota hingga{' '}
+                    Masa aktif {plan.durationMonths} bulan · {planTiers.length} pilihan kuota (s/d{' '}
                     <span className="font-mono font-semibold tabular-nums">
                       {plan.maxStudentsQuota.toLocaleString('id-ID')}
                     </span>{' '}
-                    siswa
+                    siswa)
                   </div>
 
                   <ul className="mt-3 space-y-1.5 border-t border-slate-100 pt-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
@@ -483,6 +587,113 @@ export function ProUpgradePanel() {
               </button>
             );
           })}
+        </div>
+
+        {/* Step 1B: Quota Tiers for Selected Mode Pro */}
+        <div
+          data-testid="admin-pro-quota-tiers"
+          className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                Pilih Kuota Maksimal Siswa — {activePlan.name}
+              </h3>
+            </div>
+            {promos.length > 0 && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={promoCodeInput}
+                  onChange={(e) => setPromoCodeInput(e.target.value.toUpperCase())}
+                  data-testid="admin-promo-code-input"
+                  placeholder="Kode promo (opsional)"
+                  className="w-44 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs uppercase outline-none focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-950"
+                />
+                {promoCodeInput && (
+                  <button
+                    type="button"
+                    onClick={() => setPromoCodeInput('')}
+                    className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {invalidManualPromo && (
+            <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] font-medium text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-300">
+              Kode promo <strong>{trimmedPromoCode}</strong> tidak aktif atau tidak berlaku untuk pilihan kuota ini. Kosongkan untuk menerapkan promo otomatis (jika tersedia).
+            </div>
+          )}
+
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {activePlanTiers.map((tier) => {
+              const tierSelected = activeTier.id === tier.id;
+              const tp = calculateTierPromoPricing(tier, promos, {
+                ...(trimmedPromoCode ? { promoCode: trimmedPromoCode } : {}),
+              });
+              return (
+                <button
+                  key={tier.id}
+                  type="button"
+                  data-testid={`pro-tier-${tier.id}`}
+                  onClick={() => setSelectedTierId(tier.id)}
+                  className={`relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition ${
+                    tierSelected
+                      ? 'border-indigo-600 bg-indigo-50/70 ring-2 ring-indigo-600/20 dark:border-indigo-400 dark:bg-indigo-950/50'
+                      : 'border-slate-200 bg-slate-50/60 hover:border-indigo-300 hover:bg-white dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        {tier.label}
+                      </span>
+                      {tier.badge && (
+                        <span className="shrink-0 rounded-md bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                          {tier.badge}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1 font-mono text-xs font-semibold text-slate-600 dark:text-slate-300">
+                      Maks. {tier.maxStudentsQuota.toLocaleString('id-ID')} Siswa
+                    </div>
+                  </div>
+
+                  <div className="mt-3 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                    {tp.appliedPromo ? (
+                      <>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-slate-400 line-through">
+                            {formatIdr(tp.originalPriceIdr)}
+                          </span>
+                          <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                            {tp.appliedPromo.discountType === 'percent'
+                              ? `-${tp.appliedPromo.discountValue}%`
+                              : `-${formatIdr(tp.discountAmountIdr)}`}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-base font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+                          {formatIdr(tp.finalPriceIdr)}
+                        </div>
+                        <div className="mt-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          Kode: {tp.appliedPromo.code}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="font-mono text-base font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
+                        {formatIdr(tp.originalPriceIdr)}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         </div>
       </section>
 
@@ -609,9 +820,23 @@ export function ProUpgradePanel() {
                 </dd>
               </div>
               <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                <dt className="text-slate-500 dark:text-slate-400">Nominal Paket Dipilih</dt>
-                <dd className="mt-0.5 font-mono text-base font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
-                  {activePlan ? formatIdr(activePlan.priceIdr) : '—'}
+                <dt className="text-slate-500 dark:text-slate-400">
+                  Nominal Paket Dipilih ({activeTier.label})
+                </dt>
+                <dd className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                  <span className="font-mono text-base font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
+                    {formatIdr(activePricing.finalPriceIdr)}
+                  </span>
+                  {activePricing.appliedPromo && (
+                    <span className="font-mono text-xs text-slate-400 line-through">
+                      {formatIdr(activePricing.originalPriceIdr)}
+                    </span>
+                  )}
+                  {activePricing.appliedPromo && (
+                    <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                      Promo {activePricing.appliedPromo.code}
+                    </span>
+                  )}
                 </dd>
               </div>
             </dl>
@@ -634,9 +859,16 @@ export function ProUpgradePanel() {
                     </div>
                   )}
                 </div>
-                <span className="font-mono text-sm font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
-                  {activePlan ? formatIdr(activePlan.priceIdr) : '—'}
-                </span>
+                <div className="text-right">
+                  <span className="font-mono text-sm font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
+                    {formatIdr(activePricing.finalPriceIdr)}
+                  </span>
+                  {activePricing.appliedPromo && (
+                    <div className="font-mono text-[10px] text-slate-400 line-through">
+                      {formatIdr(activePricing.originalPriceIdr)}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {payInfo?.qrisImageUrl ? (
@@ -730,9 +962,18 @@ export function ProUpgradePanel() {
                 </dd>
               </div>
               <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                <dt className="text-slate-500 dark:text-slate-400">Nominal Paket Dipilih</dt>
-                <dd className="mt-0.5 font-mono text-base font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
-                  {activePlan ? formatIdr(activePlan.priceIdr) : '—'}
+                <dt className="text-slate-500 dark:text-slate-400">
+                  Nominal Paket Dipilih ({activeTier.label})
+                </dt>
+                <dd className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                  <span className="font-mono text-base font-bold text-indigo-700 tabular-nums dark:text-indigo-300">
+                    {formatIdr(activePricing.finalPriceIdr)}
+                  </span>
+                  {activePricing.appliedPromo && (
+                    <span className="font-mono text-xs text-slate-400 line-through">
+                      {formatIdr(activePricing.originalPriceIdr)}
+                    </span>
+                  )}
                 </dd>
               </div>
             </dl>
@@ -892,7 +1133,7 @@ export function ProUpgradePanel() {
               <span>
                 {submitting
                   ? 'Mengirim Permintaan Akses Pro...'
-                  : `Kirim Permintaan Akses ${activePlan?.name || 'Mode Pro'}`}
+                  : `Kirim Permintaan ${activePlan?.name || 'Mode Pro'} — ${activeTier.label} (${formatIdr(activePricing.finalPriceIdr)})`}
               </span>
             </button>
           </form>
@@ -922,10 +1163,21 @@ export function ProUpgradePanel() {
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
                       {reqItem.planName}
+                      {reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}
                     </span>
+                    {reqItem.maxStudentsQuota && (
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        Maks. {reqItem.maxStudentsQuota.toLocaleString('id-ID')} siswa
+                      </span>
+                    )}
                     <span className="font-mono text-xs font-semibold text-indigo-700 tabular-nums dark:text-indigo-300">
                       {formatIdr(reqItem.amountIdr)}
                     </span>
+                    {reqItem.appliedPromoCode && (
+                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                        Promo {reqItem.appliedPromoCode}
+                      </span>
+                    )}
                     {reqItem.status === 'approved' ? (
                       <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                         <CheckCircle2 className="h-3.5 w-3.5" />

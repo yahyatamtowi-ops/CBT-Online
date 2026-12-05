@@ -12,18 +12,28 @@ import type {
   SchoolApprovalStatus,
   SchoolProOverviewPayload,
   SchoolRegistrationInput,
+  SchoolSupportChatPayload,
   SuperAdminOverviewPayload,
+  SuperAdminSupportInboxPayload,
+  SupportChatMessage,
+  SupportChatThreadSummary,
 } from '../types/platform.ts';
 import {
   buildProPlanOptions,
+  calculateTierPromoPricing,
   canSchoolAdminLogin,
   DEFAULT_PRO_PRICES,
+  DEFAULT_PRO_QUOTA_TIERS,
   DEFAULT_PRO_QUOTAS,
   DEFAULT_SCHOOL_ID,
   DEFAULT_SCHOOL_SLUG,
   ensureUniqueSchoolSlug,
   getProPlanById,
+  isPromoCurrentlyActive,
   isValidNpsn,
+  resolveProTierSelection,
+  sanitizeProPromos,
+  sanitizeProQuotaTiers,
   validateProProofPayload,
   validateSchoolRegistrationInput,
 } from './multiSchool.ts';
@@ -71,6 +81,8 @@ export interface PlatformRegistryFile {
   schools: StoredSchoolRecord[];
   proRequests: ProUpgradeRequest[];
   auditLogs: PlatformAuditEntry[];
+  supportMessages?: SupportChatMessage[];
+  defaultSchoolDeleted?: boolean;
   revokedJtis?: RevokedSessionRecord[];
 }
 
@@ -176,6 +188,8 @@ function createInitialRegistry(): PlatformRegistryFile {
       proQuotaMonthly: DEFAULT_PRO_QUOTAS.pro_monthly,
       proQuotaSemester: DEFAULT_PRO_QUOTAS.pro_semester,
       proQuotaAnnual: DEFAULT_PRO_QUOTAS.pro_annual,
+      proQuotaTiers: DEFAULT_PRO_QUOTA_TIERS.map((t) => ({ ...t })),
+      proPromos: [],
       regularMaxStudents: REGULAR_LIMITS.maxStudents,
       regularMaxClasses: REGULAR_LIMITS.maxClasses,
       regularMaxTeachers: REGULAR_LIMITS.maxTeachers,
@@ -227,6 +241,8 @@ function createInitialRegistry(): PlatformRegistryFile {
       },
     ],
     proRequests: [],
+    supportMessages: [],
+    defaultSchoolDeleted: false,
     auditLogs: [
       {
         id: `paud-init`,
@@ -283,6 +299,41 @@ function decodeBase64Url(segment: string): Buffer {
   return Buffer.from(normalized + pad, 'base64');
 }
 
+function sanitizeSupportMessages(raw: unknown): SupportChatMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SupportChatMessage[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Partial<SupportChatMessage>;
+    if (
+      typeof m.id !== 'string' ||
+      !m.id.trim() ||
+      typeof m.schoolId !== 'string' ||
+      !m.schoolId.trim() ||
+      typeof m.body !== 'string' ||
+      !m.body.trim()
+    ) {
+      continue;
+    }
+    out.push({
+      id: m.id.trim().slice(0, 80),
+      schoolId: m.schoolId.trim().slice(0, 120),
+      schoolName: String(m.schoolName || 'Sekolah').trim().slice(0, 140),
+      npsn: String(m.npsn || '').trim().slice(0, 32),
+      senderRole: m.senderRole === 'super_admin' ? 'super_admin' : 'school_admin',
+      senderName: String(m.senderName || 'Pengguna').trim().slice(0, 120),
+      body: m.body.trim().slice(0, 2000),
+      createdAt:
+        typeof m.createdAt === 'string' && Number.isFinite(Date.parse(m.createdAt))
+          ? m.createdAt
+          : new Date().toISOString(),
+      readBySuperAdmin: Boolean(m.readBySuperAdmin),
+      readBySchoolAdmin: Boolean(m.readBySchoolAdmin),
+    });
+  }
+  return out.slice(-1500);
+}
+
 function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const parsed = raw as Partial<PlatformRegistryFile>;
@@ -301,13 +352,30 @@ function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
         )
         .slice(-200)
     : [];
+  const defaultSchoolDeleted = Boolean(parsed.defaultSchoolDeleted);
+  const hasExistingAuditHistory = Array.isArray(parsed.auditLogs) && parsed.auditLogs.length > 0;
+  const mergedSettingsRaw: PlatformSettings = { ...initial.settings, ...(parsed.settings || {}) };
+  const mergedSettings: PlatformSettings = {
+    ...mergedSettingsRaw,
+    proQuotaTiers: sanitizeProQuotaTiers(parsed.settings?.proQuotaTiers, mergedSettingsRaw),
+    proPromos: sanitizeProPromos(parsed.settings?.proPromos),
+  };
+  const resolvedSchools =
+    parsed.schools.length > 0
+      ? parsed.schools
+      : defaultSchoolDeleted || hasExistingAuditHistory
+        ? []
+        : initial.schools;
+
   return {
     version: 1,
     superAdmin: parsed.superAdmin ?? null,
-    settings: { ...initial.settings, ...(parsed.settings || {}) },
-    schools: parsed.schools.length > 0 ? parsed.schools : initial.schools,
+    settings: mergedSettings,
+    schools: resolvedSchools,
     proRequests: Array.isArray(parsed.proRequests) ? parsed.proRequests : [],
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
+    supportMessages: sanitizeSupportMessages(parsed.supportMessages),
+    defaultSchoolDeleted,
     revokedJtis,
   };
 }
@@ -1013,6 +1081,8 @@ export class PlatformRegistryStore {
       },
       settings: {
         ...this.data.settings,
+        proQuotaTiers: sanitizeProQuotaTiers(this.data.settings.proQuotaTiers, this.data.settings),
+        proPromos: sanitizeProPromos(this.data.settings.proPromos),
         platformBackgroundAnimation:
           this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
       },
@@ -1028,6 +1098,9 @@ export class PlatformRegistryStore {
         totalStudentQuota: approvedSchools.reduce((sum, s) => sum + (s.maxStudents || 0), 0),
         proActiveSchools: proActiveSchools.length,
         pendingProRequests: pendingProRequests.length,
+        supportUnreadCount: (this.data.supportMessages || []).filter(
+          (m) => m.senderRole === 'school_admin' && !m.readBySuperAdmin
+        ).length,
       },
     };
   }
@@ -1173,11 +1246,15 @@ export class PlatformRegistryStore {
       return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
     }
     const schoolRequests = this.data.proRequests.filter((r) => r.schoolId === schoolId);
+    const activePromos = sanitizeProPromos(this.data.settings.proPromos).filter((p) =>
+      isPromoCurrentlyActive(p)
+    );
     return {
       ok: true,
       payload: {
         school: toPublicSchoolInfo(target),
         plans: buildProPlanOptions(this.data.settings),
+        promos: activePromos,
         paymentInfo: {
           bankEnabled: this.data.settings.proPaymentBankEnabled !== false,
           bankName: this.data.settings.proPaymentBankName || 'Bank BRI / BSI / Mandiri',
@@ -1218,9 +1295,33 @@ export class PlatformRegistryStore {
       return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
     }
 
-    const plan = getProPlanById(String(input.planId || ''), this.data.settings);
-    if (!plan) {
+    const selection = resolveProTierSelection(
+      String(input.planId || ''),
+      typeof input.tierId === 'string' ? input.tierId.trim() : undefined,
+      this.data.settings
+    );
+    if (!selection) {
       return { ok: false, status: 400, error: 'Pilihan paket Mode Pro tidak valid.' };
+    }
+    const { plan, tier } = selection;
+
+    const allPromos = sanitizeProPromos(this.data.settings.proPromos);
+    const requestedPromoCode =
+      typeof input.promoCode === 'string' ? input.promoCode.trim().toUpperCase() : '';
+    const requestedPromoId = typeof input.promoId === 'string' ? input.promoId.trim() : '';
+
+    // Server-authoritative price & promo calculation
+    const pricing = calculateTierPromoPricing(tier, allPromos, {
+      ...(requestedPromoId ? { promoId: requestedPromoId } : {}),
+      ...(requestedPromoCode ? { promoCode: requestedPromoCode } : {}),
+    });
+
+    if (requestedPromoCode && !pricing.appliedPromo) {
+      return {
+        ok: false,
+        status: 400,
+        error: `Kode promo "${requestedPromoCode}" tidak aktif atau tidak berlaku untuk paket ${plan.name} (${tier.label}).`,
+      };
     }
 
     const senderName = String(input.senderName || '').trim();
@@ -1246,7 +1347,15 @@ export class PlatformRegistryStore {
       requestedBy: actorName || target.adminDisplayName,
       planId: plan.id,
       planName: plan.name,
-      amountIdr: plan.priceIdr,
+      tierId: tier.id,
+      tierLabel: tier.label,
+      maxStudentsQuota: tier.maxStudentsQuota,
+      originalAmountIdr: pricing.originalPriceIdr,
+      discountAmountIdr: pricing.discountAmountIdr,
+      appliedPromoId: pricing.appliedPromo?.id,
+      appliedPromoCode: pricing.appliedPromo?.code,
+      appliedPromoTitle: pricing.appliedPromo?.title,
+      amountIdr: pricing.finalPriceIdr,
       durationMonths: plan.durationMonths,
       paymentMethod,
       senderName,
@@ -1262,11 +1371,14 @@ export class PlatformRegistryStore {
     }
     target.updatedAt = now;
 
+    const promoSummary = pricing.appliedPromo
+      ? ` · Promo ${pricing.appliedPromo.code} (-Rp ${pricing.discountAmountIdr.toLocaleString('id-ID')})`
+      : '';
     this.addAudit(
       'school_admin',
       actorName || target.adminDisplayName,
       'Pengajuan Akses Mode Pro',
-      `${target.schoolName} mengajukan ${plan.name} (Rp ${plan.priceIdr.toLocaleString('id-ID')}) dengan bukti ${proofCheck.proof.fileName}.`,
+      `${target.schoolName} mengajukan ${plan.name} — ${tier.label} (maks. ${tier.maxStudentsQuota.toLocaleString('id-ID')} siswa, Rp ${pricing.finalPriceIdr.toLocaleString('id-ID')}${promoSummary}) dengan bukti ${proofCheck.proof.fileName}.`,
       target.id
     );
     this.persist();
@@ -1318,13 +1430,19 @@ export class PlatformRegistryStore {
 
         targetSchool.proStatus = 'active';
         targetSchool.proPlanId = reqItem.planId;
-        targetSchool.proPlanName = reqItem.planName;
+        targetSchool.proPlanName = reqItem.tierLabel
+          ? `${reqItem.planName} (${reqItem.tierLabel})`
+          : reqItem.planName;
         targetSchool.proActivatedAt = targetSchool.proActivatedAt || nowIso;
         targetSchool.proExpiresAt = baseDate.toISOString();
         const quotaTarget =
           typeof payload.maxStudents === 'number' && Number.isFinite(payload.maxStudents)
             ? Math.max(50, Math.min(50000, Math.round(payload.maxStudents)))
-            : Math.max(targetSchool.maxStudents || 1000, plan?.maxStudentsQuota || 2000);
+            : typeof reqItem.maxStudentsQuota === 'number' &&
+                Number.isFinite(reqItem.maxStudentsQuota) &&
+                reqItem.maxStudentsQuota >= 50
+              ? Math.min(50000, Math.round(reqItem.maxStudentsQuota))
+              : Math.max(targetSchool.maxStudents || 72, plan?.maxStudentsQuota || 2000);
         targetSchool.maxStudents = quotaTarget;
         targetSchool.updatedAt = nowIso;
       }
@@ -1333,7 +1451,7 @@ export class PlatformRegistryStore {
         'super_admin',
         actorName,
         'Konfirmasi Mode Pro Aktif',
-        `Mode Pro (${reqItem.planName}) untuk ${reqItem.schoolName} disetujui dan diaktifkan.`,
+        `Mode Pro (${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}) untuk ${reqItem.schoolName} disetujui dan diaktifkan.`,
         reqItem.schoolId
       );
     } else {
@@ -1429,19 +1547,19 @@ export class PlatformRegistryStore {
   ): { ok: true } | { ok: false; status: number; error: string } {
     const target = this.data.schools.find((s) => s.id === schoolId);
     if (!target) return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
-    if (target.isDefaultSchool) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'Sekolah bawaan utama tidak dapat dihapus permanen. Gunakan fitur Tangguhkan jika perlu menonaktifkan sementara.',
-      };
+    if (target.id === DEFAULT_SCHOOL_ID || target.isDefaultSchool) {
+      this.data.defaultSchoolDeleted = true;
     }
     this.data.schools = this.data.schools.filter((s) => s.id !== schoolId);
+    this.data.proRequests = this.data.proRequests.filter((r) => r.schoolId !== schoolId);
+    this.data.supportMessages = (this.data.supportMessages || []).filter(
+      (m) => m.schoolId !== schoolId
+    );
     this.addAudit(
       'super_admin',
       actorName,
       'Hapus Data Sekolah',
-      `${target.schoolName} (NPSN ${target.npsn}) dihapus dari daftar platform.`,
+      `${target.schoolName} (NPSN ${target.npsn}) dihapus permanen dari daftar platform.`,
       target.id
     );
     this.persist();
@@ -1525,6 +1643,57 @@ export class PlatformRegistryStore {
         typeof patch.proQuotaAnnual === 'number' && Number.isFinite(patch.proQuotaAnnual)
           ? Math.max(100, Math.min(50000, Math.round(patch.proQuotaAnnual)))
           : this.data.settings.proQuotaAnnual ?? DEFAULT_PRO_QUOTAS.pro_annual,
+      proQuotaTiers: (() => {
+        const baseTiers = Array.isArray(patch.proQuotaTiers)
+          ? sanitizeProQuotaTiers(patch.proQuotaTiers, this.data.settings)
+          : sanitizeProQuotaTiers(this.data.settings.proQuotaTiers, this.data.settings).map((t) => ({
+              ...t,
+            }));
+        if (!Array.isArray(patch.proQuotaTiers)) {
+          const applyLegacyPlan = (
+            planId: 'pro_monthly' | 'pro_semester' | 'pro_annual',
+            price?: number,
+            quota?: number
+          ) => {
+            const indices = baseTiers
+              .map((t, idx) => (t.planId === planId ? idx : -1))
+              .filter((idx) => idx >= 0);
+            if (indices.length === 0) return;
+            if (typeof price === 'number' && Number.isFinite(price) && price >= 1000) {
+              const clampedPrice = Math.min(100000000, Math.round(price));
+              baseTiers[indices[0]] = {
+                ...baseTiers[indices[0]],
+                priceIdr: clampedPrice,
+              };
+              for (let k = 1; k < indices.length; k++) {
+                const idx = indices[k];
+                if (baseTiers[idx].priceIdr < clampedPrice) {
+                  baseTiers[idx] = {
+                    ...baseTiers[idx],
+                    priceIdr: clampedPrice,
+                  };
+                }
+              }
+            }
+            if (typeof quota === 'number' && Number.isFinite(quota) && quota >= 100) {
+              const lastIdx = indices[indices.length - 1];
+              const clamped = Math.min(50000, Math.round(quota));
+              baseTiers[lastIdx] = {
+                ...baseTiers[lastIdx],
+                maxStudentsQuota: clamped,
+                label: `Besar ${clamped.toLocaleString('id-ID')} Siswa`,
+              };
+            }
+          };
+          applyLegacyPlan('pro_monthly', patch.proPriceMonthlyIdr, patch.proQuotaMonthly);
+          applyLegacyPlan('pro_semester', patch.proPriceSemesterIdr, patch.proQuotaSemester);
+          applyLegacyPlan('pro_annual', patch.proPriceAnnualIdr, patch.proQuotaAnnual);
+        }
+        return baseTiers;
+      })(),
+      proPromos: Array.isArray(patch.proPromos)
+        ? sanitizeProPromos(patch.proPromos)
+        : sanitizeProPromos(this.data.settings.proPromos),
       regularMaxStudents:
         typeof patch.regularMaxStudents === 'number' && Number.isFinite(patch.regularMaxStudents)
           ? Math.max(10, Math.min(5000, Math.round(patch.regularMaxStudents)))
@@ -1608,6 +1777,24 @@ export class PlatformRegistryStore {
         ? patch.platformBackgroundAnimation
         : this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
     };
+    // Keep legacy min-price / max-quota summary fields aligned when proQuotaTiers was updated directly
+    if (Array.isArray(patch.proQuotaTiers) && next.proQuotaTiers && next.proQuotaTiers.length > 0) {
+      const mTiers = next.proQuotaTiers.filter((t) => t.planId === 'pro_monthly');
+      const sTiers = next.proQuotaTiers.filter((t) => t.planId === 'pro_semester');
+      const aTiers = next.proQuotaTiers.filter((t) => t.planId === 'pro_annual');
+      if (mTiers.length > 0) {
+        next.proPriceMonthlyIdr = Math.min(...mTiers.map((t) => t.priceIdr));
+        next.proQuotaMonthly = Math.max(...mTiers.map((t) => t.maxStudentsQuota));
+      }
+      if (sTiers.length > 0) {
+        next.proPriceSemesterIdr = Math.min(...sTiers.map((t) => t.priceIdr));
+        next.proQuotaSemester = Math.max(...sTiers.map((t) => t.maxStudentsQuota));
+      }
+      if (aTiers.length > 0) {
+        next.proPriceAnnualIdr = Math.min(...aTiers.map((t) => t.priceIdr));
+        next.proQuotaAnnual = Math.max(...aTiers.map((t) => t.maxStudentsQuota));
+      }
+    }
     this.data.settings = next;
     this.addAudit(
       'super_admin',
@@ -1663,5 +1850,207 @@ export class PlatformRegistryStore {
     );
     this.persist();
     return { ok: true };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Realtime Support Chat (Admin Sekolah "Hubungi Developer" <-> Super Admin "Pengaduan Pelanggan")
+  // ---------------------------------------------------------------------------
+
+  public getSchoolSupportChat(
+    schoolId: string
+  ): { ok: true; payload: SchoolSupportChatPayload } | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const messages = (this.data.supportMessages || [])
+      .filter((m) => m.schoolId === schoolId)
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    const unreadCount = messages.filter(
+      (m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin
+    ).length;
+    return {
+      ok: true,
+      payload: {
+        schoolId: target.id,
+        schoolName: target.schoolName,
+        messages,
+        unreadCount,
+      },
+    };
+  }
+
+  public sendSchoolSupportMessage(
+    schoolId: string,
+    rawBody: string,
+    actorName: string
+  ):
+    | { ok: true; message: SupportChatMessage; payload: SchoolSupportChatPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const body = String(rawBody || '').trim();
+    if (body.length < 1 || body.length > 2000) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Isi pesan wajib diisi (maksimal 2.000 karakter).',
+      };
+    }
+
+    const msg: SupportChatMessage = {
+      id: `chat-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+      schoolId: target.id,
+      schoolName: target.schoolName,
+      npsn: target.npsn,
+      senderRole: 'school_admin',
+      senderName: (actorName || target.adminDisplayName || 'Admin Sekolah').trim().slice(0, 120),
+      body,
+      createdAt: new Date().toISOString(),
+      readBySuperAdmin: false,
+      readBySchoolAdmin: true,
+    };
+
+    const existing = this.data.supportMessages || [];
+    this.data.supportMessages = [...existing, msg].slice(-1500);
+    this.persist();
+
+    const chatRes = this.getSchoolSupportChat(schoolId);
+    if (!chatRes.ok) return chatRes;
+    return { ok: true, message: msg, payload: chatRes.payload };
+  }
+
+  public markSchoolSupportRead(
+    schoolId: string
+  ): { ok: true; changed: boolean } | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    let changed = false;
+    for (const msg of this.data.supportMessages || []) {
+      if (msg.schoolId === schoolId && msg.senderRole === 'super_admin' && !msg.readBySchoolAdmin) {
+        msg.readBySchoolAdmin = true;
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+    return { ok: true, changed };
+  }
+
+  public getSuperAdminSupportInbox(): SuperAdminSupportInboxPayload {
+    const allMessages = (this.data.supportMessages || []).slice().sort(
+      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+    );
+    const messagesBySchool: Record<string, SupportChatMessage[]> = {};
+    for (const msg of allMessages) {
+      if (!messagesBySchool[msg.schoolId]) messagesBySchool[msg.schoolId] = [];
+      messagesBySchool[msg.schoolId].push(msg);
+    }
+
+    const threads: SupportChatThreadSummary[] = this.data.schools.map((school) => {
+      const schoolMsgs = messagesBySchool[school.id] || [];
+      const lastMessage = schoolMsgs.length > 0 ? schoolMsgs[schoolMsgs.length - 1] : null;
+      const unreadForSuperAdmin = schoolMsgs.filter(
+        (m) => m.senderRole === 'school_admin' && !m.readBySuperAdmin
+      ).length;
+      const unreadForSchoolAdmin = schoolMsgs.filter(
+        (m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin
+      ).length;
+      return {
+        schoolId: school.id,
+        schoolName: school.schoolName,
+        schoolSlug: school.slug,
+        npsn: school.npsn,
+        city: school.city,
+        adminDisplayName: school.adminDisplayName,
+        status: school.status,
+        proStatus: school.proStatus || 'free',
+        lastMessage,
+        unreadForSuperAdmin,
+        unreadForSchoolAdmin,
+        totalMessages: schoolMsgs.length,
+      };
+    });
+
+    threads.sort((a, b) => {
+      if (b.unreadForSuperAdmin !== a.unreadForSuperAdmin) {
+        return b.unreadForSuperAdmin - a.unreadForSuperAdmin;
+      }
+      const tsA = a.lastMessage ? Date.parse(a.lastMessage.createdAt) : 0;
+      const tsB = b.lastMessage ? Date.parse(b.lastMessage.createdAt) : 0;
+      if (tsB !== tsA) return tsB - tsA;
+      return a.schoolName.localeCompare(b.schoolName, 'id');
+    });
+
+    const totalUnread = threads.reduce((sum, t) => sum + t.unreadForSuperAdmin, 0);
+    return { threads, messagesBySchool, totalUnread };
+  }
+
+  public sendSuperAdminSupportMessage(
+    schoolId: string,
+    rawBody: string,
+    actorName: string
+  ):
+    | { ok: true; message: SupportChatMessage; inbox: SuperAdminSupportInboxPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Sekolah tujuan tidak ditemukan.' };
+    }
+    const body = String(rawBody || '').trim();
+    if (body.length < 1 || body.length > 2000) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Isi balasan wajib diisi (maksimal 2.000 karakter).',
+      };
+    }
+
+    // Replying also marks incoming messages from that school as read by Super Admin
+    for (const m of this.data.supportMessages || []) {
+      if (m.schoolId === schoolId && m.senderRole === 'school_admin') {
+        m.readBySuperAdmin = true;
+      }
+    }
+
+    const msg: SupportChatMessage = {
+      id: `chat-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+      schoolId: target.id,
+      schoolName: target.schoolName,
+      npsn: target.npsn,
+      senderRole: 'super_admin',
+      senderName: (actorName || 'Developer / Super Admin').trim().slice(0, 120),
+      body,
+      createdAt: new Date().toISOString(),
+      readBySuperAdmin: true,
+      readBySchoolAdmin: false,
+    };
+
+    const existing = this.data.supportMessages || [];
+    this.data.supportMessages = [...existing, msg].slice(-1500);
+    this.persist();
+
+    return { ok: true, message: msg, inbox: this.getSuperAdminSupportInbox() };
+  }
+
+  public markSuperAdminSupportRead(
+    schoolId: string
+  ): { ok: true; changed: boolean } | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Sekolah tidak ditemukan.' };
+    }
+    let changed = false;
+    for (const msg of this.data.supportMessages || []) {
+      if (msg.schoolId === schoolId && msg.senderRole === 'school_admin' && !msg.readBySuperAdmin) {
+        msg.readBySuperAdmin = true;
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+    return { ok: true, changed };
   }
 }

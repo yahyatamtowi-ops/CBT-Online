@@ -3,6 +3,7 @@ import {
   CalendarClock,
   ClipboardList,
   Crown,
+  Headset,
   LayoutDashboard,
   LogOut,
   ShieldCheck,
@@ -14,6 +15,8 @@ import { ScrollToTopButton } from '../ScrollToTopButton';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { DraggableFloatingMenu } from '../DraggableFloatingMenu';
 import { StaffNotificationBar } from '../LiveProctorToastHub';
+import { SupportChatPanel } from '../support/SupportChatPanel';
+import { SupportMailBar } from '../support/SupportMailBar';
 import { AdminDashboard } from './AdminDashboard';
 import { AuditBackupPanel } from './AuditBackupPanel';
 import { GlobalSecuritySettings } from './GlobalSecuritySettings';
@@ -21,12 +24,13 @@ import { ProUpgradePanel } from './ProUpgradePanel';
 import { SessionScheduleManager } from './SessionScheduleManager';
 import { UserManagement } from './UserManagement';
 
-type AdminTab = 'dashboard' | 'users' | 'schedule' | 'security' | 'audit' | 'pro';
+type AdminTab = 'dashboard' | 'users' | 'schedule' | 'security' | 'audit' | 'pro' | 'support';
 
 export function AdminPortal() {
   const { db, session, logout, isProActive, regularLimits } = useCBT();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [auditSubMenu, setAuditSubMenu] = useState<'backup' | 'violations' | 'audit'>('backup');
+  const [supportUnreadCount, setSupportUnreadCount] = useState<number>(0);
 
   const openViolationsTab = () => {
     setAuditSubMenu('violations');
@@ -76,6 +80,13 @@ export function AdminPortal() {
       label: isProActive ? 'Mode Pro (Aktif)' : 'Mode Pro',
       shortLabel: 'Mode Pro',
       icon: Crown,
+    },
+    {
+      id: 'support',
+      label: 'Hubungi Developer',
+      shortLabel: 'Developer',
+      icon: Headset,
+      badgeCount: supportUnreadCount > 0 ? supportUnreadCount : undefined,
     },
   ];
 
@@ -208,6 +219,11 @@ export function AdminPortal() {
               onOpenViolations={openViolationsTab}
               onOpenMonitoring={() => setActiveTab('dashboard')}
             />
+            <SupportMailBar
+              role="school_admin"
+              onOpenChat={() => setActiveTab('support')}
+              onUnreadCountChange={setSupportUnreadCount}
+            />
 
             <FullscreenToggleButton variant="header" />
             <button
@@ -238,6 +254,12 @@ export function AdminPortal() {
             <AuditBackupPanel mode="school_admin" initialSubMenu={auditSubMenu} />
           )}
           {activeTab === 'pro' && <ProUpgradePanel />}
+          {activeTab === 'support' && (
+            <SupportChatPanel
+              role="school_admin"
+              onUnreadCountChange={setSupportUnreadCount}
+            />
+          )}
         </main>
       </div>
 

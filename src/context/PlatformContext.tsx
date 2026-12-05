@@ -17,8 +17,11 @@ import type {
   SchoolApprovalStatus,
   SchoolProOverviewPayload,
   SchoolRegistrationInput,
+  SchoolSupportChatPayload,
   SuperAdminAuthSession,
   SuperAdminOverviewPayload,
+  SuperAdminSupportInboxPayload,
+  SupportChatMessage,
 } from '../types/platform';
 import {
   DEFAULT_PUBLIC_SCHOOL,
@@ -35,6 +38,11 @@ import {
 } from '../utils/realtimeSync';
 import { onAuthStateChanged } from 'firebase/auth';
 import { firebaseAuth, googleSignOut } from '../lib/firebase';
+import {
+  emitFirestoreSyncSignal,
+  subscribeToGlobalSyncSignal,
+} from '../services/hybridSyncClient';
+import { getOrCreateDeviceSessionId } from '../utils/hybridSync';
 
 const PUBLIC_SCHOOLS_MIRROR_KEY = 'cerdasexam_platform_schools_mirror_v1';
 const PLATFORM_BROADCAST_CHANNEL = 'cerdasexam_platform_sync_v1';
@@ -54,6 +62,7 @@ interface PlatformContextValue {
   publicSchools: PublicSchoolInfo[];
   loadingPlatform: boolean;
   platformSyncTick: number;
+  supportChatSyncTick: number;
   superAdminSession: SuperAdminAuthSession | null;
   schoolAdminSession: SchoolAdminAuthSession | null;
   activeSchoolAdminSchool: PublicSchoolInfo | null;
@@ -143,6 +152,18 @@ interface PlatformContextValue {
     newPassword: string;
     newDisplayName?: string;
   }) => Promise<ApiResult>;
+  // Realtime Support Chat ("Hubungi Developer" <-> "Pengaduan Pelanggan")
+  fetchSchoolSupportChat: () => Promise<ApiResult<SchoolSupportChatPayload>>;
+  sendSchoolSupportMessage: (
+    body: string
+  ) => Promise<ApiResult<{ message: SupportChatMessage; chat: SchoolSupportChatPayload }>>;
+  markSchoolSupportRead: () => Promise<ApiResult>;
+  fetchSuperAdminSupportInbox: () => Promise<ApiResult<SuperAdminSupportInboxPayload>>;
+  sendSuperAdminSupportMessage: (
+    schoolId: string,
+    body: string
+  ) => Promise<ApiResult<{ message: SupportChatMessage; inbox: SuperAdminSupportInboxPayload }>>;
+  markSuperAdminSupportRead: (schoolId: string) => Promise<ApiResult>;
 }
 
 const PlatformContext = createContext<PlatformContextValue | null>(null);
@@ -161,20 +182,18 @@ async function parseJsonSafe(res: Response): Promise<{ isJson: boolean; data: Re
 }
 
 function readLocalSchoolsMirror(): PublicSchoolInfo[] {
-  if (typeof window === 'undefined') return [DEFAULT_PUBLIC_SCHOOL];
+  if (typeof window === 'undefined') return [];
   try {
     const raw = window.localStorage.getItem(PUBLIC_SCHOOLS_MIRROR_KEY);
-    if (!raw) return [DEFAULT_PUBLIC_SCHOOL];
+    if (raw === null) return [DEFAULT_PUBLIC_SCHOOL];
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [DEFAULT_PUBLIC_SCHOOL];
-    const valid = parsed.filter(
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
       (item): item is PublicSchoolInfo =>
         Boolean(item && typeof item === 'object' && typeof item.slug === 'string' && typeof item.id === 'string')
     );
-    const hasDefault = valid.some((s) => s.slug === DEFAULT_PUBLIC_SCHOOL.slug);
-    return hasDefault ? valid : [DEFAULT_PUBLIC_SCHOOL, ...valid];
   } catch {
-    return [DEFAULT_PUBLIC_SCHOOL];
+    return [];
   }
 }
 
@@ -182,7 +201,6 @@ function writeLocalSchoolsMirror(schools: PublicSchoolInfo[]): void {
   if (typeof window === 'undefined') return;
   try {
     const merged = new Map<string, PublicSchoolInfo>();
-    merged.set(DEFAULT_PUBLIC_SCHOOL.slug, DEFAULT_PUBLIC_SCHOOL);
     for (const s of schools) {
       if (s && s.slug) {
         merged.set(s.slug, s);
@@ -231,6 +249,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
   const [loadingPlatform, setLoadingPlatform] = useState<boolean>(true);
   const [platformSyncTick, setPlatformSyncTick] = useState<number>(0);
+  const [supportChatSyncTick, setSupportChatSyncTick] = useState<number>(0);
   // Bearer tokens live strictly in memory (never written to localStorage/sessionStorage)
   const [superAdminSession, setSuperAdminSession] = useState<SuperAdminAuthSession | null>(null);
   const [schoolAdminSession, setSchoolAdminSession] = useState<SchoolAdminAuthSession | null>(null);
@@ -238,11 +257,14 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     null
   );
 
-  const notifyLocalPlatformTabs = useCallback((reason: string) => {
+  const notifyLocalPlatformTabs = useCallback((reason: string, type: 'platform_updated' | 'support_chat_updated' = 'platform_updated') => {
+    // Emit lightweight Firestore `sync_signals/global` strictly after server mutation succeeded
+    void emitFirestoreSyncSignal(getOrCreateDeviceSessionId());
+
     if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
     try {
       const bc = new BroadcastChannel(PLATFORM_BROADCAST_CHANNEL);
-      bc.postMessage({ type: 'platform_updated', reason, ts: Date.now() });
+      bc.postMessage({ type, reason, ts: Date.now() });
       bc.close();
     } catch {
       // Ignore unsupported BroadcastChannel contexts
@@ -361,6 +383,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   // Real-time platform sync across Express SSE, Netlify Blobs delta polling, and same-browser tabs
   useEffect(() => {
     let lastRefreshAt = 0;
+    let lastChatTickAt = 0;
     const triggerLiveRefresh = () => {
       const now = Date.now();
       if (now - lastRefreshAt < 400) return;
@@ -368,13 +391,32 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       void refreshPublicPlatform();
       setPlatformSyncTick((prev) => prev + 1);
     };
+    const triggerChatRefresh = () => {
+      const now = Date.now();
+      if (now - lastChatTickAt < 250) return;
+      lastChatTickAt = now;
+      setSupportChatSyncTick((prev) => prev + 1);
+    };
 
     const unsubscribeLive = subscribeToLiveExamEvents({
       schoolId: PLATFORM_LIVE_CHANNEL_ID,
       onEvent: (evt) => {
+        if (evt.kind === 'support_chat_updated' || evt.platformChange === 'support_chat_updated') {
+          triggerChatRefresh();
+          return;
+        }
         if (evt.kind === 'platform_updated') {
           triggerLiveRefresh();
         }
+      },
+    });
+
+    // Listen to lightweight Firestore `sync_signals/global` for instant multi-device refresh
+    const unsubscribeGlobalSignal = subscribeToGlobalSyncSignal({
+      localDeviceId: getOrCreateDeviceSessionId(),
+      onRemoteUpdate: () => {
+        triggerLiveRefresh();
+        triggerChatRefresh();
       },
     });
 
@@ -383,8 +425,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
       try {
         bc = new BroadcastChannel(PLATFORM_BROADCAST_CHANNEL);
         bc.onmessage = (msg) => {
-          if (msg.data && typeof msg.data === 'object' && msg.data.type === 'platform_updated') {
-            triggerLiveRefresh();
+          if (msg.data && typeof msg.data === 'object') {
+            if (msg.data.type === 'support_chat_updated') {
+              triggerChatRefresh();
+            } else if (msg.data.type === 'platform_updated') {
+              triggerLiveRefresh();
+            }
           }
         };
       } catch {
@@ -406,6 +452,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       unsubscribeLive();
+      unsubscribeGlobalSignal();
       if (bc) {
         try {
           bc.close();
@@ -432,13 +479,13 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
       const fallbackFromMirror = (): PublicSchoolInfo | null => {
         const mirror = readLocalSchoolsMirror();
-        return matchSchoolInList(mirror, clean) || matchSchoolInList([DEFAULT_PUBLIC_SCHOOL], clean);
+        return matchSchoolInList(mirror, clean);
       };
 
       try {
         const res = await fetch(
           `/api/platform/schools/lookup/${encodeURIComponent(clean)}`,
-          { headers: { Accept: 'application/json' } }
+          { headers: { Accept: 'application/json' }, cache: 'no-store' }
         );
         const { isJson, data: json } = await parseJsonSafe(res);
         if (res.ok && isJson && json.ok && json.school) {
@@ -448,10 +495,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           }
           return { ok: true, data: found };
         }
-        // Netlify resilience: if backend returned non-JSON (static SPA fallback) or cold-start 404
-        // for a known approved/default school, resolve smoothly from local mirror/default school.
+        // Only fall back to local mirror when backend is unreachable or returned non-JSON/5xx
+        // (never resurrect a school that the server authoritatively returned 404 JSON for!)
         const cached = fallbackFromMirror();
-        if (cached && (!isJson || res.status === 404 || res.status >= 500)) {
+        if (cached && (!isJson || res.status >= 500)) {
           return { ok: true, data: cached };
         }
         return {
@@ -1162,6 +1209,165 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     [superAdminFetch]
   );
 
+  const fetchSchoolSupportChat = useCallback(async (): Promise<
+    ApiResult<SchoolSupportChatPayload>
+  > => {
+    if (!schoolAdminSession?.token) {
+      return { ok: false, error: 'Sesi Admin Sekolah tidak aktif.' };
+    }
+    try {
+      const res = await fetch('/api/platform/school-admin/support-chat', {
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${schoolAdminSession.token}`,
+        },
+        cache: 'no-store',
+      });
+      const { isJson, data: json } = await parseJsonSafe(res);
+      if (res.status === 401) {
+        setSchoolAdminSession(null);
+        setActiveSchoolAdminSchool(null);
+      }
+      if (!res.ok || !isJson || !json.ok || !json.data) {
+        return { ok: false, error: String(json.error || 'Gagal memuat pesan dukungan.') };
+      }
+      return { ok: true, data: json.data as SchoolSupportChatPayload };
+    } catch {
+      return { ok: false, error: 'Gagal menghubungi server pusat.' };
+    }
+  }, [schoolAdminSession?.token]);
+
+  const sendSchoolSupportMessage = useCallback(
+    async (
+      body: string
+    ): Promise<ApiResult<{ message: SupportChatMessage; chat: SchoolSupportChatPayload }>> => {
+      if (!schoolAdminSession?.token) {
+        return { ok: false, error: 'Sesi Admin Sekolah tidak aktif.' };
+      }
+      try {
+        const res = await fetch('/api/platform/school-admin/support-chat/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${schoolAdminSession.token}`,
+          },
+          body: JSON.stringify({ body }),
+          cache: 'no-store',
+        });
+        const { isJson, data: json } = await parseJsonSafe(res);
+        if (res.status === 401) {
+          setSchoolAdminSession(null);
+          setActiveSchoolAdminSchool(null);
+        }
+        if (!res.ok || !isJson || !json.ok || !json.message || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal mengirim pesan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return {
+          ok: true,
+          data: {
+            message: json.message as SupportChatMessage,
+            chat: json.data as SchoolSupportChatPayload,
+          },
+        };
+      } catch {
+        return { ok: false, error: 'Gagal mengirim pesan ke server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, schoolAdminSession?.token]
+  );
+
+  const markSchoolSupportRead = useCallback(async (): Promise<ApiResult> => {
+    if (!schoolAdminSession?.token) return { ok: false, error: 'Sesi Admin Sekolah tidak aktif.' };
+    try {
+      const res = await fetch('/api/platform/school-admin/support-chat/read', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${schoolAdminSession.token}`,
+        },
+        cache: 'no-store',
+      });
+      const { isJson, data: json } = await parseJsonSafe(res);
+      if (!res.ok || !isJson || !json.ok) {
+        return { ok: false, error: String(json.error || 'Gagal menandai pesan telah dibaca.') };
+      }
+      notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+      setSupportChatSyncTick((prev) => prev + 1);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Gagal menghubungi server pusat.' };
+    }
+  }, [notifyLocalPlatformTabs, schoolAdminSession?.token]);
+
+  const fetchSuperAdminSupportInbox = useCallback(async (): Promise<
+    ApiResult<SuperAdminSupportInboxPayload>
+  > => {
+    try {
+      const { ok, json } = await superAdminFetch('/api/platform/admin/support-chat');
+      if (!ok || !json.data) {
+        return { ok: false, error: String(json.error || 'Gagal memuat daftar pengaduan.') };
+      }
+      return { ok: true, data: json.data as SuperAdminSupportInboxPayload };
+    } catch {
+      return { ok: false, error: 'Gagal menghubungi server pusat.' };
+    }
+  }, [superAdminFetch]);
+
+  const sendSuperAdminSupportMessage = useCallback(
+    async (
+      schoolId: string,
+      body: string
+    ): Promise<ApiResult<{ message: SupportChatMessage; inbox: SuperAdminSupportInboxPayload }>> => {
+      try {
+        const { ok, json } = await superAdminFetch(
+          `/api/platform/admin/support-chat/${encodeURIComponent(schoolId)}/messages`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ body }),
+          }
+        );
+        if (!ok || !json.message || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal mengirim balasan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return {
+          ok: true,
+          data: {
+            message: json.message as SupportChatMessage,
+            inbox: json.data as SuperAdminSupportInboxPayload,
+          },
+        };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, superAdminFetch]
+  );
+
+  const markSuperAdminSupportRead = useCallback(
+    async (schoolId: string): Promise<ApiResult> => {
+      try {
+        const { ok, json } = await superAdminFetch(
+          `/api/platform/admin/support-chat/${encodeURIComponent(schoolId)}/read`,
+          { method: 'POST' }
+        );
+        if (!ok) {
+          return { ok: false, error: String(json.error || 'Gagal menandai pesan telah dibaca.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, superAdminFetch]
+  );
+
   return (
     <PlatformContext.Provider
       value={{
@@ -1171,6 +1377,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         publicSchools,
         loadingPlatform,
         platformSyncTick,
+        supportChatSyncTick,
         superAdminSession,
         schoolAdminSession,
         activeSchoolAdminSchool,
@@ -1196,6 +1403,12 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         downloadPlatformBackup,
         updatePlatformSettings,
         changeSuperAdminPassword,
+        fetchSchoolSupportChat,
+        sendSchoolSupportMessage,
+        markSchoolSupportRead,
+        fetchSuperAdminSupportInbox,
+        sendSuperAdminSupportMessage,
+        markSuperAdminSupportRead,
       }}
     >
       {children}

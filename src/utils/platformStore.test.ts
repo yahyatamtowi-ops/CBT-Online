@@ -145,11 +145,22 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     });
     assert.equal(suspendedLogin.ok, false);
 
-    // Non-default school can be deleted, default school cannot
+    // Both non-default school and default school (SMA Negeri 1 Kabun) can be deleted permanently
     const delNew = store.deleteSchool(reg.school.id, 'Super Admin Env');
     assert.equal(delNew.ok, true);
     const delDef = store.deleteSchool(DEFAULT_SCHOOL_ID, 'Super Admin Env');
-    assert.equal(delDef.ok, false);
+    assert.equal(delDef.ok, true);
+    assert.equal(store.listPublicSchools().length, 0);
+
+    // Rehydrating exported state into a fresh store instance MUST NOT resurrect SMA Negeri 1 Kabun
+    const exported = store.exportRegistryState();
+    const freshStore = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+    assert.equal(freshStore.hydrateRegistryState(exported), true);
+    assert.equal(freshStore.listPublicSchools().length, 0);
+    assert.equal(freshStore.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun'), null);
   });
 
   it('allows Super Admin to edit school NPSN while enforcing format and uniqueness', () => {
@@ -214,6 +225,7 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
       DEFAULT_SCHOOL_ID,
       {
         planId: 'pro_semester',
+        tierId: 'pro_semester_3500',
         paymentMethod: 'Transfer Bank',
         senderName: 'Bendahara SMAN 1 Kabun',
         transferNote: 'REF-001',
@@ -385,7 +397,7 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     assert.equal(approve.ok, true);
     if (!approve.ok || !approve.school?.proExpiresAt) return;
     assert.equal(approve.school.proStatus, 'active');
-    assert.equal(approve.school.maxStudents, 2000);
+    assert.equal(approve.school.maxStudents, 150);
 
     // Simulate time passing beyond proExpiresAt -> automatic reversion to Mode Reguler
     const afterExpiry = Date.parse(approve.school.proExpiresAt) + 60_000;
@@ -450,6 +462,7 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
       DEFAULT_SCHOOL_ID,
       {
         planId: 'pro_annual',
+        tierId: 'pro_annual_5000',
         paymentMethod: 'Transfer Rekening Bank',
         senderName: 'Bendahara Sekolah',
         proof: {
@@ -586,6 +599,181 @@ describe('PlatformRegistryStore multi-school auth & approval workflow', () => {
     const resetRes = store.updateSettings({ platformLogoUrl: '' }, 'Super Admin Pusat');
     assert.equal(resetRes.ok, true);
     assert.equal(store.getPublicStatus().settings.platformLogoUrl, '');
+  });
+
+  it('computes server-authoritative quota tier + Promo discounts on Pro upgrade requests and activates exact tier quota', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const settingsUpdate = store.updateSettings(
+      {
+        proQuotaTiers: [
+          {
+            id: 'tier-m-300',
+            planId: 'pro_monthly',
+            label: 'Bulanan 300 Siswa',
+            maxStudentsQuota: 300,
+            priceIdr: 180000,
+          },
+          {
+            id: 'tier-s-1000',
+            planId: 'pro_semester',
+            label: 'Semester 1.000 Siswa',
+            maxStudentsQuota: 1000,
+            priceIdr: 1000000,
+          },
+          {
+            id: 'tier-a-2500',
+            planId: 'pro_annual',
+            label: 'Tahunan 2.500 Siswa',
+            maxStudentsQuota: 2500,
+            priceIdr: 2000000,
+          },
+        ],
+        proPromos: [
+          {
+            id: 'promo-midyear',
+            code: 'DISKON25',
+            title: 'Diskon Tengah Tahun 25%',
+            discountType: 'percent',
+            discountValue: 25,
+            scope: 'selected',
+            targetTierIds: ['tier-s-1000'],
+            active: true,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+      'Super Admin Pusat'
+    );
+    assert.equal(settingsUpdate.ok, true);
+
+    const pngBase64 = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(64, 5),
+    ]).toString('base64');
+
+    const submit = store.submitProUpgradeRequest(
+      DEFAULT_SCHOOL_ID,
+      {
+        planId: 'pro_semester',
+        tierId: 'tier-s-1000',
+        promoCode: 'DISKON25',
+        paymentMethod: 'QRIS',
+        senderName: 'Bendahara Sekolah',
+        proof: {
+          fileName: 'promo.png',
+          mimeType: 'image/png',
+          dataUrl: `data:image/png;base64,${pngBase64}`,
+        },
+      },
+      'Admin SMAN 1 Kabun'
+    );
+    assert.equal(submit.ok, true);
+    if (!submit.ok) return;
+
+    assert.equal(submit.request.tierId, 'tier-s-1000');
+    assert.equal(submit.request.maxStudentsQuota, 1000);
+    assert.equal(submit.request.originalAmountIdr, 1000000);
+    assert.equal(submit.request.discountAmountIdr, 250000);
+    assert.equal(submit.request.amountIdr, 750000);
+    assert.equal(submit.request.appliedPromoCode, 'DISKON25');
+
+    const approved = store.reviewProUpgradeRequest(
+      submit.request.id,
+      { status: 'approved' },
+      'Super Admin Pusat'
+    );
+    assert.equal(approved.ok, true);
+    if (!approved.ok) return;
+    assert.equal(approved.school?.proStatus, 'active');
+    assert.equal(approved.school?.maxStudents, 1000);
+  });
+
+  it('supports realtime two-way Support Chat with unread counters, read receipts, tenant isolation, and cleanup on school deletion', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const regB = store.registerSchool({
+      schoolName: 'SMA Negeri 9 Nusantara',
+      npsn: '90901234',
+      level: 'SMA / MA',
+      city: 'Bandung',
+      province: 'Jawa Barat',
+      principalName: 'Ibu Dewi',
+      contactEmail: 'admin@sman9.sch.id',
+      contactPhone: '081299998888',
+      adminUsername: 'adminsman9',
+      adminPassword: 'Password123!',
+    });
+    assert.equal(regB.ok, true);
+    if (!regB.ok) return;
+    store.updateSchoolStatus(regB.school.id, 'approved', 'Super Admin');
+
+    // School A sends a message to Developer
+    const m1 = store.sendSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Halo Developer, mohon bantuan aktivasi paket Pro.',
+      'Admin Kabun'
+    );
+    assert.equal(m1.ok, true);
+
+    // Super Admin inbox shows 1 unread message for School A
+    const inbox1 = store.getSuperAdminSupportInbox();
+    assert.equal(inbox1.totalUnread, 1);
+    assert.equal(store.getSuperAdminOverview().stats.supportUnreadCount, 1);
+    assert.equal(
+      inbox1.threads.find((t) => t.schoolId === DEFAULT_SCHOOL_ID)?.unreadForSuperAdmin,
+      1
+    );
+
+    // Tenant isolation: School B MUST NOT see School A's messages
+    const chatB = store.getSchoolSupportChat(regB.school.id);
+    assert.equal(chatB.ok, true);
+    if (chatB.ok) {
+      assert.equal(chatB.payload.messages.length, 0);
+    }
+
+    // Super Admin reads and replies to School A
+    const readBySa = store.markSuperAdminSupportRead(DEFAULT_SCHOOL_ID);
+    assert.equal(readBySa.ok, true);
+    assert.equal(store.getSuperAdminSupportInbox().totalUnread, 0);
+
+    const reply = store.sendSuperAdminSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Halo! Paket Pro siap diproses, silakan unggah bukti transfer.',
+      'Developer Pusat'
+    );
+    assert.equal(reply.ok, true);
+
+    // School A sees unread count = 1 from Developer reply
+    const chatA1 = store.getSchoolSupportChat(DEFAULT_SCHOOL_ID);
+    assert.equal(chatA1.ok, true);
+    if (chatA1.ok) {
+      assert.equal(chatA1.payload.messages.length, 2);
+      assert.equal(chatA1.payload.unreadCount, 1);
+    }
+
+    // School A marks read -> unread count drops to 0
+    store.markSchoolSupportRead(DEFAULT_SCHOOL_ID);
+    const chatA2 = store.getSchoolSupportChat(DEFAULT_SCHOOL_ID);
+    assert.equal(chatA2.ok, true);
+    if (chatA2.ok) {
+      assert.equal(chatA2.payload.unreadCount, 0);
+    }
+
+    // Deleting default school cleans up its support messages too
+    const del = store.deleteSchool(DEFAULT_SCHOOL_ID, 'Super Admin');
+    assert.equal(del.ok, true);
+    const inboxAfterDel = store.getSuperAdminSupportInbox();
+    assert.equal(
+      inboxAfterDel.threads.some((t) => t.schoolId === DEFAULT_SCHOOL_ID),
+      false
+    );
   });
 });
 

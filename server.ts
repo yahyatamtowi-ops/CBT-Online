@@ -30,6 +30,21 @@ import {
   type LiveHubEventPayload,
   type LiveHubPersistedState,
 } from './src/utils/liveHubStore.ts';
+import {
+  deleteHybridRecords,
+  isPostgresConfigured,
+  readSchoolSnapshotFromPostgres,
+  selectHybridRecords,
+  upsertHybridRecords,
+  writeSchoolSnapshotToPostgres,
+} from './src/db/postgresPool.ts';
+import {
+  isValidHybridCollection,
+  sanitizeHybridRecordId,
+  sanitizeHybridSchoolId,
+  type HybridCollectionName,
+  type HybridMutationInput,
+} from './src/utils/hybridSync.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,6 +58,25 @@ async function startServer() {
   app.use(express.json({ limit: '15mb' }));
   app.use('/sw.js', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
+
+  // Seamless local parity for Netlify Function relative paths (`/.netlify/functions/...`)
+  // so frontend code calling `/.netlify/functions/...` works identically on Netlify AND localhost:3000.
+  app.use((req, _res, next) => {
+    if (req.url.startsWith('/.netlify/functions/platform-api')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/platform-api/, '/api/platform');
+    } else if (req.url.startsWith('/.netlify/functions/school-cbt')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/school-cbt/, '/api/school-cbt');
+    } else if (req.url.startsWith('/.netlify/functions/live-events')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/live-events/, '/api/live-events');
+    } else if (req.url.startsWith('/.netlify/functions/spreadsheet-sync')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/spreadsheet-sync/, '/api/spreadsheet-sync');
+    } else if (req.url.startsWith('/.netlify/functions/auto-sync-status')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/auto-sync-status/, '/api/auto-sync-status');
+    } else if (req.url.startsWith('/.netlify/functions/grade-essay')) {
+      req.url = req.url.replace(/^\/\.netlify\/functions\/grade-essay/, '/api/grade-essay');
+    }
     next();
   });
 
@@ -89,7 +123,7 @@ async function startServer() {
       senderId: 'server-platform',
       sentAt: new Date().toISOString(),
       schoolId: PLATFORM_LIVE_CHANNEL_ID,
-      kind: 'platform_updated',
+      kind: platformChange === 'support_chat_updated' ? 'support_chat_updated' : 'platform_updated',
       platformChange,
     };
     const applied = applyLiveEventToHubState(hub.state, event);
@@ -349,6 +383,50 @@ async function startServer() {
     res.status(201).json({ ok: true, request: result.request, school: result.school });
   });
 
+  // Protected School Admin realtime support chat ("Hubungi Developer")
+  app.get('/api/platform/school-admin/support-chat', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const result = platformStore.getSchoolSupportChat(session.schoolId);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, data: result.payload });
+  });
+
+  app.post('/api/platform/school-admin/support-chat/messages', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const bodyText = typeof req.body?.body === 'string' ? req.body.body : '';
+    const result = platformStore.sendSchoolSupportMessage(
+      session.schoolId,
+      bodyText,
+      session.displayName
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('support_chat_updated');
+    res.status(201).json({ ok: true, message: result.message, data: result.payload });
+  });
+
+  app.post('/api/platform/school-admin/support-chat/read', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const result = platformStore.markSchoolSupportRead(session.schoolId);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    if (result.changed) emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true });
+  });
+
   // Protected Super Admin Pusat (Master Admin) endpoints
   app.get('/api/platform/admin/overview', (req, res) => {
     const session = requireSuperAdmin(req, res);
@@ -524,6 +602,45 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Protected Super Admin realtime support chat ("Pengaduan Pelanggan")
+  app.get('/api/platform/admin/support-chat', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, data: platformStore.getSuperAdminSupportInbox() });
+  });
+
+  app.post('/api/platform/admin/support-chat/:schoolId/messages', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const bodyText = typeof req.body?.body === 'string' ? req.body.body : '';
+    const result = platformStore.sendSuperAdminSupportMessage(
+      req.params.schoolId,
+      bodyText,
+      session.displayName
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('support_chat_updated');
+    res.status(201).json({ ok: true, message: result.message, data: result.inbox });
+  });
+
+  app.post('/api/platform/admin/support-chat/:schoolId/read', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.markSuperAdminSupportRead(req.params.schoolId);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    if (result.changed) emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true });
+  });
+
   app.get('/api/live-events', (req, res) => {
     const schoolId = normalizeLiveSchoolId(req.query.schoolId);
     const hub = getSchoolLiveHub(schoolId);
@@ -638,15 +755,214 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
+  // Hybrid Cloud SQL PostgreSQL Real-Time Sync Endpoint
+  // Handles SELECT (full + ?since=<timestamp> delta), INSERT/UPSERT, UPDATE, DELETE
+  // Mounted on both `/.netlify/functions/hybrid-sync` and `/api/hybrid-sync`.
+  // ---------------------------------------------------------------------------
+  const normalizeExpressUpserts = (body: Record<string, unknown>): HybridMutationInput[] => {
+    const rawList = Array.isArray(body.upserts)
+      ? body.upserts
+      : Array.isArray(body.records)
+        ? body.records
+        : body.collection && body.recordId
+          ? [body]
+          : [];
+    const out: HybridMutationInput[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (!isValidHybridCollection(obj.collection)) continue;
+      const recordId = sanitizeHybridRecordId(obj.recordId);
+      if (!recordId) continue;
+      const payload =
+        obj.payload && typeof obj.payload === 'object' && !Array.isArray(obj.payload)
+          ? (obj.payload as Record<string, unknown>)
+          : {};
+      out.push({ collection: obj.collection, recordId, payload });
+    }
+    return out;
+  };
+
+  const normalizeExpressDeletes = (
+    body: Record<string, unknown> | null,
+    query: express.Request['query'],
+    allowSingleRecordBody: boolean
+  ): Array<{ collection: HybridCollectionName; recordId: string }> => {
+    const out: Array<{ collection: HybridCollectionName; recordId: string }> = [];
+    const rawList =
+      body && Array.isArray(body.deletes)
+        ? body.deletes
+        : body && Array.isArray(body.targets)
+          ? body.targets
+          : allowSingleRecordBody && body && body.collection && body.recordId
+            ? [body]
+            : [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      if (!isValidHybridCollection(obj.collection)) continue;
+      const recordId = sanitizeHybridRecordId(obj.recordId);
+      if (!recordId) continue;
+      out.push({ collection: obj.collection, recordId });
+    }
+    if (allowSingleRecordBody && out.length === 0) {
+      const qCol = typeof query.collection === 'string' ? query.collection : '';
+      const qId = typeof query.recordId === 'string' ? query.recordId : '';
+      if (isValidHybridCollection(qCol)) {
+        const recordId = sanitizeHybridRecordId(qId);
+        if (recordId) out.push({ collection: qCol, recordId });
+      }
+    }
+    return out;
+  };
+
+  const handleHybridSyncGet: express.RequestHandler = async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const schoolId = sanitizeHybridSchoolId(req.query.schoolId || DEFAULT_SCHOOL_ID);
+      if (!schoolId) {
+        res.status(400).json({ ok: false, error: 'Parameter schoolId tidak valid.' });
+        return;
+      }
+      const sinceParam = typeof req.query.since === 'string' ? req.query.since : null;
+      const rawCollection = typeof req.query.collection === 'string' ? req.query.collection : null;
+      const collectionFilter = isValidHybridCollection(rawCollection) ? rawCollection : null;
+
+      const result = await selectHybridRecords(schoolId, sinceParam, collectionFilter);
+      res.json({
+        ok: true,
+        storage: result.storage,
+        mode: result.mode,
+        schoolId,
+        serverTime: result.serverTime,
+        records: result.records,
+        deletedRecords: result.deletedRecords,
+      });
+    } catch (err) {
+      console.error('[hybrid-sync GET] Error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Gagal memuat data sinkronisasi database.' });
+    }
+  };
+
+  const handleHybridSyncWrite: express.RequestHandler = async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      if (!body) {
+        res.status(400).json({ ok: false, error: 'Body JSON tidak valid.' });
+        return;
+      }
+      const schoolId = sanitizeHybridSchoolId(
+        body.schoolId ?? req.query.schoolId ?? DEFAULT_SCHOOL_ID
+      );
+      if (!schoolId) {
+        res.status(400).json({ ok: false, error: 'Parameter schoolId tidak valid.' });
+        return;
+      }
+      const upserts = normalizeExpressUpserts(body);
+      const deletes = normalizeExpressDeletes(body, req.query, false);
+      if (upserts.length === 0 && deletes.length === 0) {
+        res.status(400).json({ ok: false, error: 'Tidak ada data valid untuk disimpan.' });
+        return;
+      }
+
+      let serverTime = new Date().toISOString();
+      let storage: 'postgres' | 'local_fallback' = 'local_fallback';
+      let upsertedCount = 0;
+      let deletedCount = 0;
+
+      if (upserts.length > 0) {
+        const upRes = await upsertHybridRecords(schoolId, upserts);
+        serverTime = upRes.serverTime;
+        storage = upRes.storage;
+        upsertedCount = upRes.upsertedCount;
+      }
+      if (deletes.length > 0) {
+        const delRes = await deleteHybridRecords(schoolId, deletes);
+        serverTime = delRes.serverTime;
+        storage = delRes.storage;
+        deletedCount = delRes.deletedCount;
+      }
+
+      res.json({
+        ok: true,
+        storage,
+        schoolId,
+        serverTime,
+        upsertedCount,
+        deletedCount,
+      });
+    } catch (err) {
+      console.error('[hybrid-sync WRITE] Error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan data ke database.' });
+    }
+  };
+
+  const handleHybridSyncDelete: express.RequestHandler = async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    try {
+      const body =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const schoolId = sanitizeHybridSchoolId(
+        body?.schoolId ?? req.query.schoolId ?? DEFAULT_SCHOOL_ID
+      );
+      if (!schoolId) {
+        res.status(400).json({ ok: false, error: 'Parameter schoolId tidak valid.' });
+        return;
+      }
+      const targets = normalizeExpressDeletes(body, req.query, true);
+      if (targets.length === 0) {
+        res.status(400).json({ ok: false, error: 'Target penghapusan tidak valid.' });
+        return;
+      }
+      const delRes = await deleteHybridRecords(schoolId, targets);
+      res.json({
+        ok: true,
+        storage: delRes.storage,
+        schoolId,
+        serverTime: delRes.serverTime,
+        deletedCount: delRes.deletedCount,
+      });
+    } catch (err) {
+      console.error('[hybrid-sync DELETE] Error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Gagal menghapus data dari database.' });
+    }
+  };
+
+  for (const hybridPath of ['/.netlify/functions/hybrid-sync', '/api/hybrid-sync']) {
+    app.get(hybridPath, handleHybridSyncGet);
+    app.post(hybridPath, handleHybridSyncWrite);
+    app.put(hybridPath, handleHybridSyncWrite);
+    app.patch(hybridPath, handleHybridSyncWrite);
+    app.delete(hybridPath, handleHybridSyncDelete);
+  }
+
+  // ---------------------------------------------------------------------------
   // Tenant-Isolated School CBT Content & Progress Persistence (/api/school-cbt/:schoolId)
   // Guarantees teacher-authored packages & questions sync reliably across student devices.
   // ---------------------------------------------------------------------------
-  app.get('/api/school-cbt/:schoolId', (req, res) => {
+  app.get('/api/school-cbt/:schoolId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const safeId = sanitizeSchoolCbtId(req.params.schoolId || '');
     if (!safeId) {
       res.status(400).json({ ok: false, error: 'ID sekolah tidak valid.' });
       return;
+    }
+    if (isPostgresConfigured()) {
+      try {
+        const pgSnap = await readSchoolSnapshotFromPostgres(safeId);
+        if (pgSnap) {
+          res.json({ ok: true, found: true, snapshot: pgSnap });
+          return;
+        }
+      } catch (err) {
+        console.error('[school-cbt GET] Cloud SQL error:', err instanceof Error ? err.message : err);
+      }
     }
     const snapshot = readSchoolCBTSnapshot(safeId);
     if (!snapshot) {
@@ -656,7 +972,7 @@ async function startServer() {
     res.json({ ok: true, found: true, snapshot });
   });
 
-  app.put('/api/school-cbt/:schoolId', (req, res) => {
+  app.put('/api/school-cbt/:schoolId', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const safeId = sanitizeSchoolCbtId(req.params.schoolId || '');
     if (!safeId) {
@@ -674,10 +990,26 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Payload data CBT sekolah tidak valid.' });
       return;
     }
-    const saved = writeSchoolCBTSnapshot(safeId, payloadData, {
+
+    let saved = writeSchoolCBTSnapshot(safeId, payloadData, {
       forceOverwrite: Boolean(body.forceOverwrite),
       clientUpdatedAt: typeof body.clientUpdatedAt === 'number' ? body.clientUpdatedAt : undefined,
     });
+    if (isPostgresConfigured()) {
+      try {
+        const pgSaved = await writeSchoolSnapshotToPostgres(safeId, payloadData);
+        if (pgSaved) {
+          saved = {
+            schoolId: pgSaved.schoolId,
+            updatedAt: pgSaved.updatedAt,
+            version: pgSaved.version,
+            data: payloadData,
+          };
+        }
+      } catch (err) {
+        console.error('[school-cbt PUT] Cloud SQL error:', err instanceof Error ? err.message : err);
+      }
+    }
     if (!saved) {
       res.status(500).json({ ok: false, error: 'Gagal menyimpan snapshot CBT sekolah.' });
       return;

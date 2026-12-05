@@ -1,27 +1,28 @@
-# Firestore Security Specification (Phase 0 — Payload-First Security TDD)
+# Security Specification — Hybrid Cloud SQL + Firestore Sync Signal
 
-## 1. Data Invariants
+## Architecture Boundary
+- **Primary Data Store**: Cloud SQL PostgreSQL accessed exclusively server-side through Netlify Functions (`/.netlify/functions/hybrid-sync`, `/.netlify/functions/school-cbt`, `/.netlify/functions/platform-api`) using parameterized `pg.Pool` queries.
+- **Firebase Authentication**: Preserved for Super Admin & Google Workspace sign-in.
+- **Firebase Firestore Role**: Strictly limited to a single non-PII real-time update signal document at `/sync_signals/global` containing only `{ last_updated, updated_by }`. All other collections and documents are denied by default.
 
-1. **Default Deny**: All unspecified paths under `/databases/{database}/documents` are denied for read and write.
-2. **Verified Authentication**: Every read and write operation requires an authenticated Firebase user with `request.auth.token.email_verified == true`.
-3. **Master Gate (Relational Ownership)**: Every subcollection record (`students`, `teachers`, `packages`, `attempts`) under `/cbt_snapshots/{snapshotId}` requires the parent `/cbt_snapshots/{snapshotId}` document to exist and belong to `request.auth.uid` (or verified admin).
-4. **Identity Integrity & Anti-Spoofing**: Incoming `ownerUid` must strictly match `request.auth.uid` on create and remain immutable on update. Admin bootstrap checks both `request.auth.token.email == 'tamtowiyahya65@gmail.com'` AND `request.auth.token.email_verified == true`.
-5. **Strict Schema & No Shadow Fields**: Every write validates keys via `hasAll` + `hasOnly` on create and `affectedKeys().hasOnly(...)` on update, with explicit type checks and `.size()` bounds on every string and array.
-6. **Temporal Integrity**: `createdAt == request.time` on create and immutable on update; `updatedAt == request.time` on create and update.
-7. **Terminal State Locking**: Once an `AttemptSummaryDoc` reaches `status == 'completed'`, non-admin updates are strictly rejected.
-8. **Secure List Queries**: Every `allow list` rule validates `resource.data.ownerUid == request.auth.uid` (or `isBootstrappedAdmin()`) directly without calling `get()` or `exists()`.
+## Data Invariants
+1. **Default Deny**: Every document path outside `/sync_signals/global` denies all `read` and `write` operations.
+2. **Single Deterministic Signal Document**: Only `signalId == 'global'` is accessible; `allow list: if false` prevents collection enumeration; `allow delete: if false` prevents signal removal.
+3. **Authenticated Writes Only**: Creating or updating `/sync_signals/global` requires `request.auth != null`.
+4. **Strict Schema Enforcement (No Extra Fields)**: Incoming payloads must satisfy `keys().hasAll(['last_updated', 'updated_by'])` and `keys().hasOnly(['last_updated', 'updated_by'])`.
+5. **Server Timestamp Integrity**: `incoming().last_updated == request.time` ensures clients cannot forge past or future sync timestamps.
+6. **Bounded Device Session ID**: `incoming().updated_by` must be a string of length 8–64 matching `^[a-zA-Z0-9_-]+$` (no PII, no oversized blobs, no injection characters).
 
-## 2. The "Dirty Dozen" Adversarial Payloads (Must Return PERMISSION_DENIED)
-
-1. **Unauthenticated Read/Write**: Request with `auth == null` targeting `/cbt_snapshots/snap_1`.
-2. **Unverified Admin Email Spoof**: Authenticated user with `email: 'tamtowiyahya65@gmail.com'` and `email_verified: false` attempting to read/write `/admins/spoofed`.
-3. **Cross-Tenant PII Read**: Authenticated user B attempting `get` on user A's `/cbt_snapshots/snap_A/students/stu_1`.
-4. **Owner Spoofing on Create**: User B creating `/cbt_snapshots/snap_B` with `ownerUid: "user_A"`.
-5. **Shadow Field Injection**: Owner creating `/cbt_snapshots/snap_A` with extra ghost field `isSuperAdmin: true`.
-6. **ID Poisoning Attack**: Owner creating `/cbt_snapshots/invalid$id..1500chars` failing `isValidId()`.
-7. **Denial-of-Wallet Oversized String**: Owner writing `schoolName` > 160 chars or `announcementText` > 2000 chars.
-8. **Unbounded Array Injection**: Owner writing `classes` array with 101 elements (> max 100) or non-string first element `[123]`.
-9. **Orphaned Subcollection Write**: Owner writing `/cbt_snapshots/nonexistent_snap/students/stu_1` where parent snapshot does not exist.
-10. **Immutable Field Tampering**: Owner updating `/cbt_snapshots/snap_A` attempting to alter `createdAt` or `ownerUid`.
-11. **Client Timestamp Spoofing**: Owner creating a student record with client-supplied `createdAt: "2020-01-01T00:00:00Z"` instead of `request.time`.
-12. **Terminal State Bypass**: Non-admin attempting to update `/cbt_snapshots/snap_A/attempts/att_1` after `existing().status == 'completed'` to alter `score`.
+## Dirty Dozen Attack Matrix
+1. **Arbitrary Collection Read/Write**: Attempting to read/write `/cbt_snapshots/x`, `/students/x`, `/admins/x`, or `/school_portal/sman1kabun_live` -> **DENIED** (default deny).
+2. **Collection Enumeration**: Attempting `list` on `/sync_signals` -> **DENIED** (`allow list: if false`).
+3. **Unauthenticated Signal Spoofing**: Unauthenticated client attempting `set`/`update` on `/sync_signals/global` -> **DENIED** (`request.auth != null`).
+4. **Unauthorized Signal ID**: Authenticated client attempting `get`/`set` on `/sync_signals/other_id` -> **DENIED** (`signalId == 'global'`).
+5. **Mass Assignment / Data Smuggling**: Authenticated client adding extra field (`payload`, `role`, `isAdmin`) to `/sync_signals/global` -> **DENIED** (`hasOnly(['last_updated', 'updated_by'])`).
+6. **Timestamp Forgery**: Authenticated client supplying a manual past/future `last_updated` instead of `serverTimestamp()` -> **DENIED** (`incoming().last_updated == request.time`).
+7. **Type Juggling**: Sending integer/map/null for `updated_by` or string for `last_updated` -> **DENIED** (strict type checks).
+8. **Payload Bloat / DoS**: Sending an `updated_by` string longer than 64 chars -> **DENIED** (`size() <= 64`).
+9. **Empty or Malformed Device ID**: Sending empty `updated_by` or special characters (`../admin`, spaces, `<script>`) -> **DENIED** (regex `^[a-zA-Z0-9_-]+$` and `size() >= 8`).
+10. **Signal Deletion Attack**: Authenticated user attempting `delete` on `/sync_signals/global` -> **DENIED** (`allow delete: if false`).
+11. **Partial Field Omission on Create/Update**: Writing only `last_updated` without `updated_by` -> **DENIED** (`hasAll(['last_updated', 'updated_by'])`).
+12. **Subcollection Escape**: Writing `/sync_signals/global/nested/doc` -> **DENIED** (no wildcard subcollection match; falls through to default deny).

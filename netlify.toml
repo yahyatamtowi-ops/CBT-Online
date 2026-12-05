@@ -19,6 +19,12 @@
   force = true
 
 [[redirects]]
+  from = "/api/hybrid-sync"
+  to = "/.netlify/functions/hybrid-sync"
+  status = 200
+  force = true
+
+[[redirects]]
   from = "/api/live-events"
   to = "/.netlify/functions/live-events"
   status = 200

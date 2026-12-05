@@ -23,11 +23,11 @@ import {
   initGoogleWorkspaceAuth,
 } from '../../lib/firebase';
 import {
-  loadStudentsFromFirestoreSnapshot,
-  saveCbtSnapshotToFirestore,
-  subscribeToUserSnapshot,
+  buildCloudSnapshotSummaryFromDb,
   type CloudSnapshotSummary,
 } from '../../services/firestoreSyncService';
+import { mutateHybridRecords } from '../../services/hybridSyncClient';
+import { extractHybridRowsFromCBTDatabase } from '../../utils/hybridSync';
 import {
   CBT_SHEET_TABS,
   createCbtSpreadsheet,
@@ -53,7 +53,14 @@ type PendingWorkspaceMutation =
     };
 
 export function CloudWorkspaceSyncCard() {
-  const { db, firestoreAutoSync, serverAutoSyncStatus, importStudentsBatch, addClassRoom } = useCBT();
+  const {
+    db,
+    tenantSchoolId,
+    firestoreAutoSync,
+    serverAutoSyncStatus,
+    importStudentsBatch,
+    refreshSchoolDataFromServer,
+  } = useCBT();
   const envDefaults = resolveAutoSyncDefaults();
 
   const [googleUser, setGoogleUser] = useState<User | null>(null);
@@ -124,32 +131,13 @@ export function CloudWorkspaceSyncCard() {
     sheetMeta?.spreadsheetId,
   ]);
 
-  // Attach Firestore onSnapshot listener only when user is authenticated
+  // Reflect latest Cloud SQL + Hybrid Sync summary in UI
   useEffect(() => {
-    if (!googleUser) {
-      setCloudSummary(null);
-      return;
-    }
-    const unsub = subscribeToUserSnapshot(
-      googleUser,
-      (summary) => {
-        setCloudSummary(summary);
-        if (summary?.linkedSpreadsheetId && !selectedSpreadsheetId) {
-          setSelectedSpreadsheetId(summary.linkedSpreadsheetId);
-        }
-      },
-      (err) => {
-        const msg = err instanceof Error ? err.message : 'Gagal membaca status Firestore.';
-        if (msg.includes('Quota exceeded')) {
-          setNotice({
-            type: 'err',
-            text: 'Kuota harian Firestore tercapai. Kuota akan direset keesokan hari.',
-          });
-        }
-      }
+    setCloudSummary(
+      firestoreAutoSync.portalSummary ||
+        buildCloudSnapshotSummaryFromDb(tenantSchoolId, db)
     );
-    return unsub;
-  }, [googleUser]);
+  }, [db, firestoreAutoSync.portalSummary, tenantSchoolId]);
 
   const handleGoogleLogin = async () => {
     setNotice(null);
@@ -198,76 +186,46 @@ export function CloudWorkspaceSyncCard() {
     return token;
   };
 
-  // --- Firebase Firestore Actions ---
-  const handleSaveToFirestore = async () => {
-    if (!googleUser) {
-      setNotice({
-        type: 'err',
-        text: 'Masuk dengan akun Google terlebih dahulu untuk menyimpan ke Firebase Firestore.',
-      });
-      return;
-    }
+  // --- Hybrid Cloud SQL PostgreSQL + Firestore Signal Actions ---
+  const handleSaveToCloudSql = async () => {
     setNotice(null);
     setBusyAction('fs_save');
     try {
-      const result = await saveCbtSnapshotToFirestore(
-        googleUser,
-        db,
-        sheetMeta
-          ? { id: sheetMeta.spreadsheetId, name: sheetMeta.title }
-          : undefined,
-        { syncSubcollections: true, allowQuotaRetry: true }
-      );
+      const rows = extractHybridRowsFromCBTDatabase(tenantSchoolId, db);
+      const res = await mutateHybridRecords({
+        schoolId: tenantSchoolId,
+        upserts: rows,
+        emitSignal: true,
+      });
+      if (!res || !res.ok) {
+        throw new Error('Gagal menyimpan data ke endpoint sinkronisasi Cloud SQL.');
+      }
+      setCloudSummary(buildCloudSnapshotSummaryFromDb(tenantSchoolId, db, res.serverTime));
       setNotice({
         type: 'ok',
-        text: `Data CBT berhasil disimpan ke Firebase Firestore (${result.syncedStudents} siswa diperbarui, ${result.syncedTeachers} guru, ${result.syncedPackages} paket ujian · ${result.batchCount} batch) & dipublikasikan ke mode berbagi lintas perangkat.`,
+        text: `Data CBT berhasil disimpan ke Cloud SQL (${res.upsertedCount || rows.length} entitas tersimpan) dan sinyal pembaruan real-time telah dikirim ke seluruh perangkat.`,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan ke Firestore.';
-      const isQuota =
-        msg.toLowerCase().includes('resource-exhausted') ||
-        msg.toLowerCase().includes('quota');
-      setNotice({
-        type: 'err',
-        text: isQuota
-          ? 'Batas kuota tulis harian gratis Firebase Firestore hari ini telah tercapai (otomatis reset keesokan hari). Penyimpanan lokal, sinkronisasi real-time, dan Google Sheets tetap berjalan normal.'
-          : `Gagal menyimpan ke Firestore: ${msg}`,
-      });
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan data ke Cloud SQL.';
+      setNotice({ type: 'err', text: msg });
     } finally {
       setBusyAction(null);
     }
   };
 
-  const handleLoadFromFirestore = async () => {
-    if (!googleUser) {
-      setNotice({
-        type: 'err',
-        text: 'Masuk dengan akun Google terlebih dahulu untuk memuat data dari Firestore.',
-      });
-      return;
-    }
+  const handleLoadFromCloudSql = async () => {
     setNotice(null);
     setBusyAction('fs_load');
     try {
-      const res = await loadStudentsFromFirestoreSnapshot(googleUser);
-      if (!res.snapshotFound) {
-        setNotice({
-          type: 'err',
-          text: 'Belum ada cadangan data CBT yang tersimpan di Firebase Firestore untuk akun ini.',
-        });
-        return;
-      }
-      res.classes.forEach((cls) => addClassRoom(cls));
-      const importSummary =
-        res.students.length > 0
-          ? importStudentsBatch(res.students)
-          : { added: 0, updated: 0 };
+      const updated = await refreshSchoolDataFromServer();
       setNotice({
         type: 'ok',
-        text: `Sinkronisasi dari Firebase Firestore selesai: ${importSummary.added} siswa ditambahkan, ${importSummary.updated} diperbarui, ${res.classes.length} kelas terverifikasi.`,
+        text: updated
+          ? 'Sinkronisasi data terbaru dari Cloud SQL selesai dan langsung diterapkan.'
+          : 'Data lokal sudah sesuai dengan versi terbaru di Cloud SQL.',
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Firestore.';
+      const msg = err instanceof Error ? err.message : 'Gagal memuat data dari Cloud SQL.';
       setNotice({ type: 'err', text: msg });
     } finally {
       setBusyAction(null);
@@ -502,37 +460,17 @@ export function CloudWorkspaceSyncCard() {
 
       {/* Two-column Integration Grid: Firebase Cloud & Google Sheets Direct */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        {/* Column 1: Firebase Firestore Cloud Backup */}
+        {/* Column 1: Hybrid Cloud SQL PostgreSQL + Realtime Sync Signal */}
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/35 p-4 space-y-3">
             <div className="flex items-start gap-2.5">
               <Database className="h-4 w-4 text-indigo-600 dark:text-indigo-400 mt-0.5 shrink-0" />
               <div className="min-w-0">
                 <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                  Firebase Firestore Cloud (Maks. 999 Siswa)
+                  Sinkronisasi Hybrid Cloud SQL &amp; Sinyal Realtime
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-                  Sinkron otomatis lintas perangkat tanpa sign-in ulang. Masuk Google untuk cadangkan dari perangkat ini.
+                  Data utama tersimpan di Cloud SQL PostgreSQL melalui Netlify Functions, sedangkan pembaruan antar perangkat dipicu otomatis secara real-time.
                 </p>
-                {firestoreAutoSync.connected && (
-                  <p
-                    className={`text-[11px] font-semibold mt-1 ${
-                      firestoreAutoSync.status === 'quota_exceeded'
-                        ? 'text-amber-700 dark:text-amber-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
-                    }`}
-                  >
-                    {firestoreAutoSync.status === 'quota_exceeded'
-                      ? 'Kuota tulis harian Firestore tercapai (dijeda otomatis hingga besok · Sheets & lokal tetap aktif)'
-                      : firestoreAutoSync.mode === 'admin'
-                        ? 'Auto-Sync Hemat Kuota Aktif'
-                        : 'Terhubung Otomatis ke Cloud Sekolah'}
-                    {firestoreAutoSync.status === 'syncing'
-                      ? ' · Menyinkronkan...'
-                      : firestoreAutoSync.status !== 'quota_exceeded' && firestoreAutoSync.lastSyncedAt
-                        ? ` · ${firestoreAutoSync.lastSyncedAt}`
-                        : ''}
-                  </p>
-                )}
               </div>
             </div>
 
@@ -542,7 +480,7 @@ export function CloudWorkspaceSyncCard() {
               className="rounded-lg border border-indigo-200/80 dark:border-indigo-900/60 bg-white dark:bg-slate-900 px-3 py-2 text-[11px] space-y-0.5"
             >
               <div className="font-semibold text-slate-800 dark:text-slate-200">
-                Snapshot Cloud: {(cloudSummary || firestoreAutoSync.portalSummary)!.schoolName}
+                Data Sekolah: {(cloudSummary || firestoreAutoSync.portalSummary)!.schoolName}
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
                 {(cloudSummary || firestoreAutoSync.portalSummary)!.studentCount} siswa · {(cloudSummary || firestoreAutoSync.portalSummary)!.teacherCount} guru ·{' '}
@@ -550,39 +488,37 @@ export function CloudWorkspaceSyncCard() {
               </div>
               {(cloudSummary || firestoreAutoSync.portalSummary)!.updatedAtLabel && (
                 <div className="font-mono text-[10px] text-slate-400">
-                  Disimpan: {(cloudSummary || firestoreAutoSync.portalSummary)!.updatedAtLabel}
+                  Sinkron terakhir: {(cloudSummary || firestoreAutoSync.portalSummary)!.updatedAtLabel}
                 </div>
               )}
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-white/70 dark:bg-slate-900/50 px-3 py-2 text-[11px] text-slate-500 dark:text-slate-400">
-              {googleUser
-                ? 'Belum ada snapshot di cloud. Klik "Simpan Cloud" untuk mempublikasikan data ke semua perangkat.'
-                : 'Menunggu publikasi awal dari Admin Sekolah.'}
+              Klik &quot;Simpan ke Cloud SQL&quot; untuk mendorong seluruh data CBT saat ini ke server.
             </div>
           )}
 
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 pt-0.5">
             <button
               type="button"
-              disabled={!googleUser || busyAction !== null}
-              onClick={handleSaveToFirestore}
+              disabled={busyAction !== null}
+              onClick={handleSaveToCloudSql}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-[11px] sm:text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
             >
               <CloudUpload className="h-3.5 w-3.5 shrink-0" />
               <span>
-                {busyAction === 'fs_save' ? 'Menyimpan...' : 'Simpan Cloud'}
+                {busyAction === 'fs_save' ? 'Menyimpan...' : 'Simpan ke Cloud SQL'}
               </span>
             </button>
             <button
               type="button"
-              disabled={!googleUser || busyAction !== null}
-              onClick={handleLoadFromFirestore}
+              disabled={busyAction !== null}
+              onClick={handleLoadFromCloudSql}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-[11px] sm:text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
             >
               <CloudDownload className="h-3.5 w-3.5 shrink-0" />
               <span>
-                {busyAction === 'fs_load' ? 'Memuat...' : 'Muat Cloud'}
+                {busyAction === 'fs_load' ? 'Memuat...' : 'Muat dari Cloud SQL'}
               </span>
             </button>
           </div>
