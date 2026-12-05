@@ -339,6 +339,23 @@ export default async function handler(req: Request): Promise<Response> {
     });
   }
 
+  if (method === 'POST' && subpath === '/school-admin/forgot-password') {
+    const body = await readJsonBody(req);
+    const result = store.recoverSchoolAdminPassword({
+      username: String(body.username || ''),
+      npsn: String(body.npsn || ''),
+      newPassword: String(body.newPassword || ''),
+    });
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('school_credentials_updated');
+    return jsonResponse({
+      ok: true,
+      schoolName: result.schoolName,
+      username: result.username,
+      npsn: result.npsn,
+    });
+  }
+
   if (method === 'POST' && subpath === '/logout') {
     store.revokeBearerToken(req.headers.get('authorization') || undefined);
     await persistPlatformStoreToBlobs();
@@ -520,8 +537,9 @@ export default async function handler(req: Request): Promise<Response> {
     const result = store.reviewProUpgradeRequest(
       decodeURIComponent(proReviewMatch[1]),
       body as {
-        status: 'approved' | 'rejected';
+        status: 'approved' | 'rejected' | 'cancelled';
         rejectionReason?: string;
+        cancelReason?: string;
         durationMonths?: number;
         maxStudents?: number;
       },
@@ -529,7 +547,15 @@ export default async function handler(req: Request): Promise<Response> {
     );
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
     await persistPlatformStoreToBlobs('pro_request_reviewed');
-    return jsonResponse({ ok: true, request: result.request, school: result.school });
+    if (result.supportMessage) {
+      await persistPlatformStoreToBlobs('support_chat_updated');
+    }
+    return jsonResponse({
+      ok: true,
+      request: result.request,
+      school: result.school,
+      supportMessage: result.supportMessage,
+    });
   }
 
   if (method === 'GET' && subpath === '/admin/support-chat') {

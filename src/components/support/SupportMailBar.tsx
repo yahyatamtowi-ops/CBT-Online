@@ -1,10 +1,28 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowRight, Building2, Mail, MessageSquare, Shield, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  Building2,
+  FileText,
+  Mail,
+  MessageSquare,
+  Shield,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { usePlatform } from '../../context/PlatformContext';
 import type {
   SchoolSupportChatPayload,
   SuperAdminSupportInboxPayload,
 } from '../../types/platform';
+import {
+  loadLocalNotificationSoundConfig,
+  type NotificationSoundConfig,
+  playIncomingMessageNotification,
+  resolveEffectiveNotificationSoundConfig,
+  saveLocalNotificationSoundConfig,
+} from '../../utils/notificationSound';
+import { NotificationSoundSettingsCard } from './NotificationSoundSettingsCard';
 
 interface SupportMailBarProps {
   role: 'school_admin' | 'super_admin';
@@ -31,15 +49,96 @@ export function SupportMailBar({
   onUnreadCountChange,
 }: SupportMailBarProps) {
   const {
+    publicStatus,
     supportChatSyncTick,
     fetchSchoolSupportChat,
     fetchSuperAdminSupportInbox,
+    updatePlatformSettings,
   } = usePlatform();
 
   const [open, setOpen] = useState(false);
+  const [showSoundSettings, setShowSoundSettings] = useState(false);
+  const [savingSound, setSavingSound] = useState(false);
+  const [localSoundOverride, setLocalSoundOverride] =
+    useState<NotificationSoundConfig | null>(() => loadLocalNotificationSoundConfig(role));
   const [schoolChat, setSchoolChat] = useState<SchoolSupportChatPayload | null>(null);
   const [inbox, setInbox] = useState<SuperAdminSupportInboxPayload | null>(null);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const initializedRef = useRef(false);
+  const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const publicSettingsRef = useRef(publicStatus?.settings);
+
+  useEffect(() => {
+    publicSettingsRef.current = publicStatus?.settings;
+  }, [publicStatus?.settings]);
+
+  useEffect(() => {
+    setLocalSoundOverride(loadLocalNotificationSoundConfig(role));
+    const handleExternalUpdate = () => {
+      setLocalSoundOverride(loadLocalNotificationSoundConfig(role));
+    };
+    window.addEventListener('cerdasexam-msg-sound-updated', handleExternalUpdate);
+    return () => {
+      window.removeEventListener('cerdasexam-msg-sound-updated', handleExternalUpdate);
+    };
+  }, [role]);
+
+  const effectiveSoundConfig = useMemo(
+    () =>
+      resolveEffectiveNotificationSoundConfig(
+        role === 'school_admin' ? localSoundOverride : null,
+        publicStatus?.settings
+      ),
+    [localSoundOverride, publicStatus?.settings, role]
+  );
+
+  const handleSoundConfigChange = async (next: NotificationSoundConfig) => {
+    setSavingSound(true);
+    if (role === 'super_admin') {
+      saveLocalNotificationSoundConfig('super_admin', null);
+      setLocalSoundOverride(null);
+      await updatePlatformSettings({
+        incomingMessageSoundPreset: next.preset,
+        incomingMessageSoundDataUrl: next.customDataUrl,
+        incomingMessageSoundName: next.customFileName,
+      });
+    } else {
+      const saved = saveLocalNotificationSoundConfig('school_admin', next);
+      if (saved.ok) {
+        setLocalSoundOverride(next);
+      }
+    }
+    setSavingSound(false);
+  };
+
+  const handleResetSchoolSound = () => {
+    saveLocalNotificationSoundConfig('school_admin', null);
+    setLocalSoundOverride(null);
+  };
+
+  const processIncomingNotificationSound = useCallback(
+    (incomingUnreadIds: string[]) => {
+      if (!initializedRef.current) {
+        incomingUnreadIds.forEach((id) => seenIncomingIdsRef.current.add(id));
+        initializedRef.current = true;
+        return;
+      }
+
+      let hasNewIncoming = false;
+      for (const id of incomingUnreadIds) {
+        if (!seenIncomingIdsRef.current.has(id)) {
+          seenIncomingIdsRef.current.add(id);
+          hasNewIncoming = true;
+        }
+      }
+
+      if (hasNewIncoming) {
+        playIncomingMessageNotification(role, publicSettingsRef.current);
+      }
+    },
+    [role]
+  );
 
   const refresh = useCallback(async () => {
     if (role === 'school_admin') {
@@ -47,15 +146,34 @@ export function SupportMailBar({
       if (res.ok && res.data) {
         setSchoolChat(res.data);
         onUnreadCountChange?.(res.data.unreadCount);
+        const incomingUnreadIds = res.data.messages
+          .filter((m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin)
+          .map((m) => m.id);
+        processIncomingNotificationSound(incomingUnreadIds);
       }
     } else {
       const res = await fetchSuperAdminSupportInbox();
       if (res.ok && res.data) {
         setInbox(res.data);
         onUnreadCountChange?.(res.data.totalUnread);
+        const incomingUnreadIds: string[] = [];
+        Object.values(res.data.messagesBySchool || {}).forEach((list) => {
+          list.forEach((m) => {
+            if (m.senderRole === 'school_admin' && !m.readBySuperAdmin) {
+              incomingUnreadIds.push(m.id);
+            }
+          });
+        });
+        processIncomingNotificationSound(incomingUnreadIds);
       }
     }
-  }, [fetchSchoolSupportChat, fetchSuperAdminSupportInbox, onUnreadCountChange, role]);
+  }, [
+    fetchSchoolSupportChat,
+    fetchSuperAdminSupportInbox,
+    onUnreadCountChange,
+    processIncomingNotificationSound,
+    role,
+  ]);
 
   useEffect(() => {
     void refresh();
@@ -65,7 +183,7 @@ export function SupportMailBar({
     const id = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void refresh();
-    }, 18_000);
+    }, 15_000);
     return () => window.clearInterval(id);
   }, [refresh]);
 
@@ -164,15 +282,52 @@ export function SupportMailBar({
                   : 'Semua pesan sudah dibaca'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-slate-800"
-              aria-label="Tutup bilah pesan"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="mailbar-sound-settings-btn"
+                onClick={() => setShowSoundSettings((v) => !v)}
+                title="Pengaturan Nada Notifikasi Pesan Masuk"
+                aria-label="Pengaturan Nada Notifikasi Pesan Masuk"
+                className={`rounded-lg p-1.5 transition ${
+                  showSoundSettings
+                    ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
+                    : 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                {effectiveSoundConfig.preset === 'mute' ? (
+                  <VolumeX className="h-4 w-4" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 dark:hover:bg-slate-800"
+                aria-label="Tutup bilah pesan"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
+
+          {showSoundSettings && (
+            <div className="border-b border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/60">
+              <NotificationSoundSettingsCard
+                compact
+                title="Nada Notifikasi Pesan Masuk"
+                config={effectiveSoundConfig}
+                saving={savingSound}
+                onChange={handleSoundConfigChange}
+                onResetToDefault={
+                  role === 'school_admin' && localSoundOverride
+                    ? handleResetSchoolSound
+                    : undefined
+                }
+              />
+            </div>
+          )}
 
           <div className="max-h-80 divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
             {role === 'school_admin' ? (
@@ -215,6 +370,12 @@ export function SupportMailBar({
                         <p className="mt-0.5 line-clamp-2 text-xs text-slate-600 dark:text-slate-300">
                           {msg.body}
                         </p>
+                        {msg.receipt && (
+                          <span className="mt-1.5 inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                            <FileText className="h-3 w-3" />
+                            <span>Lampiran: Struk Pembayaran PDF</span>
+                          </span>
+                        )}
                       </div>
                       {isUnread && (
                         <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-rose-600" />
@@ -264,6 +425,12 @@ export function SupportMailBar({
                     <p className="mt-0.5 line-clamp-2 text-xs text-slate-600 dark:text-slate-300">
                       {t.lastMessage?.body}
                     </p>
+                    {t.lastMessage?.receipt && (
+                      <span className="mt-1 inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                        <FileText className="h-3 w-3" />
+                        <span>Struk Mode Pro · {t.lastMessage.receipt.receiptNumber}</span>
+                      </span>
+                    )}
                   </div>
                 </button>
               ))

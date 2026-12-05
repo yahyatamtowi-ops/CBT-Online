@@ -4,6 +4,9 @@ import {
   Building2,
   Check,
   CheckCheck,
+  CheckCircle2,
+  Download,
+  FileText,
   Headset,
   Loader2,
   MessageSquare,
@@ -11,14 +14,27 @@ import {
   Search,
   Send,
   Shield,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { usePlatform } from '../../context/PlatformContext';
 import type {
+  ProPaymentReceiptData,
   SchoolSupportChatPayload,
   SuperAdminSupportInboxPayload,
   SupportChatMessage,
   SupportChatThreadSummary,
 } from '../../types/platform';
+import {
+  loadLocalNotificationSoundConfig,
+  type NotificationSoundConfig,
+  playIncomingMessageNotification,
+  resolveEffectiveNotificationSoundConfig,
+  saveLocalNotificationSoundConfig,
+} from '../../utils/notificationSound';
+import { downloadProPaymentReceiptPdf } from '../../utils/proReceiptPdf';
+import { PlatformBrandLogo } from '../platform/PlatformBrandLogo';
+import { NotificationSoundSettingsCard } from './NotificationSoundSettingsCard';
 
 interface SupportChatPanelProps {
   role: 'school_admin' | 'super_admin';
@@ -48,12 +64,33 @@ function formatChatTime(iso: string): string {
   }
 }
 
+function formatReceiptDate(iso: string): string {
+  try {
+    return new Date(iso).toLocaleDateString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatIdr(amount: number): string {
+  return new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    maximumFractionDigits: 0,
+  }).format(Math.max(0, Math.round(amount || 0)));
+}
+
 export function SupportChatPanel({
   role,
   initialSchoolId = null,
   onUnreadCountChange,
 }: SupportChatPanelProps) {
   const {
+    publicStatus,
     supportChatSyncTick,
     activeSchoolAdminSchool,
     fetchSchoolSupportChat,
@@ -62,6 +99,7 @@ export function SupportChatPanel({
     fetchSuperAdminSupportInbox,
     sendSuperAdminSupportMessage,
     markSuperAdminSupportRead,
+    updatePlatformSettings,
   } = usePlatform();
 
   // School Admin state
@@ -73,6 +111,16 @@ export function SupportChatPanel({
   const [threadFilter, setThreadFilter] = useState<'all' | 'unread' | 'active'>('all');
   const [mobileShowChat, setMobileShowChat] = useState(Boolean(initialSchoolId));
 
+  // Notification sound drawer state
+  const [showSoundPanel, setShowSoundPanel] = useState(false);
+  const [savingSound, setSavingSound] = useState(false);
+  const [localSoundOverride, setLocalSoundOverride] =
+    useState<NotificationSoundConfig | null>(() => loadLocalNotificationSoundConfig(role));
+
+  // Receipt PDF download state
+  const [downloadingReceiptId, setDownloadingReceiptId] = useState<string | null>(null);
+  const [downloadedReceiptId, setDownloadedReceiptId] = useState<string | null>(null);
+
   // Shared composer & feedback state
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
@@ -80,6 +128,55 @@ export function SupportChatPanel({
   const [error, setError] = useState('');
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const lastMsgCountRef = useRef<number>(0);
+  const initializedIncomingRef = useRef(false);
+  const seenIncomingIdsRef = useRef<Set<string>>(new Set());
+  const publicSettingsRef = useRef(publicStatus?.settings);
+
+  useEffect(() => {
+    publicSettingsRef.current = publicStatus?.settings;
+  }, [publicStatus?.settings]);
+
+  useEffect(() => {
+    setLocalSoundOverride(loadLocalNotificationSoundConfig(role));
+    const syncLocal = () => setLocalSoundOverride(loadLocalNotificationSoundConfig(role));
+    window.addEventListener('cerdasexam-msg-sound-updated', syncLocal);
+    return () => window.removeEventListener('cerdasexam-msg-sound-updated', syncLocal);
+  }, [role]);
+
+  const effectiveSoundConfig = useMemo(
+    () =>
+      resolveEffectiveNotificationSoundConfig(
+        role === 'school_admin' ? localSoundOverride : null,
+        publicStatus?.settings
+      ),
+    [localSoundOverride, publicStatus?.settings, role]
+  );
+
+  const handleSoundConfigChange = async (next: NotificationSoundConfig) => {
+    setSavingSound(true);
+    if (role === 'super_admin') {
+      saveLocalNotificationSoundConfig('super_admin', null);
+      setLocalSoundOverride(null);
+      await updatePlatformSettings({
+        incomingMessageSoundPreset: next.preset,
+        incomingMessageSoundDataUrl: next.customDataUrl,
+        incomingMessageSoundName: next.customFileName,
+      });
+    } else {
+      const saved = saveLocalNotificationSoundConfig('school_admin', next);
+      if (saved.ok) {
+        setLocalSoundOverride(next);
+      } else if (saved.error) {
+        setError(saved.error);
+      }
+    }
+    setSavingSound(false);
+  };
+
+  const handleResetSchoolSound = () => {
+    saveLocalNotificationSoundConfig('school_admin', null);
+    setLocalSoundOverride(null);
+  };
 
   useEffect(() => {
     if (initialSchoolId && role === 'super_admin') {
@@ -87,6 +184,27 @@ export function SupportChatPanel({
       setMobileShowChat(true);
     }
   }, [initialSchoolId, role]);
+
+  const detectNewIncomingAndPlay = useCallback(
+    (incomingIds: string[]) => {
+      if (!initializedIncomingRef.current) {
+        incomingIds.forEach((id) => seenIncomingIdsRef.current.add(id));
+        initializedIncomingRef.current = true;
+        return;
+      }
+      let hasNew = false;
+      for (const id of incomingIds) {
+        if (!seenIncomingIdsRef.current.has(id)) {
+          seenIncomingIdsRef.current.add(id);
+          hasNew = true;
+        }
+      }
+      if (hasNew) {
+        playIncomingMessageNotification(role, publicSettingsRef.current);
+      }
+    },
+    [role]
+  );
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -97,6 +215,10 @@ export function SupportChatPanel({
         if (res.ok && res.data) {
           setSchoolChat(res.data);
           onUnreadCountChange?.(res.data.unreadCount);
+          const incomingIds = res.data.messages
+            .filter((m) => m.senderRole === 'super_admin')
+            .map((m) => m.id);
+          detectNewIncomingAndPlay(incomingIds);
           if (res.data.unreadCount > 0) {
             void markSchoolSupportRead();
           }
@@ -108,6 +230,13 @@ export function SupportChatPanel({
         if (res.ok && res.data) {
           setInbox(res.data);
           onUnreadCountChange?.(res.data.totalUnread);
+          const incomingIds: string[] = [];
+          Object.values(res.data.messagesBySchool || {}).forEach((list) => {
+            list.forEach((m) => {
+              if (m.senderRole === 'school_admin') incomingIds.push(m.id);
+            });
+          });
+          detectNewIncomingAndPlay(incomingIds);
           setSelectedSchoolId((prev) => {
             if (prev && res.data!.threads.some((t) => t.schoolId === prev)) return prev;
             if (initialSchoolId && res.data!.threads.some((t) => t.schoolId === initialSchoolId)) {
@@ -122,6 +251,7 @@ export function SupportChatPanel({
       if (!silent) setLoading(false);
     },
     [
+      detectNewIncomingAndPlay,
       fetchSchoolSupportChat,
       fetchSuperAdminSupportInbox,
       initialSchoolId,
@@ -197,6 +327,27 @@ export function SupportChatPanel({
     });
   }, [inbox, threadFilter, threadSearch]);
 
+  const handleDownloadReceipt = async (msgId: string, receipt: ProPaymentReceiptData) => {
+    if (downloadingReceiptId) return;
+    setDownloadingReceiptId(msgId);
+    setError('');
+    try {
+      await downloadProPaymentReceiptPdf(receipt, {
+        fallbackLogoUrl: publicStatus?.settings.platformLogoUrl,
+        fallbackSignaturePng: publicStatus?.settings.superAdminSignaturePng,
+        fallbackSignatureName: publicStatus?.settings.superAdminSignatureName,
+      });
+      setDownloadedReceiptId(msgId);
+      window.setTimeout(() => {
+        setDownloadedReceiptId((curr) => (curr === msgId ? null : curr));
+      }, 3000);
+    } catch {
+      setError('Gagal membuat file PDF struk pembayaran. Silakan coba lagi.');
+    } finally {
+      setDownloadingReceiptId(null);
+    }
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = draft.trim();
@@ -229,6 +380,151 @@ export function SupportChatPanel({
       e.preventDefault();
       void handleSend();
     }
+  };
+
+  const renderReceiptCard = (msgId: string, receipt: ProPaymentReceiptData) => {
+    const logoUrl = receipt.platformLogoUrl || publicStatus?.settings.platformLogoUrl;
+    const signaturePng =
+      receipt.superAdminSignaturePng || publicStatus?.settings.superAdminSignaturePng;
+    const signerName =
+      receipt.superAdminSignatureName ||
+      publicStatus?.settings.superAdminSignatureName ||
+      receipt.approvedBy ||
+      'Super Admin Pusat';
+    const isDownloading = downloadingReceiptId === msgId;
+    const isDownloaded = downloadedReceiptId === msgId;
+
+    return (
+      <div
+        data-testid="pro-payment-receipt-card"
+        className="mt-3 overflow-hidden rounded-xl border border-slate-200 bg-white text-slate-900 shadow-xs dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+      >
+        {/* Receipt header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/80">
+          <div className="flex items-center gap-2.5">
+            <PlatformBrandLogo logoUrl={logoUrl} size="sm" />
+            <div className="min-w-0">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                Struk Bukti Pembayaran Mode Pro
+              </div>
+              <div className="font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                No. {receipt.receiptNumber}
+              </div>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+            <CheckCircle2 className="h-3 w-3" />
+            LUNAS · AKTIF
+          </span>
+        </div>
+
+        {/* Receipt body */}
+        <div className="space-y-2.5 p-3.5 text-xs">
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                Sekolah
+              </div>
+              <div className="font-bold text-slate-900 dark:text-white">{receipt.schoolName}</div>
+              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                NPSN {receipt.npsn}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                Paket & Kuota
+              </div>
+              <div className="font-bold text-slate-900 dark:text-white">
+                {receipt.planName} ({receipt.durationMonths} Bulan)
+              </div>
+              <div className="text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                Kuota Maks. {receipt.maxStudentsQuota.toLocaleString('id-ID')} Siswa
+                {receipt.tierLabel ? ` · ${receipt.tierLabel}` : ''}
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-100 bg-slate-50/80 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+            <div className="flex items-center justify-between gap-2 py-0.5">
+              <span className="text-slate-500 dark:text-slate-400">Masa Berlaku</span>
+              <span className="font-semibold text-slate-800 tabular-nums dark:text-slate-200">
+                {formatReceiptDate(receipt.proActivatedAt)} – {formatReceiptDate(receipt.proExpiresAt)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-0.5">
+              <span className="text-slate-500 dark:text-slate-400">Metode & Pengirim</span>
+              <span className="font-medium text-slate-700 dark:text-slate-300">
+                {receipt.paymentMethod} · {receipt.senderName}
+              </span>
+            </div>
+            {receipt.discountAmountIdr > 0 && (
+              <div className="flex items-center justify-between gap-2 py-0.5 text-emerald-700 dark:text-emerald-400">
+                <span>
+                  Promo{receipt.appliedPromoCode ? ` (${receipt.appliedPromoCode})` : ''}
+                </span>
+                <span className="font-semibold tabular-nums">
+                  - {formatIdr(receipt.discountAmountIdr)}
+                </span>
+              </div>
+            )}
+            <div className="mt-1 flex items-center justify-between gap-2 border-t border-slate-200 pt-1.5 dark:border-slate-800">
+              <span className="font-bold text-slate-800 dark:text-slate-200">Total Dibayar</span>
+              <span className="text-sm font-extrabold text-indigo-700 tabular-nums dark:text-indigo-300">
+                {formatIdr(receipt.finalAmountIdr)}
+              </span>
+            </div>
+          </div>
+
+          {/* Signature + Download CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex items-center gap-2.5">
+              {signaturePng ? (
+                <div className="flex h-10 w-20 items-center justify-center rounded-md border border-slate-200 bg-white p-1 dark:border-slate-700">
+                  <img
+                    src={signaturePng}
+                    alt={`Tanda tangan ${signerName}`}
+                    className="max-h-full max-w-full object-contain"
+                  />
+                </div>
+              ) : (
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400">
+                  <FileText className="h-4 w-4" />
+                </div>
+              )}
+              <div className="text-[11px] leading-tight">
+                <div className="font-bold text-slate-800 dark:text-slate-200">{signerName}</div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  Disahkan · Master Admin
+                </div>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="download-pro-receipt-pdf-btn"
+              disabled={isDownloading}
+              onClick={() => void handleDownloadReceipt(msgId, receipt)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {isDownloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : isDownloaded ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span>
+                {isDownloading
+                  ? 'Menyiapkan PDF...'
+                  : isDownloaded
+                    ? 'Struk PDF Diunduh'
+                    : 'Download Struk (PDF)'}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const renderMessageList = () => {
@@ -269,7 +565,9 @@ export function SupportChatPanel({
               className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
             >
               <div
-                className={`max-w-[85%] rounded-2xl px-4 py-2.5 shadow-2xs sm:max-w-[75%] ${
+                className={`rounded-2xl px-4 py-2.5 shadow-2xs ${
+                  msg.receipt ? 'w-full max-w-xl' : 'max-w-[85%] sm:max-w-[75%]'
+                } ${
                   isMine
                     ? 'rounded-br-sm bg-indigo-600 text-white'
                     : 'rounded-bl-sm border border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
@@ -292,6 +590,9 @@ export function SupportChatPanel({
                 <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                   {msg.body}
                 </p>
+
+                {msg.receipt && renderReceiptCard(msg.id, msg.receipt)}
+
                 <div
                   className={`mt-1.5 flex items-center justify-end gap-1 text-[10px] ${
                     isMine ? 'text-indigo-200' : 'text-slate-400 dark:text-slate-500'
@@ -331,21 +632,53 @@ export function SupportChatPanel({
                 Hubungi Developer & Super Admin Pusat
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Obrolan langsung realtime untuk bantuan teknis, kuota, dan Mode Pro ·{' '}
+                Obrolan langsung realtime untuk bantuan teknis, kuota, dan struk Mode Pro ·{' '}
                 {activeSchoolAdminSchool?.schoolName || schoolChat?.schoolName || 'Sekolah Anda'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadData(false)}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Segarkan
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="chat-sound-settings-btn"
+              onClick={() => setShowSoundPanel((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                showSoundPanel
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {effectiveSoundConfig.preset === 'mute' ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+              <span>Nada Notifikasi</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadData(false)}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Segarkan
+            </button>
+          </div>
         </div>
+
+        {showSoundPanel && (
+          <div className="border-b border-slate-200 bg-white px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+            <NotificationSoundSettingsCard
+              title="Pengaturan Nada Notifikasi Pesan Masuk"
+              subtitle="Pilih nada bawaan atau unggah file audio sendiri agar berbunyi saat ada pesan baru atau struk masuk dari Super Admin."
+              config={effectiveSoundConfig}
+              saving={savingSound}
+              onChange={handleSoundConfigChange}
+              onResetToDefault={localSoundOverride ? handleResetSchoolSound : undefined}
+            />
+          </div>
+        )}
 
         {error && (
           <div className="border-b border-rose-200 bg-rose-50 px-5 py-2.5 text-xs font-medium text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300">
@@ -423,15 +756,35 @@ export function SupportChatPanel({
                 Chat realtime bersama Admin Sekolah
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => void loadData(false)}
-              disabled={loading}
-              aria-label="Segarkan daftar pengaduan"
-              className="rounded-lg border border-slate-200 p-1.5 text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="chat-sound-settings-btn"
+                onClick={() => setShowSoundPanel((v) => !v)}
+                title="Pengaturan Nada Notifikasi Pesan Masuk"
+                aria-label="Pengaturan Nada Notifikasi Pesan Masuk"
+                className={`rounded-lg border p-1.5 transition ${
+                  showSoundPanel
+                    ? 'border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                    : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                {effectiveSoundConfig.preset === 'mute' ? (
+                  <VolumeX className="h-4 w-4" />
+                ) : (
+                  <Volume2 className="h-4 w-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadData(false)}
+                disabled={loading}
+                aria-label="Segarkan daftar pengaduan"
+                className="rounded-lg border border-slate-200 p-1.5 text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
           </div>
 
           <div className="relative mt-3">
@@ -551,6 +904,18 @@ export function SupportChatPanel({
           mobileShowChat ? 'flex' : 'hidden lg:flex'
         }`}
       >
+        {showSoundPanel && (
+          <div className="border-b border-slate-200 bg-white px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900">
+            <NotificationSoundSettingsCard
+              title="Nada Notifikasi Pesan Masuk (Sinkron Platform)"
+              subtitle="Pengaturan nada ini berlaku di akun Super Admin dan menjadi nada default bagi seluruh Admin Sekolah."
+              config={effectiveSoundConfig}
+              saving={savingSound}
+              onChange={handleSoundConfigChange}
+            />
+          </div>
+        )}
+
         {selectedThread ? (
           <>
             <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3.5 dark:border-slate-800 dark:bg-slate-950/60 sm:px-5">

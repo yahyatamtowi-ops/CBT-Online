@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { usePlatform } from '../../context/PlatformContext';
 import { googleSignOut, signInSuperAdminWithGoogle } from '../../lib/firebase';
+import { unlockAudioAndSpeech } from '../../utils/audioAlert';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { GoogleSignInButton } from '../GoogleSignInButton';
 import { PlatformBrandLogo } from './PlatformBrandLogo';
@@ -20,6 +21,7 @@ export function SuperAdminLogin() {
   const [error, setError] = useState('');
 
   const handleGoogleSignIn = async () => {
+    unlockAudioAndSpeech();
     setError('');
     setLoading(true);
     try {

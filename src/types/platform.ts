@@ -55,6 +55,42 @@ export interface ProPlanOption {
   tiers: ProQuotaTierOption[];
 }
 
+export interface ProPaymentReceiptData {
+  receiptNumber: string;
+  requestId: string;
+  issuedAt: string;
+  approvedBy: string;
+  schoolId: string;
+  schoolName: string;
+  npsn: string;
+  schoolSlug?: string;
+  planName: string;
+  tierLabel?: string;
+  durationMonths: number;
+  maxStudentsQuota: number;
+  originalAmountIdr: number;
+  discountAmountIdr: number;
+  finalAmountIdr: number;
+  appliedPromoCode?: string;
+  appliedPromoTitle?: string;
+  paymentMethod: string;
+  senderName: string;
+  proActivatedAt: string;
+  proExpiresAt: string;
+  platformName: string;
+  platformLogoUrl?: string;
+  superAdminSignaturePng?: string;
+  superAdminSignatureName?: string;
+}
+
+export type IncomingMessageSoundPreset =
+  | 'chime'
+  | 'bell'
+  | 'crystal'
+  | 'soft_pop'
+  | 'custom'
+  | 'mute';
+
 export interface SupportChatMessage {
   id: string;
   schoolId: string;
@@ -66,6 +102,7 @@ export interface SupportChatMessage {
   createdAt: string;
   readBySuperAdmin: boolean;
   readBySchoolAdmin: boolean;
+  receipt?: ProPaymentReceiptData;
 }
 
 export interface SupportChatThreadSummary {
@@ -127,11 +164,14 @@ export interface ProUpgradeRequest {
   senderName: string;
   transferNote?: string;
   proof: ProPaymentProofMeta;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
   submittedAt: string;
   reviewedAt?: string;
   reviewedBy?: string;
   rejectionReason?: string;
+  cancelledAt?: string;
+  cancelledBy?: string;
+  cancelReason?: string;
 }
 
 export interface PublicSchoolInfo {
@@ -238,6 +278,13 @@ export interface PlatformSettings {
     | 'geometric'
     | 'waves'
     | 'constellation';
+  // Tanda Tangan Super Admin (PNG) untuk Struk Bukti Pembayaran Mode Pro
+  superAdminSignaturePng?: string;
+  superAdminSignatureName?: string;
+  // Pengaturan Nada Notifikasi Pesan Masuk (preset atau file audio unggahan)
+  incomingMessageSoundPreset?: IncomingMessageSoundPreset;
+  incomingMessageSoundDataUrl?: string;
+  incomingMessageSoundName?: string;
 }
 
 export interface PlatformAuditEntry {

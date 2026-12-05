@@ -26,7 +26,10 @@ import { PlatformProvider, usePlatform } from './context/PlatformContext';
 import { FirestoreErrorBoundary } from './components/FirestoreErrorBoundary';
 import type { PublicSchoolInfo } from './types/platform';
 import { installGlobalVoiceUnlock } from './utils/audioAlert';
-import { canSchoolAccessExamPortal } from './utils/multiSchool';
+import {
+  canSchoolAccessExamPortal,
+  DEFAULT_PLATFORM_LOGO_URL,
+} from './utils/multiSchool';
 import { registerExamServiceWorker } from './utils/offlineExamCache';
 
 const INTRO_SEEN_PLATFORM_KEY = 'cerdasexam_intro_seen_platform_v1';
@@ -327,15 +330,35 @@ function MultiSchoolRouter() {
     navigate,
     publicStatus,
     superAdminSession,
+    superAdminLoggingOut,
     schoolAdminSession,
     activeSchoolAdminSchool,
     logoutSchoolAdmin,
     syncSchoolAdminCredentials,
   } = usePlatform();
 
+  const superAdminLogoutOverlay = superAdminLoggingOut
+    ? {
+        id: 9001,
+        kind: 'logout' as const,
+        title: 'Mengakhiri Sesi Super Admin',
+        subtitle:
+          'Menutup sesi Master Admin Pusat dan mengamankan akses platform secara aman...',
+      }
+    : null;
+
   // 1. Dedicated Super Admin Pusat route (/super-admin)
   if (route.kind === 'super_admin') {
-    return superAdminSession ? <SuperAdminPortal /> : <SuperAdminLoginWithOpening />;
+    return (
+      <>
+        {superAdminSession ? <SuperAdminPortal /> : <SuperAdminLoginWithOpening />}
+        <TransitionLoader
+          overlay={superAdminLogoutOverlay}
+          logoUrl={publicStatus?.settings.platformLogoUrl || DEFAULT_PLATFORM_LOGO_URL}
+          schoolName={publicStatus?.settings.platformName || 'CerdasExam CBT'}
+        />
+      </>
+    );
   }
 
   // 2. Dedicated School Exam Portal route for Students, Teachers, and Proctors (/sekolah/:slug)

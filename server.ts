@@ -320,6 +320,51 @@ async function startServer() {
     });
   });
 
+  // Rate-limited self-service School Admin password recovery (Username + NPSN)
+  const forgotPwdRateMap = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/platform/school-admin/forgot-password', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ip = String(req.headers['x-forwarded-for'] || req.ip || 'local')
+      .split(',')[0]
+      .trim();
+    const now = Date.now();
+    const bucket = forgotPwdRateMap.get(ip);
+    if (bucket && bucket.resetAt > now && bucket.count >= 8) {
+      res.status(429).json({
+        ok: false,
+        error: 'Terlalu banyak percobaan pemulihan password. Silakan coba lagi dalam beberapa menit.',
+      });
+      return;
+    }
+    if (!bucket || bucket.resetAt <= now) {
+      forgotPwdRateMap.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    } else {
+      bucket.count += 1;
+    }
+
+    const body = (req.body || {}) as {
+      username?: string;
+      npsn?: string;
+      newPassword?: string;
+    };
+    const result = platformStore.recoverSchoolAdminPassword({
+      username: body.username || '',
+      npsn: body.npsn || '',
+      newPassword: body.newPassword || '',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('school_credentials_updated');
+    res.json({
+      ok: true,
+      schoolName: result.schoolName,
+      username: result.username,
+      npsn: result.npsn,
+    });
+  });
+
   app.post('/api/platform/logout', (req, res) => {
     platformStore.revokeBearerToken(req.headers.authorization);
     res.setHeader('Cache-Control', 'no-store');
@@ -449,7 +494,15 @@ async function startServer() {
       return;
     }
     emitPlatformLiveEvent('pro_request_reviewed');
-    res.json({ ok: true, request: result.request, school: result.school });
+    if (result.supportMessage) {
+      emitPlatformLiveEvent('support_chat_updated');
+    }
+    res.json({
+      ok: true,
+      request: result.request,
+      school: result.school,
+      supportMessage: result.supportMessage,
+    });
   });
 
   app.get('/api/platform/admin/backup', (req, res) => {

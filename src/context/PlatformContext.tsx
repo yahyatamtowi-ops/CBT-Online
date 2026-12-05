@@ -43,6 +43,7 @@ import {
   subscribeToGlobalSyncSignal,
 } from '../services/hybridSyncClient';
 import { getOrCreateDeviceSessionId } from '../utils/hybridSync';
+import { speakLoginWelcome } from '../utils/audioAlert';
 
 const PUBLIC_SCHOOLS_MIRROR_KEY = 'cerdasexam_platform_schools_mirror_v1';
 const PLATFORM_BROADCAST_CHANNEL = 'cerdasexam_platform_sync_v1';
@@ -64,6 +65,7 @@ interface PlatformContextValue {
   platformSyncTick: number;
   supportChatSyncTick: number;
   superAdminSession: SuperAdminAuthSession | null;
+  superAdminLoggingOut: boolean;
   schoolAdminSession: SchoolAdminAuthSession | null;
   activeSchoolAdminSchool: PublicSchoolInfo | null;
   refreshPublicPlatform: () => Promise<void>;
@@ -80,13 +82,21 @@ interface PlatformContextValue {
     username: string;
     password: string;
   }) => Promise<ApiResult<SuperAdminAuthSession>>;
-  loginSuperAdminWithGoogle: (idToken: string) => Promise<ApiResult<SuperAdminAuthSession>>;
+  loginSuperAdminWithGoogle: (
+    idToken: string,
+    options?: { silent?: boolean }
+  ) => Promise<ApiResult<SuperAdminAuthSession>>;
   logoutSuperAdmin: () => Promise<void>;
   loginSchoolAdmin: (payload: {
     schoolIdentifier: string;
     username: string;
     password: string;
   }) => Promise<ApiResult<{ session: SchoolAdminAuthSession; school: PublicSchoolInfo }>>;
+  recoverSchoolAdminPassword: (payload: {
+    username: string;
+    npsn: string;
+    newPassword: string;
+  }) => Promise<ApiResult<{ schoolName: string; username: string; npsn: string }>>;
   logoutSchoolAdmin: () => Promise<void>;
   syncSchoolAdminCredentials: (payload: {
     newUsername?: string;
@@ -136,12 +146,19 @@ interface PlatformContextValue {
   reviewProUpgradeRequest: (
     requestId: string,
     payload: {
-      status: 'approved' | 'rejected';
+      status: 'approved' | 'rejected' | 'cancelled';
       rejectionReason?: string;
+      cancelReason?: string;
       durationMonths?: number;
       maxStudents?: number;
     }
-  ) => Promise<ApiResult<{ request: ProUpgradeRequest; school?: ManagedSchoolRecord }>>;
+  ) => Promise<
+    ApiResult<{
+      request: ProUpgradeRequest;
+      school?: ManagedSchoolRecord;
+      supportMessage?: SupportChatMessage;
+    }>
+  >;
   downloadPlatformBackup: () => Promise<ApiResult<{ json: string; fileName: string }>>;
   updatePlatformSettings: (
     patch: Partial<PlatformSettings>
@@ -252,6 +269,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [supportChatSyncTick, setSupportChatSyncTick] = useState<number>(0);
   // Bearer tokens live strictly in memory (never written to localStorage/sessionStorage)
   const [superAdminSession, setSuperAdminSession] = useState<SuperAdminAuthSession | null>(null);
+  const [superAdminLoggingOut, setSuperAdminLoggingOut] = useState<boolean>(false);
   const [schoolAdminSession, setSchoolAdminSession] = useState<SchoolAdminAuthSession | null>(null);
   const [activeSchoolAdminSchool, setActiveSchoolAdminSchool] = useState<PublicSchoolInfo | null>(
     null
@@ -590,6 +608,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         }
         const sess = json.session as SuperAdminAuthSession;
         setSuperAdminSession(sess);
+        speakLoginWelcome({ role: 'super_admin', displayName: sess.displayName });
         return { ok: true, data: sess };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat.' };
@@ -599,7 +618,10 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loginSuperAdminWithGoogle = useCallback(
-    async (idToken: string): Promise<ApiResult<SuperAdminAuthSession>> => {
+    async (
+      idToken: string,
+      options?: { silent?: boolean }
+    ): Promise<ApiResult<SuperAdminAuthSession>> => {
       try {
         const res = await fetch('/api/platform/super-admin/google-login', {
           method: 'POST',
@@ -623,6 +645,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           window.sessionStorage.setItem(SA_GOOGLE_ACTIVE_FLAG_KEY, '1');
         } catch {
           // ignore storage errors
+        }
+        if (!options?.silent) {
+          speakLoginWelcome({ role: 'super_admin', displayName: sess.displayName });
         }
         return { ok: true, data: sess };
       } catch {
@@ -651,7 +676,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         .getIdToken(false)
         .then((idToken) => {
           if (cancelled || !idToken) return;
-          return loginSuperAdminWithGoogle(idToken);
+          return loginSuperAdminWithGoogle(idToken, { silent: true });
         })
         .catch(() => {
           // Stay on Google login screen if silent re-auth fails
@@ -664,6 +689,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
   }, [loginSuperAdminWithGoogle, route.kind, superAdminSession]);
 
   const logoutSuperAdmin = useCallback(async () => {
+    if (superAdminLoggingOut) return;
+    setSuperAdminLoggingOut(true);
     const token = superAdminSession?.token;
     const usedGoogle = superAdminSession?.authProvider === 'google';
     try {
@@ -671,23 +698,35 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
-    setSuperAdminSession(null);
-    if (token) {
-      try {
-        await fetch('/api/platform/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-      } catch {
-        // ignore network error on logout
+
+    const revokeWork = (async () => {
+      if (token) {
+        try {
+          await fetch('/api/platform/logout', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        } catch {
+          // ignore network error on logout
+        }
       }
-    }
-    if (usedGoogle) {
-      await googleSignOut().catch(() => {
-        // ignore firebase sign-out errors
-      });
-    }
-  }, [superAdminSession?.authProvider, superAdminSession?.token]);
+      if (usedGoogle) {
+        await googleSignOut().catch(() => {
+          // ignore firebase sign-out errors
+        });
+      }
+    })();
+
+    const minVisualDelay = new Promise<void>((resolve) => {
+      window.setTimeout(resolve, 900);
+    });
+
+    await Promise.all([revokeWork, minVisualDelay]);
+    setSuperAdminSession(null);
+    window.setTimeout(() => {
+      setSuperAdminLoggingOut(false);
+    }, 180);
+  }, [superAdminLoggingOut, superAdminSession?.authProvider, superAdminSession?.token]);
 
   const loginSchoolAdmin = useCallback(
     async (payload: {
@@ -715,9 +754,49 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         if (school.status === 'approved') {
           writeLocalSchoolsMirror([...readLocalSchoolsMirror(), school]);
         }
+        speakLoginWelcome({
+          role: 'school_admin',
+          displayName: sess.displayName,
+          schoolName: school.schoolName,
+        });
         return { ok: true, data: { session: sess, school } };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    []
+  );
+
+  const recoverSchoolAdminPassword = useCallback(
+    async (payload: {
+      username: string;
+      npsn: string;
+      newPassword: string;
+    }): Promise<ApiResult<{ schoolName: string; username: string; npsn: string }>> => {
+      try {
+        const res = await fetch('/api/platform/school-admin/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        });
+        const { isJson, data: json } = await parseJsonSafe(res);
+        if (!res.ok || !isJson || !json.ok) {
+          return {
+            ok: false,
+            error: String(json.error || 'Gagal memulihkan password Admin Sekolah.'),
+          };
+        }
+        return {
+          ok: true,
+          data: {
+            schoolName: String(json.schoolName || ''),
+            username: String(json.username || payload.username),
+            npsn: String(json.npsn || payload.npsn),
+          },
+        };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat. Periksa koneksi Anda.' };
       }
     },
     []
@@ -1077,12 +1156,19 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     async (
       requestId: string,
       payload: {
-        status: 'approved' | 'rejected';
+        status: 'approved' | 'rejected' | 'cancelled';
         rejectionReason?: string;
+        cancelReason?: string;
         durationMonths?: number;
         maxStudents?: number;
       }
-    ): Promise<ApiResult<{ request: ProUpgradeRequest; school?: ManagedSchoolRecord }>> => {
+    ): Promise<
+      ApiResult<{
+        request: ProUpgradeRequest;
+        school?: ManagedSchoolRecord;
+        supportMessage?: SupportChatMessage;
+      }>
+    > => {
       try {
         const { ok, json } = await superAdminFetch(
           `/api/platform/admin/pro-requests/${encodeURIComponent(requestId)}`,
@@ -1097,19 +1183,25 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
             error: String(json.error || 'Gagal memproses konfirmasi Mode Pro.'),
           };
         }
+        notifyLocalPlatformTabs('pro_request_reviewed', 'platform_updated');
+        if (json.supportMessage) {
+          notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+          setSupportChatSyncTick((prev) => prev + 1);
+        }
         await refreshPublicPlatform();
         return {
           ok: true,
           data: {
             request: json.request as ProUpgradeRequest,
             school: json.school as ManagedSchoolRecord | undefined,
+            supportMessage: json.supportMessage as SupportChatMessage | undefined,
           },
         };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat.' };
       }
     },
-    [refreshPublicPlatform, superAdminFetch]
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
   );
 
   const downloadPlatformBackup = useCallback(async (): Promise<
@@ -1379,6 +1471,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         platformSyncTick,
         supportChatSyncTick,
         superAdminSession,
+        superAdminLoggingOut,
         schoolAdminSession,
         activeSchoolAdminSchool,
         refreshPublicPlatform,
@@ -1389,6 +1482,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         loginSuperAdminWithGoogle,
         logoutSuperAdmin,
         loginSchoolAdmin,
+        recoverSchoolAdminPassword,
         logoutSchoolAdmin,
         syncSchoolAdminCredentials,
         fetchSchoolProOverview,

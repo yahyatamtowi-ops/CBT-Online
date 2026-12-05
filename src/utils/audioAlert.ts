@@ -584,3 +584,50 @@ export function speakToiletApprovedAlert(requestId?: string): void {
     rate: 0.97,
   });
 }
+
+let lastLoginWelcomeAt = 0;
+
+/**
+ * Builds a warm, professional Bahasa Indonesia welcome greeting for Super Admin or Admin Sekolah.
+ */
+export function buildLoginWelcomeMessage(params: {
+  role: 'super_admin' | 'school_admin';
+  displayName?: string;
+  schoolName?: string;
+}): string {
+  const cleanName = String(params.displayName || '').trim();
+  const cleanSchool = String(params.schoolName || '').trim();
+  if (params.role === 'super_admin') {
+    const label =
+      cleanName && !/^super\s*admin/i.test(cleanName)
+        ? `Super Admin ${cleanName}`
+        : cleanName || 'Super Admin Pusat';
+    return `Selamat datang, ${label}. Konsol pusat aplikasi siap digunakan.`;
+  }
+  const schoolLabel = cleanSchool || cleanName || 'Admin Sekolah';
+  return `Selamat datang, Admin Sekolah ${schoolLabel}. Portal manajemen ujian siap digunakan.`;
+}
+
+/**
+ * Speaks a clear Indonesian female welcome greeting immediately after Super Admin
+ * or Admin Sekolah successfully logs in. Works across Desktop & HP/Tablet.
+ */
+export function speakLoginWelcome(params: {
+  role: 'super_admin' | 'school_admin';
+  displayName?: string;
+  schoolName?: string;
+}): void {
+  const now = Date.now();
+  // Prevent accidental double-greeting if multiple auth listeners fire within 2.5s
+  if (now - lastLoginWelcomeAt < 2500) return;
+  lastLoginWelcomeAt = now;
+
+  unlockAudioAndSpeech();
+  playGentleNotificationChime('approved');
+  const message = buildLoginWelcomeMessage(params);
+  speakIndonesianFemale(message, {
+    delayMs: 240,
+    rate: 0.97,
+  });
+}
+

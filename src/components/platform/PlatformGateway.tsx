@@ -25,10 +25,11 @@ import {
   buildSchoolPortalPath,
   buildSuperAdminPath,
 } from '../../utils/multiSchool';
+import { unlockAudioAndSpeech } from '../../utils/audioAlert';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { PlatformBrandLogo } from './PlatformBrandLogo';
 
-type GatewayTab = 'login' | 'register' | 'status';
+type GatewayTab = 'login' | 'register' | 'status' | 'forgot';
 
 const SCHOOL_LEVELS: SchoolLevel[] = [
   'SD / MI',
@@ -82,6 +83,7 @@ export function PlatformGateway({
     publicSchools,
     navigate,
     loginSchoolAdmin,
+    recoverSchoolAdminPassword,
     registerSchool,
     lookupSchool,
   } = usePlatform();
@@ -100,6 +102,20 @@ export function PlatformGateway({
   const [showLoginPass, setShowLoginPass] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState('');
+
+  // Forgot Password Form (Username + NPSN)
+  const [forgotUsername, setForgotUsername] = useState('');
+  const [forgotNpsn, setForgotNpsn] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [showForgotPass, setShowForgotPass] = useState(false);
+  const [forgotLoading, setForgotLoading] = useState(false);
+  const [forgotError, setForgotError] = useState('');
+  const [forgotSuccess, setForgotSuccess] = useState<{
+    schoolName: string;
+    username: string;
+    npsn: string;
+  } | null>(null);
 
   // School Registration Form
   const [regSchoolName, setRegSchoolName] = useState('');
@@ -141,6 +157,7 @@ export function PlatformGateway({
 
   const handleSchoolAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    unlockAudioAndSpeech();
     setLoginError('');
     setLoginLoading(true);
     const res = await loginSchoolAdmin({
@@ -152,6 +169,36 @@ export function PlatformGateway({
     if (!res.ok) {
       setLoginError(res.error || 'Gagal masuk ke Portal Admin Sekolah.');
     }
+  };
+
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForgotError('');
+    setForgotSuccess(null);
+    if (forgotNewPassword.length < 6) {
+      setForgotError('Password baru minimal 6 karakter.');
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      setForgotError('Konfirmasi password baru tidak cocok.');
+      return;
+    }
+    setForgotLoading(true);
+    const res = await recoverSchoolAdminPassword({
+      username: forgotUsername,
+      npsn: forgotNpsn,
+      newPassword: forgotNewPassword,
+    });
+    setForgotLoading(false);
+    if (!res.ok || !res.data) {
+      setForgotError(
+        res.error || 'Username atau NPSN sekolah tidak sesuai. Silakan periksa kembali.'
+      );
+      return;
+    }
+    setForgotSuccess(res.data);
+    setForgotNewPassword('');
+    setForgotConfirmPassword('');
   };
 
   const handleSchoolRegister = async (e: React.FormEvent) => {
@@ -358,7 +405,205 @@ export function PlatformGateway({
                   <LogIn className="h-4 w-4" />
                   <span>{loginLoading ? 'Memverifikasi...' : 'Masuk Admin Sekolah'}</span>
                 </button>
+
+                {/* Bilah Lupa Password (Username + NPSN Sekolah) */}
+                <div className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    Lupa password Admin Sekolah?
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="gateway-forgot-password-btn"
+                    onClick={() => {
+                      setForgotUsername(loginUsername);
+                      setForgotNpsn(loginSchoolId.replace(/\D/g, ''));
+                      setForgotError('');
+                      setForgotSuccess(null);
+                      setTab('forgot');
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 font-semibold text-indigo-600 transition hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>Lupa Password</span>
+                  </button>
+                </div>
               </form>
+            )}
+
+            {/* VIEW 1B: Pemulihan Lupa Password (Username + NPSN) */}
+            {tab === 'forgot' && (
+              <div data-testid="gateway-forgot-password-panel" className="space-y-3.5">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    Pemulihan Lupa Password
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    Masukkan <strong>Username Admin Sekolah</strong> dan{' '}
+                    <strong>NPSN Sekolah</strong> Anda untuk mengatur ulang password.
+                  </p>
+                </div>
+
+                {forgotError && (
+                  <div
+                    role="alert"
+                    data-testid="forgot-password-error"
+                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{forgotError}</span>
+                  </div>
+                )}
+
+                {forgotSuccess ? (
+                  <div
+                    data-testid="forgot-password-success"
+                    className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/80 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/30"
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <div className="text-xs leading-relaxed text-emerald-900 dark:text-emerald-200">
+                        <div className="font-bold">Password Berhasil Diperbarui</div>
+                        <p className="mt-1">
+                          Password untuk akun{' '}
+                          <span className="font-mono font-semibold">{forgotSuccess.username}</span>{' '}
+                          ({forgotSuccess.schoolName} · NPSN{' '}
+                          <span className="font-mono tabular-nums">{forgotSuccess.npsn}</span>) telah
+                          diatur ulang. Silakan masuk menggunakan password baru Anda.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="forgot-back-to-login-btn"
+                      onClick={() => {
+                        setLoginSchoolId(forgotSuccess.npsn);
+                        setLoginUsername(forgotSuccess.username);
+                        setLoginPassword('');
+                        setLoginError('');
+                        setTab('login');
+                      }}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-700"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>Masuk dengan Password Baru</span>
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleForgotPasswordSubmit} className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="forgot-admin-username"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                      >
+                        Username Admin Sekolah
+                      </label>
+                      <input
+                        id="forgot-admin-username"
+                        data-testid="forgot-username-input"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={forgotUsername}
+                        onChange={(e) => setForgotUsername(e.target.value)}
+                        placeholder="Masukkan username admin sekolah"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="forgot-school-npsn"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                      >
+                        NPSN Sekolah
+                      </label>
+                      <div className="relative mt-1">
+                        <Building2 className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                        <input
+                          id="forgot-school-npsn"
+                          data-testid="forgot-npsn-input"
+                          type="text"
+                          required
+                          inputMode="numeric"
+                          value={forgotNpsn}
+                          onChange={(e) =>
+                            setForgotNpsn(e.target.value.replace(/\D/g, '').slice(0, 16))
+                          }
+                          placeholder="Contoh: 10402920"
+                          className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-3 pl-9 font-mono text-sm text-slate-900 tabular-nums placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="forgot-new-password"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                      >
+                        Password Baru (min. 6 karakter)
+                      </label>
+                      <div className="relative mt-1">
+                        <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                        <input
+                          id="forgot-new-password"
+                          data-testid="forgot-new-password-input"
+                          type={showForgotPass ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete="new-password"
+                          value={forgotNewPassword}
+                          onChange={(e) => setForgotNewPassword(e.target.value)}
+                          placeholder="Masukkan password baru"
+                          className="w-full rounded-lg border border-slate-200 bg-white py-2 pr-10 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowForgotPass((v) => !v)}
+                          aria-label={showForgotPass ? 'Sembunyikan password' : 'Lihat password'}
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          {showForgotPass ? (
+                            <EyeOff className="h-4 w-4" />
+                          ) : (
+                            <Eye className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="forgot-confirm-password"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                      >
+                        Konfirmasi Password Baru
+                      </label>
+                      <input
+                        id="forgot-confirm-password"
+                        data-testid="forgot-confirm-password-input"
+                        type={showForgotPass ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={forgotConfirmPassword}
+                        onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                        placeholder="Ulangi password baru"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      data-testid="forgot-password-submit-btn"
+                      disabled={forgotLoading}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-60"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                      <span>{forgotLoading ? 'Memverifikasi...' : 'Atur Ulang Password'}</span>
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
 
             {/* VIEW 2: Daftar Sekolah Baru */}

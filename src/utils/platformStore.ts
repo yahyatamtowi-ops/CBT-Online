@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  IncomingMessageSoundPreset,
   ManagedSchoolRecord,
   PlatformAuditEntry,
   PlatformPublicStatus,
   PlatformSettings,
+  ProPaymentReceiptData,
   ProRequestSubmitInput,
   ProUpgradeRequest,
   PublicSchoolInfo,
@@ -47,9 +49,12 @@ import {
   isValidThemeFont,
   isValidThemeMode,
   REGULAR_LIMITS,
+  validateNotificationAudioDataUrl,
   validatePlatformLogoDataUrl,
   validateQrisImageDataUrl,
+  validateSuperAdminSignaturePngDataUrl,
 } from './proEntitlements.ts';
+import { isValidIncomingMessageSoundPreset } from './notificationSound.ts';
 import {
   DEFAULT_SUPER_ADMIN_EMAIL,
   getAuthorizedSuperAdminEmails,
@@ -212,6 +217,11 @@ function createInitialRegistry(): PlatformRegistryFile {
       platformThemeAccent: DEFAULT_THEME_ACCENT,
       platformFontFamily: DEFAULT_THEME_FONT,
       platformBackgroundAnimation: DEFAULT_BACKGROUND_ANIMATION,
+      superAdminSignaturePng: '',
+      superAdminSignatureName: '',
+      incomingMessageSoundPreset: 'chime',
+      incomingMessageSoundDataUrl: '',
+      incomingMessageSoundName: '',
     },
     schools: [
       {
@@ -299,6 +309,83 @@ function decodeBase64Url(segment: string): Buffer {
   return Buffer.from(normalized + pad, 'base64');
 }
 
+function sanitizeProPaymentReceipt(raw: unknown): ProPaymentReceiptData | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Partial<ProPaymentReceiptData>;
+  if (
+    typeof r.receiptNumber !== 'string' ||
+    !r.receiptNumber.trim() ||
+    typeof r.requestId !== 'string' ||
+    !r.requestId.trim() ||
+    typeof r.schoolId !== 'string' ||
+    !r.schoolId.trim()
+  ) {
+    return undefined;
+  }
+  const logoStr = typeof r.platformLogoUrl === 'string' ? r.platformLogoUrl.trim() : '';
+  const sigStr =
+    typeof r.superAdminSignaturePng === 'string' &&
+    validateSuperAdminSignaturePngDataUrl(r.superAdminSignaturePng).ok
+      ? r.superAdminSignaturePng.trim()
+      : '';
+  return {
+    receiptNumber: r.receiptNumber.trim().slice(0, 64),
+    requestId: r.requestId.trim().slice(0, 80),
+    issuedAt:
+      typeof r.issuedAt === 'string' && Number.isFinite(Date.parse(r.issuedAt))
+        ? r.issuedAt
+        : new Date().toISOString(),
+    approvedBy: String(r.approvedBy || 'Super Admin Pusat').trim().slice(0, 120),
+    schoolId: r.schoolId.trim().slice(0, 120),
+    schoolName: String(r.schoolName || 'Sekolah').trim().slice(0, 140),
+    npsn: String(r.npsn || '').trim().slice(0, 32),
+    schoolSlug: typeof r.schoolSlug === 'string' ? r.schoolSlug.trim().slice(0, 120) : undefined,
+    planName: String(r.planName || 'Mode Pro').trim().slice(0, 120),
+    tierLabel: typeof r.tierLabel === 'string' ? r.tierLabel.trim().slice(0, 120) : undefined,
+    durationMonths:
+      typeof r.durationMonths === 'number' && Number.isFinite(r.durationMonths)
+        ? Math.max(1, Math.min(60, Math.round(r.durationMonths)))
+        : 1,
+    maxStudentsQuota:
+      typeof r.maxStudentsQuota === 'number' && Number.isFinite(r.maxStudentsQuota)
+        ? Math.max(50, Math.min(50000, Math.round(r.maxStudentsQuota)))
+        : 2000,
+    originalAmountIdr:
+      typeof r.originalAmountIdr === 'number' && Number.isFinite(r.originalAmountIdr)
+        ? Math.max(0, Math.round(r.originalAmountIdr))
+        : 0,
+    discountAmountIdr:
+      typeof r.discountAmountIdr === 'number' && Number.isFinite(r.discountAmountIdr)
+        ? Math.max(0, Math.round(r.discountAmountIdr))
+        : 0,
+    finalAmountIdr:
+      typeof r.finalAmountIdr === 'number' && Number.isFinite(r.finalAmountIdr)
+        ? Math.max(0, Math.round(r.finalAmountIdr))
+        : 0,
+    appliedPromoCode:
+      typeof r.appliedPromoCode === 'string' ? r.appliedPromoCode.trim().slice(0, 40) : undefined,
+    appliedPromoTitle:
+      typeof r.appliedPromoTitle === 'string' ? r.appliedPromoTitle.trim().slice(0, 120) : undefined,
+    paymentMethod: String(r.paymentMethod || 'Transfer Bank').trim().slice(0, 80),
+    senderName: String(r.senderName || '-').trim().slice(0, 120),
+    proActivatedAt:
+      typeof r.proActivatedAt === 'string' && Number.isFinite(Date.parse(r.proActivatedAt))
+        ? r.proActivatedAt
+        : new Date().toISOString(),
+    proExpiresAt:
+      typeof r.proExpiresAt === 'string' && Number.isFinite(Date.parse(r.proExpiresAt))
+        ? r.proExpiresAt
+        : new Date().toISOString(),
+    platformName: String(r.platformName || 'CerdasExam CBT').trim().slice(0, 80),
+    platformLogoUrl: logoStr || undefined,
+    superAdminSignaturePng: sigStr || undefined,
+    superAdminSignatureName:
+      typeof r.superAdminSignatureName === 'string'
+        ? r.superAdminSignatureName.trim().slice(0, 120)
+        : undefined,
+  };
+}
+
 function sanitizeSupportMessages(raw: unknown): SupportChatMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: SupportChatMessage[] = [];
@@ -315,6 +402,7 @@ function sanitizeSupportMessages(raw: unknown): SupportChatMessage[] {
     ) {
       continue;
     }
+    const receipt = sanitizeProPaymentReceipt(m.receipt);
     out.push({
       id: m.id.trim().slice(0, 80),
       schoolId: m.schoolId.trim().slice(0, 120),
@@ -329,6 +417,7 @@ function sanitizeSupportMessages(raw: unknown): SupportChatMessage[] {
           : new Date().toISOString(),
       readBySuperAdmin: Boolean(m.readBySuperAdmin),
       readBySchoolAdmin: Boolean(m.readBySchoolAdmin),
+      ...(receipt ? { receipt } : {}),
     });
   }
   return out.slice(-1500);
@@ -1051,6 +1140,83 @@ export class PlatformRegistryStore {
     };
   }
 
+  /**
+   * Self-service password recovery for School Admin verified by exact Username + NPSN match.
+   * Uses scrypt hashing and returns generic mismatch errors to prevent account enumeration.
+   */
+  public recoverSchoolAdminPassword(payload: {
+    username: string;
+    npsn: string;
+    newPassword: string;
+  }):
+    | { ok: true; schoolName: string; username: string; npsn: string }
+    | { ok: false; status: number; error: string } {
+    const cleanUser = String(payload.username || '').trim().toLowerCase();
+    const cleanNpsn = String(payload.npsn || '').replace(/\s+/g, '').trim();
+    const nextPass = String(payload.newPassword || '');
+
+    if (!cleanUser || !cleanNpsn) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Username Admin Sekolah dan NPSN Sekolah wajib diisi.',
+      };
+    }
+    if (!isValidNpsn(cleanNpsn)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'NPSN harus berupa angka 6–16 digit yang valid.',
+      };
+    }
+    if (nextPass.length < 6 || nextPass.length > 128) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Password baru minimal 6 karakter (maksimal 128 karakter).',
+      };
+    }
+
+    const matchedSchool = this.data.schools.find(
+      (s) => s.npsn === cleanNpsn && s.adminUsername.toLowerCase() === cleanUser
+    );
+    if (!matchedSchool) {
+      return {
+        ok: false,
+        status: 400,
+        error:
+          'Username atau NPSN sekolah tidak cocok. Periksa kembali data Anda atau hubungi Super Admin Pusat.',
+      };
+    }
+    if (matchedSchool.status === 'rejected' || matchedSchool.status === 'suspended') {
+      return {
+        ok: false,
+        status: 403,
+        error:
+          'Akun sekolah ini sedang ditangguhkan atau ditolak. Hubungi Super Admin Pusat untuk bantuan.',
+      };
+    }
+
+    matchedSchool.adminPasswordHash = hashPasswordScrypt(nextPass);
+    matchedSchool.updatedAt = new Date().toISOString();
+
+    this.addAudit(
+      'school_admin',
+      matchedSchool.adminDisplayName || matchedSchool.adminUsername,
+      'Pemulihan Password Admin Sekolah (Lupa Password)',
+      `Password Admin Sekolah (${matchedSchool.adminUsername}) untuk ${matchedSchool.schoolName} (NPSN ${matchedSchool.npsn}) diperbarui melalui fitur Lupa Password.`,
+      matchedSchool.id
+    );
+    this.persist();
+
+    return {
+      ok: true,
+      schoolName: matchedSchool.schoolName,
+      username: matchedSchool.adminUsername,
+      npsn: matchedSchool.npsn,
+    };
+  }
+
   public getSuperAdminOverview(activeSession?: VerifiedBearerSession): SuperAdminOverviewPayload {
     this.reconcileExpiredProSubscriptions();
     const envCfg = this.getEnvSuperAdmin();
@@ -1389,69 +1555,222 @@ export class PlatformRegistryStore {
   public reviewProUpgradeRequest(
     requestId: string,
     payload: {
-      status: 'approved' | 'rejected';
+      status: 'approved' | 'rejected' | 'cancelled';
       rejectionReason?: string;
+      cancelReason?: string;
       durationMonths?: number;
       maxStudents?: number;
     },
     actorName: string
   ):
-    | { ok: true; request: ProUpgradeRequest; school?: ManagedSchoolRecord }
+    | {
+        ok: true;
+        request: ProUpgradeRequest;
+        school?: ManagedSchoolRecord;
+        supportMessage?: SupportChatMessage;
+      }
     | { ok: false; status: number; error: string } {
     const reqItem = this.data.proRequests.find((r) => r.id === requestId);
     if (!reqItem) {
       return { ok: false, status: 404, error: 'Pengajuan Mode Pro tidak ditemukan.' };
     }
-    if (payload.status !== 'approved' && payload.status !== 'rejected') {
+    if (
+      payload.status !== 'approved' &&
+      payload.status !== 'rejected' &&
+      payload.status !== 'cancelled'
+    ) {
       return { ok: false, status: 400, error: 'Status konfirmasi Mode Pro tidak valid.' };
     }
 
     const now = new Date();
     const nowIso = now.toISOString();
+    const targetSchool = this.data.schools.find((s) => s.id === reqItem.schoolId);
+    let supportMessage: SupportChatMessage | undefined;
+
+    if (payload.status === 'cancelled') {
+      if (reqItem.status !== 'approved') {
+        return {
+          ok: false,
+          status: 400,
+          error: 'Hanya pengajuan yang sudah disetujui yang dapat dibatalkan persetujuannya.',
+        };
+      }
+      const cancelReason =
+        String(payload.cancelReason || payload.rejectionReason || '').trim().slice(0, 300) ||
+        'Persetujuan Mode Pro dibatalkan oleh Super Admin Pusat.';
+      reqItem.status = 'cancelled';
+      reqItem.cancelledAt = nowIso;
+      reqItem.cancelledBy = actorName;
+      reqItem.cancelReason = cancelReason;
+
+      const fallbackRegQuota =
+        typeof this.data.settings.regularMaxStudents === 'number' &&
+        Number.isFinite(this.data.settings.regularMaxStudents) &&
+        this.data.settings.regularMaxStudents >= 10
+          ? Math.round(this.data.settings.regularMaxStudents)
+          : REGULAR_LIMITS.maxStudents;
+
+      if (targetSchool) {
+        targetSchool.proStatus = 'free';
+        targetSchool.proPlanId = undefined;
+        targetSchool.proPlanName = undefined;
+        targetSchool.proActivatedAt = undefined;
+        targetSchool.proExpiresAt = undefined;
+        targetSchool.maxStudents = fallbackRegQuota;
+        targetSchool.updatedAt = nowIso;
+      }
+
+      // Send real-time cancellation notice into the school's support chat
+      supportMessage = {
+        id: `chat-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        schoolId: reqItem.schoolId,
+        schoolName: reqItem.schoolName,
+        npsn: reqItem.npsn,
+        senderRole: 'super_admin',
+        senderName: (actorName || 'Super Admin Pusat').trim().slice(0, 120),
+        body: `Pemberitahuan dari Super Admin Pusat:\nPersetujuan akses Mode Pro (${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}) untuk ${reqItem.schoolName} telah dibatalkan.\n\nAlasan: ${cancelReason}\nStatus sekolah Anda dikembalikan ke Mode Reguler (kuota ${fallbackRegQuota} siswa). Silakan hubungi kami melalui chat ini apabila memerlukan klarifikasi lebih lanjut.`,
+        createdAt: nowIso,
+        readBySuperAdmin: true,
+        readBySchoolAdmin: false,
+      };
+      this.data.supportMessages = [...(this.data.supportMessages || []), supportMessage].slice(-1500);
+
+      this.addAudit(
+        'super_admin',
+        actorName,
+        'Batal Setujui Mode Pro',
+        `Persetujuan Mode Pro (${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}) untuk ${reqItem.schoolName} dibatalkan. Sekolah dikembalikan ke Mode Reguler (kuota ${fallbackRegQuota} siswa). Alasan: ${cancelReason}`,
+        reqItem.schoolId
+      );
+
+      this.persist();
+      return {
+        ok: true,
+        request: reqItem,
+        school: targetSchool ? toManagedSchoolRecord(targetSchool) : undefined,
+        supportMessage,
+      };
+    }
+
     reqItem.status = payload.status;
     reqItem.reviewedAt = nowIso;
     reqItem.reviewedBy = actorName;
 
-    const targetSchool = this.data.schools.find((s) => s.id === reqItem.schoolId);
-
     if (payload.status === 'approved') {
       reqItem.rejectionReason = undefined;
-      if (targetSchool) {
-        const plan = getProPlanById(reqItem.planId, this.data.settings);
-        const months =
-          typeof payload.durationMonths === 'number' && Number.isFinite(payload.durationMonths)
-            ? Math.max(1, Math.min(60, Math.round(payload.durationMonths)))
-            : reqItem.durationMonths || 1;
-        const baseDate =
-          targetSchool.proExpiresAt && Date.parse(targetSchool.proExpiresAt) > now.getTime()
-            ? new Date(targetSchool.proExpiresAt)
-            : new Date(now.getTime());
-        baseDate.setMonth(baseDate.getMonth() + months);
+      reqItem.cancelledAt = undefined;
+      reqItem.cancelledBy = undefined;
+      reqItem.cancelReason = undefined;
 
+      const plan = getProPlanById(reqItem.planId, this.data.settings);
+      const months =
+        typeof payload.durationMonths === 'number' && Number.isFinite(payload.durationMonths)
+          ? Math.max(1, Math.min(60, Math.round(payload.durationMonths)))
+          : reqItem.durationMonths || 1;
+      const baseDate =
+        targetSchool?.proExpiresAt && Date.parse(targetSchool.proExpiresAt) > now.getTime()
+          ? new Date(targetSchool.proExpiresAt)
+          : new Date(now.getTime());
+      baseDate.setMonth(baseDate.getMonth() + months);
+
+      const quotaTarget =
+        typeof payload.maxStudents === 'number' && Number.isFinite(payload.maxStudents)
+          ? Math.max(50, Math.min(50000, Math.round(payload.maxStudents)))
+          : typeof reqItem.maxStudentsQuota === 'number' &&
+              Number.isFinite(reqItem.maxStudentsQuota) &&
+              reqItem.maxStudentsQuota >= 50
+            ? Math.min(50000, Math.round(reqItem.maxStudentsQuota))
+            : Math.max(targetSchool?.maxStudents || 72, plan?.maxStudentsQuota || 2000);
+
+      const activatedAt = targetSchool?.proActivatedAt || nowIso;
+      const expiresAt = baseDate.toISOString();
+
+      if (targetSchool) {
         targetSchool.proStatus = 'active';
         targetSchool.proPlanId = reqItem.planId;
         targetSchool.proPlanName = reqItem.tierLabel
           ? `${reqItem.planName} (${reqItem.tierLabel})`
           : reqItem.planName;
-        targetSchool.proActivatedAt = targetSchool.proActivatedAt || nowIso;
-        targetSchool.proExpiresAt = baseDate.toISOString();
-        const quotaTarget =
-          typeof payload.maxStudents === 'number' && Number.isFinite(payload.maxStudents)
-            ? Math.max(50, Math.min(50000, Math.round(payload.maxStudents)))
-            : typeof reqItem.maxStudentsQuota === 'number' &&
-                Number.isFinite(reqItem.maxStudentsQuota) &&
-                reqItem.maxStudentsQuota >= 50
-              ? Math.min(50000, Math.round(reqItem.maxStudentsQuota))
-              : Math.max(targetSchool.maxStudents || 72, plan?.maxStudentsQuota || 2000);
+        targetSchool.proActivatedAt = activatedAt;
+        targetSchool.proExpiresAt = expiresAt;
         targetSchool.maxStudents = quotaTarget;
         targetSchool.updatedAt = nowIso;
       }
+
+      // Build official payment receipt & deliver confirmation message into School Admin inbox
+      const yyyymmdd = nowIso.slice(0, 10).replace(/-/g, '');
+      const receiptSuffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const receiptNumber = `STRUK-PRO-${yyyymmdd}-${receiptSuffix}`;
+      const originalAmount =
+        typeof reqItem.originalAmountIdr === 'number' && reqItem.originalAmountIdr > 0
+          ? reqItem.originalAmountIdr
+          : reqItem.amountIdr;
+      const discountAmount =
+        typeof reqItem.discountAmountIdr === 'number' && reqItem.discountAmountIdr > 0
+          ? reqItem.discountAmountIdr
+          : Math.max(0, originalAmount - reqItem.amountIdr);
+
+      const receipt: ProPaymentReceiptData = {
+        receiptNumber,
+        requestId: reqItem.id,
+        issuedAt: nowIso,
+        approvedBy: (actorName || 'Super Admin Pusat').trim().slice(0, 120),
+        schoolId: reqItem.schoolId,
+        schoolName: reqItem.schoolName,
+        npsn: reqItem.npsn,
+        schoolSlug: reqItem.schoolSlug,
+        planName: reqItem.planName,
+        tierLabel: reqItem.tierLabel,
+        durationMonths: months,
+        maxStudentsQuota: quotaTarget,
+        originalAmountIdr: originalAmount,
+        discountAmountIdr: discountAmount,
+        finalAmountIdr: reqItem.amountIdr,
+        appliedPromoCode: reqItem.appliedPromoCode,
+        appliedPromoTitle: reqItem.appliedPromoTitle,
+        paymentMethod: reqItem.paymentMethod,
+        senderName: reqItem.senderName,
+        proActivatedAt: activatedAt,
+        proExpiresAt: expiresAt,
+        platformName: this.data.settings.platformName || 'CerdasExam CBT',
+        platformLogoUrl: this.data.settings.platformLogoUrl || undefined,
+        superAdminSignaturePng: this.data.settings.superAdminSignaturePng || undefined,
+        superAdminSignatureName:
+          (this.data.settings.superAdminSignatureName || '').trim() ||
+          (actorName || 'Super Admin Pusat').trim().slice(0, 120),
+      };
+
+      const formattedExpiry = new Date(expiresAt).toLocaleDateString('id-ID', {
+        day: '2-digit',
+        month: 'long',
+        year: 'numeric',
+      });
+      const formattedPaid = new Intl.NumberFormat('id-ID', {
+        style: 'currency',
+        currency: 'IDR',
+        maximumFractionDigits: 0,
+      }).format(reqItem.amountIdr);
+
+      supportMessage = {
+        id: `chat-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`,
+        schoolId: reqItem.schoolId,
+        schoolName: reqItem.schoolName,
+        npsn: reqItem.npsn,
+        senderRole: 'super_admin',
+        senderName: (actorName || 'Super Admin Pusat').trim().slice(0, 120),
+        body: `Konfirmasi Resmi dari Super Admin Pusat:\nPermintaan aktivasi Mode Pro untuk ${reqItem.schoolName} telah DISETUJUI dan AKTIF!\n\n• Paket: ${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''} (${months} bulan)\n• Kuota Maksimal Siswa: ${quotaTarget.toLocaleString('id-ID')} siswa\n• Total Pembayaran: ${formattedPaid}\n• Berlaku hingga: ${formattedExpiry}\n• No. Struk: ${receiptNumber}\n\nStruk Bukti Pembayaran resmi dari Master Admin telah dilampirkan di bawah ini dan dapat langsung diunduh dalam format PDF.`,
+        createdAt: nowIso,
+        readBySuperAdmin: true,
+        readBySchoolAdmin: false,
+        receipt,
+      };
+      this.data.supportMessages = [...(this.data.supportMessages || []), supportMessage].slice(-1500);
 
       this.addAudit(
         'super_admin',
         actorName,
         'Konfirmasi Mode Pro Aktif',
-        `Mode Pro (${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}) untuk ${reqItem.schoolName} disetujui dan diaktifkan.`,
+        `Mode Pro (${reqItem.planName}${reqItem.tierLabel ? ` — ${reqItem.tierLabel}` : ''}) untuk ${reqItem.schoolName} disetujui dan diaktifkan. Struk ${receiptNumber} dikirim ke Admin Sekolah.`,
         reqItem.schoolId
       );
     } else {
@@ -1476,6 +1795,7 @@ export class PlatformRegistryStore {
       ok: true,
       request: reqItem,
       school: targetSchool ? toManagedSchoolRecord(targetSchool) : undefined,
+      supportMessage,
     };
   }
 
@@ -1581,6 +1901,31 @@ export class PlatformRegistryStore {
       const logoCheck = validatePlatformLogoDataUrl(patch.platformLogoUrl);
       if (!logoCheck.ok) {
         return { ok: false, status: 400, error: logoCheck.error || 'Logo aplikasi tidak valid.' };
+      }
+    }
+
+    if (typeof patch.superAdminSignaturePng === 'string' && patch.superAdminSignaturePng.trim()) {
+      const sigCheck = validateSuperAdminSignaturePngDataUrl(patch.superAdminSignaturePng);
+      if (!sigCheck.ok) {
+        return {
+          ok: false,
+          status: 400,
+          error: sigCheck.error || 'Tanda tangan Super Admin harus berupa file PNG.',
+        };
+      }
+    }
+
+    if (
+      typeof patch.incomingMessageSoundDataUrl === 'string' &&
+      patch.incomingMessageSoundDataUrl.trim()
+    ) {
+      const audioCheck = validateNotificationAudioDataUrl(patch.incomingMessageSoundDataUrl);
+      if (!audioCheck.ok) {
+        return {
+          ok: false,
+          status: 400,
+          error: audioCheck.error || 'File nada notifikasi audio tidak valid.',
+        };
       }
     }
 
@@ -1776,6 +2121,27 @@ export class PlatformRegistryStore {
       platformBackgroundAnimation: isValidBackgroundAnimation(patch.platformBackgroundAnimation)
         ? patch.platformBackgroundAnimation
         : this.data.settings.platformBackgroundAnimation || DEFAULT_BACKGROUND_ANIMATION,
+      superAdminSignaturePng:
+        typeof patch.superAdminSignaturePng === 'string'
+          ? patch.superAdminSignaturePng.trim()
+          : this.data.settings.superAdminSignaturePng || '',
+      superAdminSignatureName:
+        typeof patch.superAdminSignatureName === 'string'
+          ? patch.superAdminSignatureName.trim().slice(0, 120)
+          : this.data.settings.superAdminSignatureName || '',
+      incomingMessageSoundPreset: isValidIncomingMessageSoundPreset(
+        patch.incomingMessageSoundPreset
+      )
+        ? (patch.incomingMessageSoundPreset as IncomingMessageSoundPreset)
+        : this.data.settings.incomingMessageSoundPreset || 'chime',
+      incomingMessageSoundDataUrl:
+        typeof patch.incomingMessageSoundDataUrl === 'string'
+          ? patch.incomingMessageSoundDataUrl.trim()
+          : this.data.settings.incomingMessageSoundDataUrl || '',
+      incomingMessageSoundName:
+        typeof patch.incomingMessageSoundName === 'string'
+          ? patch.incomingMessageSoundName.trim().slice(0, 120)
+          : this.data.settings.incomingMessageSoundName || '',
     };
     // Keep legacy min-price / max-quota summary fields aligned when proQuotaTiers was updated directly
     if (Array.isArray(patch.proQuotaTiers) && next.proQuotaTiers && next.proQuotaTiers.length > 0) {

@@ -770,6 +770,62 @@ export function validatePlatformLogoDataUrl(dataUrl: string): { ok: boolean; err
   return { ok: true };
 }
 
+/**
+ * Strictly validates Super Admin signature upload: PNG only, 32 B – 2 MB.
+ */
+export function validateSuperAdminSignaturePngDataUrl(
+  dataUrl: string
+): { ok: boolean; error?: string } {
+  const trimmed = (dataUrl || '').trim();
+  if (!trimmed) return { ok: true }; // empty removes signature
+  const match = /^data:(image\/png);base64,([A-Za-z0-9+/=]+)$/.exec(trimmed);
+  if (!match) {
+    return {
+      ok: false,
+      error: 'Tanda tangan Super Admin wajib berformat file PNG (.png) yang valid.',
+    };
+  }
+  const b64 = match[2];
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes < 32 || approxBytes > 2 * 1024 * 1024) {
+    return {
+      ok: false,
+      error: 'Ukuran file tanda tangan PNG harus antara 32 byte hingga maksimal 2 MB.',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Validates custom incoming message notification audio upload (MP3, WAV, OGG, M4A, AAC, WebM, max 1.5 MB).
+ */
+export function validateNotificationAudioDataUrl(
+  dataUrl: string
+): { ok: boolean; error?: string } {
+  const trimmed = (dataUrl || '').trim();
+  if (!trimmed) return { ok: true }; // empty resets custom audio
+  const match =
+    /^data:(audio\/(?:mpeg|mp3|wav|x-wav|wave|ogg|mp4|x-m4a|aac|webm));base64,([A-Za-z0-9+/=]+)$/.exec(
+      trimmed
+    );
+  if (!match) {
+    return {
+      ok: false,
+      error:
+        'File nada notifikasi harus berformat audio MP3, WAV, OGG, M4A, AAC, atau WebM yang valid.',
+    };
+  }
+  const b64 = match[2];
+  const approxBytes = Math.floor((b64.length * 3) / 4);
+  if (approxBytes < 64 || approxBytes > Math.round(1.5 * 1024 * 1024)) {
+    return {
+      ok: false,
+      error: 'Ukuran file nada notifikasi harus antara 64 byte hingga maksimal 1,5 MB.',
+    };
+  }
+  return { ok: true };
+}
+
 export function applyThemeAndFontToDocument(theme: Required<ThemeConfig>): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;

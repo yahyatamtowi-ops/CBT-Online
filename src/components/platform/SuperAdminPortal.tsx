@@ -22,10 +22,12 @@ import {
   LogOut,
   MessageSquare,
   Palette,
+  PenTool,
   Percent,
   Plus,
   QrCode,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -74,10 +76,13 @@ import {
   applyThemeAndFontToDocument,
   validatePlatformLogoDataUrl,
   validateQrisImageDataUrl,
+  validateSuperAdminSignaturePngDataUrl,
 } from '../../utils/proEntitlements';
+import type { NotificationSoundConfig } from '../../utils/notificationSound';
 import { AuditBackupPanel } from '../admin/AuditBackupPanel';
 import { FullscreenToggleButton } from '../FullscreenToggleButton';
 import { ScrollToTopButton } from '../ScrollToTopButton';
+import { NotificationSoundSettingsCard } from '../support/NotificationSoundSettingsCard';
 import { SupportChatPanel } from '../support/SupportChatPanel';
 import { SupportMailBar } from '../support/SupportMailBar';
 import { ThemeFontSelector } from '../ThemeFontSelector';
@@ -174,9 +179,13 @@ export function SuperAdminPortal() {
   const [statusFilter, setStatusFilter] = useState<'all' | SchoolApprovalStatus>('all');
 
   // Mode Pro review state
-  const [proFilter, setProFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [proFilter, setProFilter] = useState<
+    'all' | 'pending' | 'approved' | 'rejected' | 'cancelled'
+  >('all');
   const [rejectingProId, setRejectingProId] = useState<string | null>(null);
   const [rejectProReason, setRejectProReason] = useState('');
+  const [cancellingProId, setCancellingProId] = useState<string | null>(null);
+  const [cancelProReason, setCancelProReason] = useState('');
   const [previewProProof, setPreviewProProof] = useState<{
     proof: ProPaymentProofMeta;
     title: string;
@@ -649,6 +658,92 @@ export function SuperAdminPortal() {
     await loadOverview();
   };
 
+  const handleSuperAdminSignatureUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !settingsForm) return;
+    if (file.type !== 'image/png' && !file.name.toLowerCase().endsWith('.png')) {
+      showToast('error', 'Tanda tangan Super Admin wajib berformat file PNG (.png).');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('error', 'Ukuran file tanda tangan PNG maksimal 2 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      const check = validateSuperAdminSignaturePngDataUrl(dataUrl);
+      if (!check.ok) {
+        showToast('error', check.error || 'File tanda tangan PNG tidak valid.');
+        return;
+      }
+      setSettingsForm((prev) =>
+        prev ? { ...prev, superAdminSignaturePng: dataUrl } : prev
+      );
+      setSavingSettings(true);
+      const res = await updatePlatformSettings({
+        superAdminSignaturePng: dataUrl,
+        superAdminSignatureName:
+          settingsForm.superAdminSignatureName ||
+          superAdminSession?.displayName ||
+          'Super Admin Pusat',
+      });
+      setSavingSettings(false);
+      if (!res.ok) {
+        showToast('error', res.error || 'Gagal menyimpan tanda tangan Super Admin.');
+        return;
+      }
+      showToast(
+        'success',
+        'Tanda tangan Super Admin (PNG) berhasil disimpan dan akan tampil pada Struk Bukti Pembayaran PDF.'
+      );
+      await loadOverview();
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveSuperAdminSignature = async () => {
+    if (!settingsForm) return;
+    setSettingsForm((prev) => (prev ? { ...prev, superAdminSignaturePng: '' } : prev));
+    setSavingSettings(true);
+    const res = await updatePlatformSettings({ superAdminSignaturePng: '' });
+    setSavingSettings(false);
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal menghapus tanda tangan Super Admin.');
+      return;
+    }
+    showToast('success', 'Tanda tangan Super Admin telah dihapus.');
+    await loadOverview();
+  };
+
+  const handlePlatformNotificationSoundChange = async (next: NotificationSoundConfig) => {
+    if (!settingsForm) return;
+    setSettingsForm((prev) =>
+      prev
+        ? {
+            ...prev,
+            incomingMessageSoundPreset: next.preset,
+            incomingMessageSoundDataUrl: next.customDataUrl,
+            incomingMessageSoundName: next.customFileName,
+          }
+        : prev
+    );
+    setSavingSettings(true);
+    const res = await updatePlatformSettings({
+      incomingMessageSoundPreset: next.preset,
+      incomingMessageSoundDataUrl: next.customDataUrl,
+      incomingMessageSoundName: next.customFileName,
+    });
+    setSavingSettings(false);
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal menyimpan nada notifikasi pesan masuk.');
+      return;
+    }
+    showToast('success', 'Pengaturan nada notifikasi pesan masuk berhasil disimpan.');
+    await loadOverview();
+  };
+
   const handleSavePricingOrPromoSettings = async (
     patch: Partial<PlatformSettings>,
     successMsg: string
@@ -797,7 +892,28 @@ export function SuperAdminPortal() {
     }
     showToast(
       'success',
-      `Mode Pro (${reqItem.planName}) untuk ${reqItem.schoolName} berhasil dikonfirmasi & diaktifkan.`
+      `Mode Pro (${reqItem.planName}) untuk ${reqItem.schoolName} disetujui. Konfirmasi & Struk Pembayaran PDF otomatis dikirim ke Admin Sekolah.`
+    );
+    await loadOverview();
+  };
+
+  const handleCancelApproveProRequest = async (reqItem: ProUpgradeRequest) => {
+    setBusyId(reqItem.id);
+    const res = await reviewProUpgradeRequest(reqItem.id, {
+      status: 'cancelled',
+      cancelReason:
+        cancelProReason.trim() || 'Persetujuan Mode Pro dibatalkan oleh Super Admin Pusat.',
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal membatalkan persetujuan Mode Pro.');
+      return;
+    }
+    setCancellingProId(null);
+    setCancelProReason('');
+    showToast(
+      'success',
+      `Persetujuan Mode Pro untuk ${reqItem.schoolName} berhasil dibatalkan. Sekolah dikembalikan ke Mode Reguler.`
     );
     await loadOverview();
   };
@@ -1786,6 +1902,7 @@ export function SuperAdminPortal() {
                             ['all', 'Semua'],
                             ['pending', 'Menunggu'],
                             ['approved', 'Disetujui'],
+                            ['cancelled', 'Dibatalkan'],
                             ['rejected', 'Ditolak'],
                           ] as const
                         ).map(([key, label]) => (
@@ -1821,6 +1938,7 @@ export function SuperAdminPortal() {
                       <div className="space-y-3">
                         {filteredProRequests.map((reqItem) => {
                           const isRejecting = rejectingProId === reqItem.id;
+                          const isCancelling = cancellingProId === reqItem.id;
                           return (
                             <div
                               key={reqItem.id}
@@ -1840,6 +1958,11 @@ export function SuperAdminPortal() {
                                       <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
                                         <CheckCircle2 className="h-3.5 w-3.5" />
                                         Disetujui & Aktif
+                                      </span>
+                                    ) : reqItem.status === 'cancelled' ? (
+                                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                                        <RotateCcw className="h-3.5 w-3.5" />
+                                        Persetujuan Dibatalkan
                                       </span>
                                     ) : reqItem.status === 'rejected' ? (
                                       <span className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 dark:text-rose-400">
@@ -1895,6 +2018,15 @@ export function SuperAdminPortal() {
                                   {reqItem.status === 'rejected' && reqItem.rejectionReason && (
                                     <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
                                       <strong>Alasan Penolakan:</strong> {reqItem.rejectionReason}
+                                    </div>
+                                  )}
+
+                                  {reqItem.status === 'cancelled' && (
+                                    <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                                      <strong>Persetujuan Dibatalkan:</strong>{' '}
+                                      {reqItem.cancelReason ||
+                                        'Status sekolah dikembalikan ke Mode Reguler.'}
+                                      {reqItem.cancelledBy ? ` (oleh ${reqItem.cancelledBy})` : ''}
                                     </div>
                                   )}
                                 </div>
@@ -1982,6 +2114,68 @@ export function SuperAdminPortal() {
                                       >
                                         <XCircle className="h-4 w-4" />
                                         <span>Tolak</span>
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {/* Cancel Approval Action Row ("Batal Setujui") for Approved Requests */}
+                              {reqItem.status === 'approved' && (
+                                <div className="mt-4 border-t border-slate-100 pt-3.5 dark:border-slate-800">
+                                  {isCancelling ? (
+                                    <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-3 dark:border-amber-900/60 dark:bg-amber-950/30">
+                                      <label className="block text-xs font-semibold text-amber-900 dark:text-amber-200">
+                                        Konfirmasi Batal Setujui — Sekolah akan dikembalikan ke Mode Reguler
+                                      </label>
+                                      <input
+                                        type="text"
+                                        data-testid="cancel-approve-reason-input"
+                                        value={cancelProReason}
+                                        onChange={(e) => setCancelProReason(e.target.value)}
+                                        placeholder="Alasan pembatalan persetujuan (opsional)"
+                                        className="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none dark:border-amber-800 dark:bg-slate-950 dark:text-white"
+                                      />
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <button
+                                          type="button"
+                                          data-testid="confirm-cancel-approve-btn"
+                                          disabled={busyId === reqItem.id}
+                                          onClick={() => void handleCancelApproveProRequest(reqItem)}
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+                                        >
+                                          <RotateCcw className="h-3.5 w-3.5" />
+                                          <span>Ya, Batal Setujui</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setCancellingProId(null);
+                                            setCancelProReason('');
+                                          }}
+                                          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                                        >
+                                          Tutup
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                                        Struk bukti pembayaran PDF telah dikirim ke kotak pesan Admin Sekolah.
+                                      </span>
+                                      <button
+                                        type="button"
+                                        data-testid="cancel-approve-pro-request-btn"
+                                        disabled={busyId === reqItem.id}
+                                        onClick={() => {
+                                          setCancellingProId(reqItem.id);
+                                          setCancelProReason('');
+                                        }}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-900/50"
+                                      >
+                                        <RotateCcw className="h-3.5 w-3.5" />
+                                        <span>Batal Setujui</span>
                                       </button>
                                     </div>
                                   )}
@@ -2579,6 +2773,111 @@ export function SuperAdminPortal() {
                         </div>
                       </div>
                     </div>
+
+                    {/* Upload Tanda Tangan Super Admin (Khusus PNG) untuk Struk Bukti Pembayaran PDF */}
+                    <div
+                      data-testid="superadmin-signature-card"
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-950/60"
+                    >
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+                        <div className="flex h-24 w-40 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-dashed border-slate-300 bg-white p-2 dark:border-slate-700">
+                          {settingsForm.superAdminSignaturePng ? (
+                            <img
+                              src={settingsForm.superAdminSignaturePng}
+                              alt="Tanda Tangan Super Admin"
+                              data-testid="superadmin-signature-preview"
+                              className="max-h-full max-w-full object-contain"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center gap-1 text-center text-[10px] text-slate-400">
+                              <PenTool className="h-5 w-5 text-slate-300" />
+                              <span>Belum ada TTD PNG</span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-2.5">
+                          <div>
+                            <div className="text-xs font-bold text-slate-900 dark:text-white">
+                              Tanda Tangan Super Admin (File PNG)
+                            </div>
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                              Unggah tanda tangan digital berlatar transparan berformat{' '}
+                              <strong className="font-semibold text-slate-700 dark:text-slate-300">
+                                PNG (.png)
+                              </strong>{' '}
+                              untuk dicantumkan secara otomatis pada Struk Bukti Pembayaran Mode Pro
+                              (PDF) yang dikirim ke Admin Sekolah.
+                            </p>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                              Nama Penanda Tangan di Struk
+                            </label>
+                            <input
+                              type="text"
+                              value={settingsForm.superAdminSignatureName || ''}
+                              onChange={(e) =>
+                                setSettingsForm({
+                                  ...settingsForm,
+                                  superAdminSignatureName: e.target.value,
+                                })
+                              }
+                              placeholder={superAdminSession?.displayName || 'Super Admin Pusat'}
+                              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label
+                              data-testid="upload-superadmin-signature-label"
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-900/60"
+                            >
+                              <Upload className="h-3.5 w-3.5" />
+                              <span>
+                                {settingsForm.superAdminSignaturePng
+                                  ? 'Ganti Tanda Tangan (PNG)'
+                                  : 'Unggah Tanda Tangan (PNG)'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/png,.png"
+                                data-testid="upload-superadmin-signature-input"
+                                onChange={handleSuperAdminSignatureUpload}
+                                disabled={savingSettings}
+                                className="sr-only"
+                              />
+                            </label>
+                            {settingsForm.superAdminSignaturePng && (
+                              <button
+                                type="button"
+                                data-testid="remove-superadmin-signature-btn"
+                                disabled={savingSettings}
+                                onClick={() => void handleRemoveSuperAdminSignature()}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                                <span>Hapus TTD</span>
+                              </button>
+                            )}
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                              Khusus PNG · Maks. 2 MB
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Pengaturan Nada Notifikasi Pesan Masuk (Preset / Upload File Audio) */}
+                    <NotificationSoundSettingsCard
+                      config={{
+                        preset: settingsForm.incomingMessageSoundPreset || 'chime',
+                        customDataUrl: settingsForm.incomingMessageSoundDataUrl || '',
+                        customFileName: settingsForm.incomingMessageSoundName || '',
+                      }}
+                      saving={savingSettings}
+                      onChange={handlePlatformNotificationSoundChange}
+                    />
 
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">

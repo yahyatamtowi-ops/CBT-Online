@@ -16,6 +16,96 @@
     "proQuotaMonthly": 2000,
     "proQuotaSemester": 3500,
     "proQuotaAnnual": 5000,
+    "proQuotaTiers": [
+      {
+        "id": "pro_monthly_150",
+        "planId": "pro_monthly",
+        "label": "Starter 150 Siswa",
+        "maxStudentsQuota": 150,
+        "priceIdr": 130000
+      },
+      {
+        "id": "pro_monthly_500",
+        "planId": "pro_monthly",
+        "label": "Standar 500 Siswa",
+        "maxStudentsQuota": 500,
+        "priceIdr": 149000,
+        "badge": "Populer"
+      },
+      {
+        "id": "pro_monthly_1000",
+        "planId": "pro_monthly",
+        "label": "Menengah 1.000 Siswa",
+        "maxStudentsQuota": 1000,
+        "priceIdr": 199000
+      },
+      {
+        "id": "pro_monthly_2000",
+        "planId": "pro_monthly",
+        "label": "Besar 2.000 Siswa",
+        "maxStudentsQuota": 2000,
+        "priceIdr": 299000
+      },
+      {
+        "id": "pro_semester_200",
+        "planId": "pro_semester",
+        "label": "Starter 200 Siswa",
+        "maxStudentsQuota": 200,
+        "priceIdr": 550000
+      },
+      {
+        "id": "pro_semester_600",
+        "planId": "pro_semester",
+        "label": "Standar 600 Siswa",
+        "maxStudentsQuota": 600,
+        "priceIdr": 699000,
+        "badge": "Populer"
+      },
+      {
+        "id": "pro_semester_1500",
+        "planId": "pro_semester",
+        "label": "Menengah 1.500 Siswa",
+        "maxStudentsQuota": 1500,
+        "priceIdr": 899000
+      },
+      {
+        "id": "pro_semester_3500",
+        "planId": "pro_semester",
+        "label": "Besar 3.500 Siswa",
+        "maxStudentsQuota": 3500,
+        "priceIdr": 1299000
+      },
+      {
+        "id": "pro_annual_250",
+        "planId": "pro_annual",
+        "label": "Starter 250 Siswa",
+        "maxStudentsQuota": 250,
+        "priceIdr": 1000000
+      },
+      {
+        "id": "pro_annual_750",
+        "planId": "pro_annual",
+        "label": "Standar 750 Siswa",
+        "maxStudentsQuota": 750,
+        "priceIdr": 1199000,
+        "badge": "Terlaris"
+      },
+      {
+        "id": "pro_annual_2000",
+        "planId": "pro_annual",
+        "label": "Menengah 2.000 Siswa",
+        "maxStudentsQuota": 2000,
+        "priceIdr": 1499000
+      },
+      {
+        "id": "pro_annual_5000",
+        "planId": "pro_annual",
+        "label": "Besar 5.000 Siswa",
+        "maxStudentsQuota": 5000,
+        "priceIdr": 2199000
+      }
+    ],
+    "proPromos": [],
     "regularMaxStudents": 72,
     "regularMaxClasses": 2,
     "regularMaxTeachers": 2,
@@ -36,7 +126,12 @@
     "platformThemeMode": "dark",
     "platformThemeAccent": "cyan",
     "platformFontFamily": "manrope",
-    "platformBackgroundAnimation": "particles"
+    "platformBackgroundAnimation": "particles",
+    "superAdminSignaturePng": "",
+    "superAdminSignatureName": "",
+    "incomingMessageSoundPreset": "chime",
+    "incomingMessageSoundDataUrl": "",
+    "incomingMessageSoundName": ""
   },
   "schools": [
     {
@@ -56,17 +151,35 @@
       "contactPhone": "081200000001",
       "adminUsername": "smansakabun",
       "adminDisplayName": "Admin Sekolah SMA Negeri 1 Kabun",
-      "adminPasswordHash": "scrypt$e8523da7f803bb50c98b20c1ad6fd25e$1f0c6f70f97c6a323c3510f96b621a86afb1de4f3c7d66d0b3cec769041f76ee683136d1d4fc63fda5add083ab2d02ca7b30d631dcdeb438d2c8fd287cc847e9",
+      "adminPasswordHash": "scrypt$228370d2899de9898084d76481c515d7$ebeba0cc2c2b21ca337810b9d5614d851cddd90a9952e726a1bd19dd2e39a58f95ccf0fa2e5cc36329d1197f53378725c58d8e32009f00503bb59e9fa5d352bb",
       "notes": "Sekolah bawaan awal (Mode Reguler aktif).",
       "createdAt": "2026-12-04T05:44:30.259Z",
       "approvedAt": "2026-12-04T05:44:30.259Z",
-      "updatedAt": "2026-12-04T06:10:37.828Z",
+      "updatedAt": "2026-12-05T18:40:17.634Z",
       "isDefaultSchool": true,
       "proStatus": "free"
     }
   ],
   "proRequests": [],
   "auditLogs": [
+    {
+      "id": "paud-1796496075928-e6c743",
+      "timestamp": "2026-12-05T18:41:15.928Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796496017634-443b9a",
+      "timestamp": "2026-12-05T18:40:17.634Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Pemulihan Password Admin Sekolah (Lupa Password)",
+      "detail": "Password Admin Sekolah (smansakabun) untuk SMA Negeri 1 Kabun (NPSN 10402923) diperbarui melalui fitur Lupa Password.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
     {
       "id": "paud-1796477781577-70eb1a",
       "timestamp": "2026-12-05T13:36:21.577Z",
@@ -211,6 +324,8 @@
       "schoolId": "school-sma-negeri-1-kabun"
     }
   ],
+  "supportMessages": [],
+  "defaultSchoolDeleted": false,
   "revokedJtis": [
     {
       "jti": "5851eccc63445865b0e7f16e",
