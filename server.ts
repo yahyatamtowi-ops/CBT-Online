@@ -15,6 +15,7 @@ import { DEFAULT_SCHOOL_ID } from './src/utils/multiSchool.ts';
 import { PlatformRegistryStore, type VerifiedBearerSession } from './src/utils/platformStore.ts';
 import { verifySuperAdminGoogleIdToken } from './src/utils/googleIdTokenVerifier.ts';
 import {
+  deleteSchoolCBTSnapshot,
   readSchoolCBTSnapshot,
   sanitizeSchoolCbtId,
   writeSchoolCBTSnapshot,
@@ -472,6 +473,50 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.delete('/api/platform/school-admin/support-chat/messages/:messageId', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const rawMode =
+      typeof req.query.mode === 'string'
+        ? req.query.mode
+        : typeof req.body?.mode === 'string'
+          ? req.body.mode
+          : 'self';
+    const mode = rawMode === 'everyone' ? 'everyone' : 'self';
+    const result = platformStore.deleteSchoolSupportMessage(
+      session.schoolId,
+      req.params.messageId,
+      mode
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true, data: result.payload });
+  });
+
+  app.delete('/api/platform/school-admin/support-chat/messages', (req, res) => {
+    const session = requireSchoolAdmin(req, res);
+    if (!session || !session.schoolId) return;
+    const rawMode =
+      typeof req.query.mode === 'string'
+        ? req.query.mode
+        : typeof req.body?.mode === 'string'
+          ? req.body.mode
+          : 'self';
+    const mode = rawMode === 'sent' ? 'sent' : 'self';
+    const result = platformStore.clearSchoolSupportMessages(session.schoolId, mode);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    if (result.deletedCount > 0) emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true, deletedCount: result.deletedCount, data: result.payload });
+  });
+
   // Protected Super Admin Pusat (Master Admin) endpoints
   app.get('/api/platform/admin/overview', (req, res) => {
     const session = requireSuperAdmin(req, res);
@@ -503,6 +548,19 @@ async function startServer() {
       school: result.school,
       supportMessage: result.supportMessage,
     });
+  });
+
+  app.delete('/api/platform/admin/pro-requests/:id', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const result = platformStore.deleteProUpgradeRequest(req.params.id, session.displayName);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('pro_request_deleted');
+    res.json({ ok: true });
   });
 
   app.get('/api/platform/admin/backup', (req, res) => {
@@ -614,7 +672,13 @@ async function startServer() {
       res.status(result.status).json({ ok: false, error: result.error });
       return;
     }
+    try {
+      deleteSchoolCBTSnapshot(req.params.id);
+    } catch {
+      // Non-fatal if snapshot file does not exist
+    }
     emitPlatformLiveEvent('school_deleted');
+    emitPlatformLiveEvent('support_chat_updated');
     res.json({ ok: true });
   });
 
@@ -692,6 +756,50 @@ async function startServer() {
     }
     if (result.changed) emitPlatformLiveEvent('support_chat_updated');
     res.json({ ok: true });
+  });
+
+  app.delete('/api/platform/admin/support-chat/:schoolId/messages/:messageId', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const rawMode =
+      typeof req.query.mode === 'string'
+        ? req.query.mode
+        : typeof req.body?.mode === 'string'
+          ? req.body.mode
+          : 'self';
+    const mode = rawMode === 'everyone' ? 'everyone' : 'self';
+    const result = platformStore.deleteSuperAdminSupportMessage(
+      req.params.schoolId,
+      req.params.messageId,
+      mode
+    );
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true, data: result.inbox });
+  });
+
+  app.delete('/api/platform/admin/support-chat/:schoolId/messages', (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    const rawMode =
+      typeof req.query.mode === 'string'
+        ? req.query.mode
+        : typeof req.body?.mode === 'string'
+          ? req.body.mode
+          : 'self';
+    const mode = rawMode === 'everyone' ? 'everyone' : rawMode === 'sent' ? 'sent' : 'self';
+    const result = platformStore.clearSuperAdminSupportMessages(req.params.schoolId, mode);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    if (result.deletedCount > 0) emitPlatformLiveEvent('support_chat_updated');
+    res.json({ ok: true, deletedCount: result.deletedCount, data: result.inbox });
   });
 
   app.get('/api/live-events', (req, res) => {

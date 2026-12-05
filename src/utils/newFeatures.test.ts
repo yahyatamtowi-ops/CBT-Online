@@ -311,4 +311,205 @@ describe('Forgot Password, Pro Receipt Auto-Message, Batal Setujui, Signature PN
     });
     assert.equal(pdfName, 'Struk-Mode-Pro-SMA-Negeri-1-Kabun-STRUK-PRO-20261205-ABCD.pdf');
   });
+
+  it('cascades school deletion to Menu Mode Pro, purges legacy SMA Negeri 2 Kabun Pro entries on hydrate, and supports manual Pro request deletion', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const reg = store.registerSchool(
+      {
+        schoolName: 'SMA Negeri 2 Kabun',
+        npsn: '10409999',
+        level: 'SMA / MA',
+        city: 'Rokan Hulu',
+        province: 'Riau',
+        principalName: 'Kepala SMAN 2 Kabun',
+        contactEmail: 'admin@sman2kabun.sch.id',
+        contactPhone: '081200001111',
+        adminUsername: 'sman2kabun',
+        adminPassword: 'Password123!',
+      },
+      { autoApproveBySuperAdmin: 'Super Admin' }
+    );
+    assert.equal(reg.ok, true);
+    if (!reg.ok) return;
+
+    const proSub = store.submitProUpgradeRequest(
+      reg.school.id,
+      {
+        planId: 'pro_monthly',
+        paymentMethod: 'Transfer Bank',
+        senderName: 'Bendahara SMAN 2 Kabun',
+        proof: {
+          fileName: 'bukti.png',
+          mimeType: 'image/png',
+          dataUrl: makeValidPngDataUrl(7),
+        },
+      },
+      'Admin SMAN 2 Kabun'
+    );
+    assert.equal(proSub.ok, true);
+    if (!proSub.ok) return;
+
+    // Simulate legacy snapshot where SMA Negeri 2 Kabun still lingered in proRequests (even with cleanedLegacySma2KabunPro unset)
+    const legacySnapshot = store.exportRegistryState();
+    delete legacySnapshot.cleanedLegacySma2KabunPro;
+
+    const hydratedStore = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+    assert.equal(hydratedStore.hydrateRegistryState(legacySnapshot), true);
+    assert.equal(hydratedStore.consumeNeedsPostHydratePersist(), true);
+    assert.equal(
+      hydratedStore
+        .getSuperAdminOverview()
+        .proRequests.some((r) => r.schoolName.toLowerCase() === 'sma negeri 2 kabun'),
+      false
+    );
+
+    // Deleting a school from Direktori Sekolah cascades to Menu Mode Pro & support messages
+    const delSchool = store.deleteSchool(reg.school.id, 'Super Admin');
+    assert.equal(delSchool.ok, true);
+    assert.equal(store.getSuperAdminOverview().proRequests.length, 0);
+
+    // Manual deleteProUpgradeRequest removes a single Pro request and resets pending school to free
+    const proSubDefault = store.submitProUpgradeRequest(
+      DEFAULT_SCHOOL_ID,
+      {
+        planId: 'pro_monthly',
+        paymentMethod: 'QRIS',
+        senderName: 'Bendahara SMAN 1 Kabun',
+        proof: {
+          fileName: 'qris.png',
+          mimeType: 'image/png',
+          dataUrl: makeValidPngDataUrl(6),
+        },
+      },
+      'Admin SMAN 1 Kabun'
+    );
+    assert.equal(proSubDefault.ok, true);
+    if (!proSubDefault.ok) return;
+    assert.equal(store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun')?.proStatus, 'pending');
+
+    const delPro = store.deleteProUpgradeRequest(proSubDefault.request.id, 'Super Admin');
+    assert.equal(delPro.ok, true);
+    assert.equal(store.getSuperAdminOverview().proRequests.length, 0);
+    assert.equal(store.findPublicSchoolBySlugOrNpsn('sma-negeri-1-kabun')?.proStatus, 'free');
+  });
+
+  it('supports Hapus Pesan (self) and Hapus Pesan yang Terkirim (everyone) for both School Admin and Super Admin with strict ownership checks', () => {
+    const store = new PlatformRegistryStore({
+      dataFilePath: null,
+      getEnvSuperAdmin: () => null,
+    });
+
+    const mSchool1 = store.sendSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Pesan 1 dari Admin Sekolah',
+      'Admin SMAN 1 Kabun'
+    );
+    const mSchool2 = store.sendSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Pesan 2 dari Admin Sekolah',
+      'Admin SMAN 1 Kabun'
+    );
+    const mSuper1 = store.sendSuperAdminSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Balasan 1 dari Super Admin',
+      'Super Admin'
+    );
+    const mSuper2 = store.sendSuperAdminSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      'Balasan 2 dari Super Admin',
+      'Super Admin'
+    );
+    assert.equal(mSchool1.ok && mSchool2.ok && mSuper1.ok && mSuper2.ok, true);
+    if (!mSchool1.ok || !mSchool2.ok || !mSuper1.ok || !mSuper2.ok) return;
+
+    // 1. School Admin CANNOT delete Super Admin's message for everyone (403 Forbidden)
+    const forbiddenUnsend = store.deleteSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      mSuper1.message.id,
+      'everyone'
+    );
+    assert.equal(forbiddenUnsend.ok, false);
+    if (!forbiddenUnsend.ok) assert.equal(forbiddenUnsend.status, 403);
+
+    // 2. School Admin CAN delete their own sent message for everyone ("Hapus Pesan yang Terkirim")
+    const schoolUnsend = store.deleteSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      mSchool1.message.id,
+      'everyone'
+    );
+    assert.equal(schoolUnsend.ok, true);
+    assert.equal(
+      store.getSuperAdminSupportInbox().messagesBySchool[DEFAULT_SCHOOL_ID]?.some(
+        (m) => m.id === mSchool1.message.id
+      ),
+      false
+    );
+
+    // 3. School Admin deletes incoming Super Admin message for self -> hidden for school, still visible for Super Admin
+    const schoolDelSelf = store.deleteSchoolSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      mSuper1.message.id,
+      'self'
+    );
+    assert.equal(schoolDelSelf.ok, true);
+    if (schoolDelSelf.ok) {
+      assert.equal(
+        schoolDelSelf.payload.messages.some((m) => m.id === mSuper1.message.id),
+        false
+      );
+      assert.equal(schoolDelSelf.payload.unreadCount, 1); // only mSuper2 remains unread
+    }
+    assert.equal(
+      store.getSuperAdminSupportInbox().messagesBySchool[DEFAULT_SCHOOL_ID]?.some(
+        (m) => m.id === mSuper1.message.id
+      ),
+      true
+    );
+
+    // 4. Super Admin deletes their own sent message for everyone ("Hapus Pesan yang Terkirim")
+    const superUnsend = store.deleteSuperAdminSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      mSuper2.message.id,
+      'everyone'
+    );
+    assert.equal(superUnsend.ok, true);
+    const schoolChatAfterSuperUnsend = store.getSchoolSupportChat(DEFAULT_SCHOOL_ID);
+    assert.equal(schoolChatAfterSuperUnsend.ok, true);
+    if (schoolChatAfterSuperUnsend.ok) {
+      assert.equal(
+        schoolChatAfterSuperUnsend.payload.messages.some((m) => m.id === mSuper2.message.id),
+        false
+      );
+      assert.equal(schoolChatAfterSuperUnsend.payload.unreadCount, 0);
+    }
+
+    // 5. Super Admin deletes remaining School Admin message for self -> hidden for Super Admin, still visible for School Admin
+    const superDelSelf = store.deleteSuperAdminSupportMessage(
+      DEFAULT_SCHOOL_ID,
+      mSchool2.message.id,
+      'self'
+    );
+    assert.equal(superDelSelf.ok, true);
+    assert.equal(
+      store.getSuperAdminSupportInbox().messagesBySchool[DEFAULT_SCHOOL_ID]?.some(
+        (m) => m.id === mSchool2.message.id
+      ),
+      false
+    );
+
+    // 6. Bulk clear sent messages by School Admin removes mSchool2 permanently
+    const bulkClearSent = store.clearSchoolSupportMessages(DEFAULT_SCHOOL_ID, 'sent');
+    assert.equal(bulkClearSent.ok, true);
+    if (bulkClearSent.ok) {
+      assert.equal(bulkClearSent.deletedCount, 1);
+      assert.equal(bulkClearSent.payload.messages.length, 0);
+    }
+  });
 });

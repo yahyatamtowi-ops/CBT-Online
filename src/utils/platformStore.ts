@@ -88,6 +88,7 @@ export interface PlatformRegistryFile {
   auditLogs: PlatformAuditEntry[];
   supportMessages?: SupportChatMessage[];
   defaultSchoolDeleted?: boolean;
+  cleanedLegacySma2KabunPro?: boolean;
   revokedJtis?: RevokedSessionRecord[];
 }
 
@@ -417,10 +418,21 @@ function sanitizeSupportMessages(raw: unknown): SupportChatMessage[] {
           : new Date().toISOString(),
       readBySuperAdmin: Boolean(m.readBySuperAdmin),
       readBySchoolAdmin: Boolean(m.readBySchoolAdmin),
+      ...(m.deletedForSchoolAdmin ? { deletedForSchoolAdmin: true } : {}),
+      ...(m.deletedForSuperAdmin ? { deletedForSuperAdmin: true } : {}),
       ...(receipt ? { receipt } : {}),
     });
   }
-  return out.slice(-1500);
+  return out.filter((m) => !(m.deletedForSchoolAdmin && m.deletedForSuperAdmin)).slice(-1500);
+}
+
+function isLegacySma2KabunSchoolName(name: unknown): boolean {
+  return (
+    String(name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ') === 'sma negeri 2 kabun'
+  );
 }
 
 function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
@@ -442,6 +454,7 @@ function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
         .slice(-200)
     : [];
   const defaultSchoolDeleted = Boolean(parsed.defaultSchoolDeleted);
+  const cleanedLegacySma2KabunPro = Boolean(parsed.cleanedLegacySma2KabunPro);
   const hasExistingAuditHistory = Array.isArray(parsed.auditLogs) && parsed.auditLogs.length > 0;
   const mergedSettingsRaw: PlatformSettings = { ...initial.settings, ...(parsed.settings || {}) };
   const mergedSettings: PlatformSettings = {
@@ -456,15 +469,37 @@ function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
         ? []
         : initial.schools;
 
+  const activeSchoolIds = new Set(resolvedSchools.map((s) => s.id));
+  const rawProRequests = Array.isArray(parsed.proRequests) ? parsed.proRequests : [];
+  const prunedProRequests = rawProRequests.filter((r) => {
+    if (!r || typeof r !== 'object') return false;
+    if (!activeSchoolIds.has(r.schoolId)) return false;
+    if (!cleanedLegacySma2KabunPro && isLegacySma2KabunSchoolName(r.schoolName)) return false;
+    return true;
+  });
+
+  if (!cleanedLegacySma2KabunPro) {
+    for (const s of resolvedSchools) {
+      if (isLegacySma2KabunSchoolName(s.schoolName) && s.proStatus === 'pending') {
+        s.proStatus = 'free';
+      }
+    }
+  }
+
+  const prunedSupportMessages = sanitizeSupportMessages(parsed.supportMessages).filter((m) =>
+    activeSchoolIds.has(m.schoolId)
+  );
+
   return {
     version: 1,
     superAdmin: parsed.superAdmin ?? null,
     settings: mergedSettings,
     schools: resolvedSchools,
-    proRequests: Array.isArray(parsed.proRequests) ? parsed.proRequests : [],
+    proRequests: prunedProRequests,
     auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-    supportMessages: sanitizeSupportMessages(parsed.supportMessages),
+    supportMessages: prunedSupportMessages,
     defaultSchoolDeleted,
+    cleanedLegacySma2KabunPro: true,
     revokedJtis,
   };
 }
@@ -480,6 +515,7 @@ export class PlatformRegistryStore {
   } | null;
   private readonly sessions = new Map<string, VerifiedBearerSession>();
   private readonly revokedJtis = new Map<string, number>();
+  private needsPostHydratePersist = false;
 
   constructor(options: PlatformStoreOptions = {}) {
     this.dataFilePath = options.dataFilePath ?? null;
@@ -498,6 +534,27 @@ export class PlatformRegistryStore {
     this.data = this.load();
     this.syncRevokedMapFromData();
     this.reconcileExpiredProSubscriptions();
+  }
+
+  public consumeNeedsPostHydratePersist(): boolean {
+    const val = this.needsPostHydratePersist;
+    this.needsPostHydratePersist = false;
+    return val;
+  }
+
+  private pruneOrphansIfNeeded(): boolean {
+    const activeSchoolIds = new Set(this.data.schools.map((s) => s.id));
+    const prevProCount = this.data.proRequests.length;
+    const prevMsgCount = (this.data.supportMessages || []).length;
+    this.data.proRequests = this.data.proRequests.filter((r) => activeSchoolIds.has(r.schoolId));
+    this.data.supportMessages = (this.data.supportMessages || []).filter(
+      (m) => activeSchoolIds.has(m.schoolId) && !(m.deletedForSchoolAdmin && m.deletedForSuperAdmin)
+    );
+    const changed =
+      this.data.proRequests.length !== prevProCount ||
+      (this.data.supportMessages || []).length !== prevMsgCount;
+    if (changed) this.persist();
+    return changed;
   }
 
   private syncRevokedMapFromData(): void {
@@ -529,11 +586,28 @@ export class PlatformRegistryStore {
   }
 
   public hydrateRegistryState(raw: unknown): boolean {
+    const rawObj =
+      raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as Partial<PlatformRegistryFile>)
+        : null;
+    const prevProLen = Array.isArray(rawObj?.proRequests) ? rawObj!.proRequests.length : 0;
+    const prevMsgLen = Array.isArray(rawObj?.supportMessages) ? rawObj!.supportMessages.length : 0;
+    const hadCleanupFlag = Boolean(rawObj?.cleanedLegacySma2KabunPro);
+
     const sanitized = sanitizeRegistryFile(raw);
     if (!sanitized) return false;
     this.data = sanitized;
     this.syncRevokedMapFromData();
-    this.reconcileExpiredProSubscriptions();
+    const expiredChanged = this.reconcileExpiredProSubscriptions();
+    if (
+      expiredChanged ||
+      sanitized.proRequests.length !== prevProLen ||
+      (sanitized.supportMessages || []).length !== prevMsgLen ||
+      !hadCleanupFlag
+    ) {
+      this.needsPostHydratePersist = true;
+      this.persist();
+    }
     return true;
   }
 
@@ -1219,6 +1293,7 @@ export class PlatformRegistryStore {
 
   public getSuperAdminOverview(activeSession?: VerifiedBearerSession): SuperAdminOverviewPayload {
     this.reconcileExpiredProSubscriptions();
+    this.pruneOrphansIfNeeded();
     const envCfg = this.getEnvSuperAdmin();
     const approvedSchools = this.data.schools.filter((s) => s.status === 'approved');
     const pendingSchools = this.data.schools.filter((s) => s.status === 'pending');
@@ -1265,7 +1340,7 @@ export class PlatformRegistryStore {
         proActiveSchools: proActiveSchools.length,
         pendingProRequests: pendingProRequests.length,
         supportUnreadCount: (this.data.supportMessages || []).filter(
-          (m) => m.senderRole === 'school_admin' && !m.readBySuperAdmin
+          (m) => m.senderRole === 'school_admin' && !m.readBySuperAdmin && !m.deletedForSuperAdmin
         ).length,
       },
     };
@@ -1870,17 +1945,58 @@ export class PlatformRegistryStore {
     if (target.id === DEFAULT_SCHOOL_ID || target.isDefaultSchool) {
       this.data.defaultSchoolDeleted = true;
     }
+    const targetNpsn = String(target.npsn || '').trim();
+    const targetNameLower = String(target.schoolName || '').trim().toLowerCase();
     this.data.schools = this.data.schools.filter((s) => s.id !== schoolId);
-    this.data.proRequests = this.data.proRequests.filter((r) => r.schoolId !== schoolId);
+    const activeSchoolIds = new Set(this.data.schools.map((s) => s.id));
+    this.data.proRequests = this.data.proRequests.filter((r) => {
+      if (r.schoolId === schoolId) return false;
+      if (targetNpsn && String(r.npsn || '').trim() === targetNpsn) return false;
+      if (!activeSchoolIds.has(r.schoolId)) return false;
+      if (targetNameLower && String(r.schoolName || '').trim().toLowerCase() === targetNameLower && !activeSchoolIds.has(r.schoolId)) {
+        return false;
+      }
+      return true;
+    });
     this.data.supportMessages = (this.data.supportMessages || []).filter(
-      (m) => m.schoolId !== schoolId
+      (m) => m.schoolId !== schoolId && activeSchoolIds.has(m.schoolId)
     );
     this.addAudit(
       'super_admin',
       actorName,
       'Hapus Data Sekolah',
-      `${target.schoolName} (NPSN ${target.npsn}) dihapus permanen dari daftar platform.`,
+      `${target.schoolName} (NPSN ${target.npsn}) dihapus permanen dari Direktori Sekolah, Menu Mode Pro, dan riwayat pesan.`,
       target.id
+    );
+    this.persist();
+    return { ok: true };
+  }
+
+  public deleteProUpgradeRequest(
+    requestId: string,
+    actorName: string
+  ): { ok: true } | { ok: false; status: number; error: string } {
+    const target = this.data.proRequests.find((r) => r.id === requestId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data pengajuan Mode Pro tidak ditemukan.' };
+    }
+    this.data.proRequests = this.data.proRequests.filter((r) => r.id !== requestId);
+    const school = this.data.schools.find((s) => s.id === target.schoolId);
+    if (school && school.proStatus === 'pending') {
+      const hasOtherPending = this.data.proRequests.some(
+        (r) => r.schoolId === school.id && r.status === 'pending'
+      );
+      if (!hasOtherPending) {
+        school.proStatus = 'free';
+        school.updatedAt = new Date().toISOString();
+      }
+    }
+    this.addAudit(
+      'super_admin',
+      actorName,
+      'Hapus Data Pengajuan Mode Pro',
+      `Data pengajuan Mode Pro untuk ${target.schoolName} (${target.planName}) dihapus dari Menu Mode Pro.`,
+      target.schoolId
     );
     this.persist();
     return { ok: true };
@@ -2230,7 +2346,7 @@ export class PlatformRegistryStore {
       return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
     }
     const messages = (this.data.supportMessages || [])
-      .filter((m) => m.schoolId === schoolId)
+      .filter((m) => m.schoolId === schoolId && !m.deletedForSchoolAdmin)
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     const unreadCount = messages.filter(
       (m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin
@@ -2297,7 +2413,12 @@ export class PlatformRegistryStore {
     }
     let changed = false;
     for (const msg of this.data.supportMessages || []) {
-      if (msg.schoolId === schoolId && msg.senderRole === 'super_admin' && !msg.readBySchoolAdmin) {
+      if (
+        msg.schoolId === schoolId &&
+        !msg.deletedForSchoolAdmin &&
+        msg.senderRole === 'super_admin' &&
+        !msg.readBySchoolAdmin
+      ) {
         msg.readBySchoolAdmin = true;
         changed = true;
       }
@@ -2306,10 +2427,92 @@ export class PlatformRegistryStore {
     return { ok: true, changed };
   }
 
+  public deleteSchoolSupportMessage(
+    schoolId: string,
+    messageId: string,
+    mode: 'self' | 'everyone' = 'self'
+  ):
+    | { ok: true; payload: SchoolSupportChatPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const list = this.data.supportMessages || [];
+    const idx = list.findIndex((m) => m.id === messageId && m.schoolId === schoolId);
+    if (idx === -1) {
+      return { ok: false, status: 404, error: 'Pesan tidak ditemukan.' };
+    }
+    const msg = list[idx];
+    if (mode === 'everyone') {
+      if (msg.senderRole !== 'school_admin') {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Anda hanya dapat menghapus untuk semua pihak pada pesan yang Anda kirim sendiri.',
+        };
+      }
+      this.data.supportMessages = list.filter((m) => m.id !== messageId);
+    } else {
+      msg.deletedForSchoolAdmin = true;
+      msg.readBySchoolAdmin = true;
+      if (msg.deletedForSuperAdmin) {
+        this.data.supportMessages = list.filter((m) => m.id !== messageId);
+      }
+    }
+    this.persist();
+    return this.getSchoolSupportChat(schoolId);
+  }
+
+  public clearSchoolSupportMessages(
+    schoolId: string,
+    mode: 'self' | 'sent' = 'self'
+  ):
+    | { ok: true; deletedCount: number; payload: SchoolSupportChatPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Data sekolah tidak ditemukan.' };
+    }
+    const list = this.data.supportMessages || [];
+    let deletedCount = 0;
+
+    if (mode === 'sent') {
+      const kept: SupportChatMessage[] = [];
+      for (const m of list) {
+        if (m.schoolId === schoolId && m.senderRole === 'school_admin' && !m.deletedForSchoolAdmin) {
+          deletedCount++;
+          continue;
+        }
+        kept.push(m);
+      }
+      this.data.supportMessages = kept;
+    } else {
+      const kept: SupportChatMessage[] = [];
+      for (const m of list) {
+        if (m.schoolId === schoolId && !m.deletedForSchoolAdmin) {
+          m.deletedForSchoolAdmin = true;
+          m.readBySchoolAdmin = true;
+          deletedCount++;
+        }
+        if (!(m.deletedForSchoolAdmin && m.deletedForSuperAdmin)) {
+          kept.push(m);
+        }
+      }
+      this.data.supportMessages = kept;
+    }
+
+    if (deletedCount > 0) this.persist();
+    const chatRes = this.getSchoolSupportChat(schoolId);
+    if (!chatRes.ok) return chatRes;
+    return { ok: true, deletedCount, payload: chatRes.payload };
+  }
+
   public getSuperAdminSupportInbox(): SuperAdminSupportInboxPayload {
-    const allMessages = (this.data.supportMessages || []).slice().sort(
-      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
-    );
+    const allMessages = (this.data.supportMessages || [])
+      .filter((m) => !m.deletedForSuperAdmin)
+      .slice()
+      .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     const messagesBySchool: Record<string, SupportChatMessage[]> = {};
     for (const msg of allMessages) {
       if (!messagesBySchool[msg.schoolId]) messagesBySchool[msg.schoolId] = [];
@@ -2323,7 +2526,7 @@ export class PlatformRegistryStore {
         (m) => m.senderRole === 'school_admin' && !m.readBySuperAdmin
       ).length;
       const unreadForSchoolAdmin = schoolMsgs.filter(
-        (m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin
+        (m) => m.senderRole === 'super_admin' && !m.readBySchoolAdmin && !m.deletedForSchoolAdmin
       ).length;
       return {
         schoolId: school.id,
@@ -2377,7 +2580,7 @@ export class PlatformRegistryStore {
 
     // Replying also marks incoming messages from that school as read by Super Admin
     for (const m of this.data.supportMessages || []) {
-      if (m.schoolId === schoolId && m.senderRole === 'school_admin') {
+      if (m.schoolId === schoolId && m.senderRole === 'school_admin' && !m.deletedForSuperAdmin) {
         m.readBySuperAdmin = true;
       }
     }
@@ -2411,12 +2614,99 @@ export class PlatformRegistryStore {
     }
     let changed = false;
     for (const msg of this.data.supportMessages || []) {
-      if (msg.schoolId === schoolId && msg.senderRole === 'school_admin' && !msg.readBySuperAdmin) {
+      if (
+        msg.schoolId === schoolId &&
+        !msg.deletedForSuperAdmin &&
+        msg.senderRole === 'school_admin' &&
+        !msg.readBySuperAdmin
+      ) {
         msg.readBySuperAdmin = true;
         changed = true;
       }
     }
     if (changed) this.persist();
     return { ok: true, changed };
+  }
+
+  public deleteSuperAdminSupportMessage(
+    schoolId: string,
+    messageId: string,
+    mode: 'self' | 'everyone' = 'self'
+  ):
+    | { ok: true; inbox: SuperAdminSupportInboxPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Sekolah tidak ditemukan.' };
+    }
+    const list = this.data.supportMessages || [];
+    const idx = list.findIndex((m) => m.id === messageId && m.schoolId === schoolId);
+    if (idx === -1) {
+      return { ok: false, status: 404, error: 'Pesan tidak ditemukan.' };
+    }
+    const msg = list[idx];
+    if (mode === 'everyone') {
+      this.data.supportMessages = list.filter((m) => m.id !== messageId);
+    } else {
+      msg.deletedForSuperAdmin = true;
+      msg.readBySuperAdmin = true;
+      if (msg.deletedForSchoolAdmin) {
+        this.data.supportMessages = list.filter((m) => m.id !== messageId);
+      }
+    }
+    this.persist();
+    return { ok: true, inbox: this.getSuperAdminSupportInbox() };
+  }
+
+  public clearSuperAdminSupportMessages(
+    schoolId: string,
+    mode: 'self' | 'sent' | 'everyone' = 'self'
+  ):
+    | { ok: true; deletedCount: number; inbox: SuperAdminSupportInboxPayload }
+    | { ok: false; status: number; error: string } {
+    const target = this.data.schools.find((s) => s.id === schoolId);
+    if (!target) {
+      return { ok: false, status: 404, error: 'Sekolah tidak ditemukan.' };
+    }
+    const list = this.data.supportMessages || [];
+    let deletedCount = 0;
+
+    if (mode === 'everyone') {
+      const kept: SupportChatMessage[] = [];
+      for (const m of list) {
+        if (m.schoolId === schoolId) {
+          deletedCount++;
+          continue;
+        }
+        kept.push(m);
+      }
+      this.data.supportMessages = kept;
+    } else if (mode === 'sent') {
+      const kept: SupportChatMessage[] = [];
+      for (const m of list) {
+        if (m.schoolId === schoolId && m.senderRole === 'super_admin' && !m.deletedForSuperAdmin) {
+          deletedCount++;
+          continue;
+        }
+        kept.push(m);
+      }
+      this.data.supportMessages = kept;
+    } else {
+      const kept: SupportChatMessage[] = [];
+      for (const m of list) {
+        if (m.schoolId === schoolId && !m.deletedForSuperAdmin) {
+          m.deletedForSuperAdmin = true;
+          m.readBySuperAdmin = true;
+          deletedCount++;
+        }
+        if (!(m.deletedForSchoolAdmin && m.deletedForSuperAdmin)) {
+          kept.push(m);
+        }
+      }
+      this.data.supportMessages = kept;
+    }
+
+    if (deletedCount > 0) this.persist();
+    return { ok: true, deletedCount, inbox: this.getSuperAdminSupportInbox() };
   }
 }

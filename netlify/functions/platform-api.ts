@@ -55,6 +55,9 @@ async function hydratePlatformStoreFromBlobs(): Promise<void> {
       const pgRaw = await readPlatformRegistryFromPostgres(PLATFORM_BLOB_KEY);
       if (pgRaw) {
         store.hydrateRegistryState(pgRaw);
+        if (store.consumeNeedsPostHydratePersist()) {
+          await persistPlatformStoreToBlobs();
+        }
         return;
       }
     } catch (err) {
@@ -67,6 +70,9 @@ async function hydratePlatformStoreFromBlobs(): Promise<void> {
     const raw = await blobStore.get(PLATFORM_BLOB_KEY, { type: 'json' });
     if (raw) {
       store.hydrateRegistryState(raw);
+      if (store.consumeNeedsPostHydratePersist()) {
+        await persistPlatformStoreToBlobs();
+      }
     }
   } catch {
     // Fallback to local /tmp file state when Blobs is unavailable
@@ -434,6 +440,39 @@ export default async function handler(req: Request): Promise<Response> {
     return jsonResponse({ ok: true });
   }
 
+  const schoolDelMsgMatch = subpath.match(/^\/school-admin\/support-chat\/messages\/([^/]+)$/);
+  if (method === 'DELETE' && schoolDelMsgMatch) {
+    const session = requireSchoolAdmin(req);
+    if (session instanceof Response) return session;
+    const url = new URL(req.url);
+    const body = await readJsonBody(req);
+    const rawMode = url.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : 'self');
+    const mode = rawMode === 'everyone' ? 'everyone' : 'self';
+    const result = store.deleteSchoolSupportMessage(
+      session.schoolId!,
+      decodeURIComponent(schoolDelMsgMatch[1]),
+      mode
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('support_chat_updated');
+    return jsonResponse({ ok: true, data: result.payload });
+  }
+
+  if (method === 'DELETE' && subpath === '/school-admin/support-chat/messages') {
+    const session = requireSchoolAdmin(req);
+    if (session instanceof Response) return session;
+    const url = new URL(req.url);
+    const body = await readJsonBody(req);
+    const rawMode = url.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : 'self');
+    const mode = rawMode === 'sent' ? 'sent' : 'self';
+    const result = store.clearSchoolSupportMessages(session.schoolId!, mode);
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    if (result.deletedCount > 0) {
+      await persistPlatformStoreToBlobs('support_chat_updated');
+    }
+    return jsonResponse({ ok: true, deletedCount: result.deletedCount, data: result.payload });
+  }
+
   // Super Admin protected routes
   if (method === 'GET' && subpath === '/admin/overview') {
     const session = requireSuperAdmin(req);
@@ -525,6 +564,7 @@ export default async function handler(req: Request): Promise<Response> {
       const result = store.deleteSchool(schoolId, session.displayName);
       if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
       await persistPlatformStoreToBlobs('school_deleted');
+      await emitPlatformLiveUpdate('support_chat_updated');
       return jsonResponse({ ok: true });
     }
   }
@@ -548,7 +588,7 @@ export default async function handler(req: Request): Promise<Response> {
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
     await persistPlatformStoreToBlobs('pro_request_reviewed');
     if (result.supportMessage) {
-      await persistPlatformStoreToBlobs('support_chat_updated');
+      await emitPlatformLiveUpdate('support_chat_updated');
     }
     return jsonResponse({
       ok: true,
@@ -556,6 +596,18 @@ export default async function handler(req: Request): Promise<Response> {
       school: result.school,
       supportMessage: result.supportMessage,
     });
+  }
+
+  if (method === 'DELETE' && proReviewMatch) {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const result = store.deleteProUpgradeRequest(
+      decodeURIComponent(proReviewMatch[1]),
+      session.displayName
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('pro_request_deleted');
+    return jsonResponse({ ok: true });
   }
 
   if (method === 'GET' && subpath === '/admin/support-chat') {
@@ -577,6 +629,44 @@ export default async function handler(req: Request): Promise<Response> {
     if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
     await persistPlatformStoreToBlobs('support_chat_updated');
     return jsonResponse({ ok: true, message: result.message, data: result.inbox }, 201);
+  }
+
+  if (method === 'DELETE' && supportMsgMatch) {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const url = new URL(req.url);
+    const body = await readJsonBody(req);
+    const rawMode = url.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : 'self');
+    const mode = rawMode === 'everyone' ? 'everyone' : rawMode === 'sent' ? 'sent' : 'self';
+    const result = store.clearSuperAdminSupportMessages(
+      decodeURIComponent(supportMsgMatch[1]),
+      mode
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    if (result.deletedCount > 0) {
+      await persistPlatformStoreToBlobs('support_chat_updated');
+    }
+    return jsonResponse({ ok: true, deletedCount: result.deletedCount, data: result.inbox });
+  }
+
+  const supportSingleDelMatch = subpath.match(
+    /^\/admin\/support-chat\/([^/]+)\/messages\/([^/]+)$/
+  );
+  if (method === 'DELETE' && supportSingleDelMatch) {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const url = new URL(req.url);
+    const body = await readJsonBody(req);
+    const rawMode = url.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : 'self');
+    const mode = rawMode === 'everyone' ? 'everyone' : 'self';
+    const result = store.deleteSuperAdminSupportMessage(
+      decodeURIComponent(supportSingleDelMatch[1]),
+      decodeURIComponent(supportSingleDelMatch[2]),
+      mode
+    );
+    if (!result.ok) return jsonResponse({ ok: false, error: result.error }, result.status);
+    await persistPlatformStoreToBlobs('support_chat_updated');
+    return jsonResponse({ ok: true, data: result.inbox });
   }
 
   const supportReadMatch = subpath.match(/^\/admin\/support-chat\/([^/]+)\/read$/);

@@ -155,6 +155,7 @@ export function SuperAdminPortal() {
     updateSchoolDetails,
     resetSchoolAdminPassword,
     deleteSchool,
+    deleteProUpgradeRequest,
     reviewProUpgradeRequest,
     downloadPlatformBackup,
     updatePlatformSettings,
@@ -186,6 +187,7 @@ export function SuperAdminPortal() {
   const [rejectProReason, setRejectProReason] = useState('');
   const [cancellingProId, setCancellingProId] = useState<string | null>(null);
   const [cancelProReason, setCancelProReason] = useState('');
+  const [confirmDeleteProId, setConfirmDeleteProId] = useState<string | null>(null);
   const [previewProProof, setPreviewProProof] = useState<{
     proof: ProPaymentProofMeta;
     title: string;
@@ -375,17 +377,22 @@ export function SuperAdminPortal() {
     [overview?.schools]
   );
 
+  const activeProRequests = useMemo(() => {
+    const activeSchoolIds = new Set((overview?.schools || []).map((s) => s.id));
+    return (overview?.proRequests || []).filter((r) => activeSchoolIds.has(r.schoolId));
+  }, [overview?.proRequests, overview?.schools]);
+
   const pendingProRequests = useMemo(
-    () => (overview?.proRequests || []).filter((r) => r.status === 'pending'),
-    [overview?.proRequests]
+    () => activeProRequests.filter((r) => r.status === 'pending'),
+    [activeProRequests]
   );
 
   const filteredProRequests = useMemo(
     () =>
-      (overview?.proRequests || []).filter((r) =>
+      activeProRequests.filter((r) =>
         proFilter === 'all' ? true : r.status === proFilter
       ),
-    [overview?.proRequests, proFilter]
+    [activeProRequests, proFilter]
   );
 
   const selectedAuditSchool = useMemo<PublicSchoolInfo | null>(() => {
@@ -588,7 +595,20 @@ export function SuperAdminPortal() {
       return;
     }
     setConfirmDeleteId(null);
-    showToast('success', `${school.schoolName} dihapus dari daftar platform.`);
+    showToast('success', `${school.schoolName} dihapus dari Direktori Sekolah dan Menu Mode Pro.`);
+    await loadOverview();
+  };
+
+  const handleDeleteProRequest = async (reqItem: ProUpgradeRequest) => {
+    setBusyId(reqItem.id);
+    const res = await deleteProUpgradeRequest(reqItem.id);
+    setBusyId(null);
+    if (!res.ok) {
+      showToast('error', res.error || 'Gagal menghapus data pengajuan Mode Pro.');
+      return;
+    }
+    setConfirmDeleteProId(null);
+    showToast('success', `Data Mode Pro ${reqItem.schoolName} berhasil dihapus.`);
     await loadOverview();
   };
 
@@ -1882,7 +1902,7 @@ export function SuperAdminPortal() {
                           Total Pengajuan Tercatat
                         </div>
                         <div className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-white">
-                          {(overview?.proRequests || []).length}
+                          {activeProRequests.length}
                         </div>
                         <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                           Termasuk riwayat disetujui & ditolak
@@ -2031,7 +2051,7 @@ export function SuperAdminPortal() {
                                   )}
                                 </div>
 
-                                {/* Proof thumbnail & preview button */}
+                                {/* Proof thumbnail & preview + delete buttons */}
                                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                                   <button
                                     type="button"
@@ -2053,6 +2073,39 @@ export function SuperAdminPortal() {
                                     <Eye className="h-3.5 w-3.5" />
                                     <span>Pratinjau Bukti</span>
                                   </button>
+
+                                  {confirmDeleteProId === reqItem.id ? (
+                                    <div className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 dark:border-rose-900/60 dark:bg-rose-950/40">
+                                      <button
+                                        type="button"
+                                        data-testid="confirm-delete-pro-request-btn"
+                                        disabled={busyId === reqItem.id}
+                                        onClick={() => void handleDeleteProRequest(reqItem)}
+                                        className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-60"
+                                      >
+                                        Ya, Hapus
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteProId(null)}
+                                        className="rounded-md px-2 py-1 text-[11px] font-semibold text-slate-600 hover:bg-white dark:text-slate-300 dark:hover:bg-slate-800"
+                                      >
+                                        Batal
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      data-testid="delete-pro-request-btn"
+                                      disabled={busyId === reqItem.id}
+                                      onClick={() => setConfirmDeleteProId(reqItem.id)}
+                                      title="Hapus data pengajuan Mode Pro ini"
+                                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-60 dark:border-rose-900/60 dark:bg-slate-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                      <span>Hapus</span>
+                                    </button>
+                                  )}
                                 </div>
                               </div>
 

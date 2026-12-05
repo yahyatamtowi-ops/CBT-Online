@@ -14,6 +14,8 @@ import {
   Search,
   Send,
   Shield,
+  Trash2,
+  Undo2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -96,9 +98,13 @@ export function SupportChatPanel({
     fetchSchoolSupportChat,
     sendSchoolSupportMessage,
     markSchoolSupportRead,
+    deleteSchoolSupportMessage,
+    clearSchoolSupportMessages,
     fetchSuperAdminSupportInbox,
     sendSuperAdminSupportMessage,
     markSuperAdminSupportRead,
+    deleteSuperAdminSupportMessage,
+    clearSuperAdminSupportMessages,
     updatePlatformSettings,
   } = usePlatform();
 
@@ -117,6 +123,13 @@ export function SupportChatPanel({
   const [localSoundOverride, setLocalSoundOverride] =
     useState<NotificationSoundConfig | null>(() => loadLocalNotificationSoundConfig(role));
 
+  // Message delete & bulk clear state
+  const [confirmDeleteMsgId, setConfirmDeleteMsgId] = useState<string | null>(null);
+  const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
+  const [showClearMenu, setShowClearMenu] = useState(false);
+  const [clearingThread, setClearingThread] = useState(false);
+  const [infoNotice, setInfoNotice] = useState('');
+
   // Receipt PDF download state
   const [downloadingReceiptId, setDownloadingReceiptId] = useState<string | null>(null);
   const [downloadedReceiptId, setDownloadedReceiptId] = useState<string | null>(null);
@@ -131,6 +144,13 @@ export function SupportChatPanel({
   const initializedIncomingRef = useRef(false);
   const seenIncomingIdsRef = useRef<Set<string>>(new Set());
   const publicSettingsRef = useRef(publicStatus?.settings);
+
+  const showNotice = useCallback((text: string) => {
+    setInfoNotice(text);
+    window.setTimeout(() => {
+      setInfoNotice((curr) => (curr === text ? '' : curr));
+    }, 3500);
+  }, []);
 
   useEffect(() => {
     publicSettingsRef.current = publicStatus?.settings;
@@ -184,6 +204,11 @@ export function SupportChatPanel({
       setMobileShowChat(true);
     }
   }, [initialSchoolId, role]);
+
+  useEffect(() => {
+    setConfirmDeleteMsgId(null);
+    setShowClearMenu(false);
+  }, [selectedSchoolId]);
 
   const detectNewIncomingAndPlay = useCallback(
     (incomingIds: string[]) => {
@@ -304,6 +329,11 @@ export function SupportChatPanel({
     return inbox.messagesBySchool[selectedSchoolId] || [];
   }, [inbox, role, schoolChat?.messages, selectedSchoolId]);
 
+  const mySentMessageCount = useMemo(
+    () => activeMessages.filter((m) => m.senderRole === role).length,
+    [activeMessages, role]
+  );
+
   useEffect(() => {
     if (activeMessages.length !== lastMsgCountRef.current) {
       lastMsgCountRef.current = activeMessages.length;
@@ -348,6 +378,81 @@ export function SupportChatPanel({
     }
   };
 
+  const handleDeleteMessage = async (msg: SupportChatMessage, mode: 'self' | 'everyone') => {
+    if (deletingMsgId) return;
+    setDeletingMsgId(msg.id);
+    setError('');
+    if (role === 'school_admin') {
+      const res = await deleteSchoolSupportMessage(msg.id, mode);
+      if (res.ok && res.data) {
+        setSchoolChat(res.data);
+        onUnreadCountChange?.(res.data.unreadCount);
+        setConfirmDeleteMsgId(null);
+        showNotice(
+          mode === 'everyone'
+            ? 'Pesan yang terkirim berhasil dihapus untuk semua pihak.'
+            : 'Pesan berhasil dihapus dari kotak pesan Anda.'
+        );
+      } else {
+        setError(res.error || 'Gagal menghapus pesan.');
+      }
+    } else if (selectedSchoolId) {
+      const res = await deleteSuperAdminSupportMessage(selectedSchoolId, msg.id, mode);
+      if (res.ok && res.data) {
+        setInbox(res.data);
+        onUnreadCountChange?.(res.data.totalUnread);
+        setConfirmDeleteMsgId(null);
+        showNotice(
+          mode === 'everyone'
+            ? 'Pesan berhasil dihapus permanen untuk semua pihak.'
+            : 'Pesan berhasil dihapus dari tampilan Super Admin.'
+        );
+      } else {
+        setError(res.error || 'Gagal menghapus pesan.');
+      }
+    }
+    setDeletingMsgId(null);
+  };
+
+  const handleClearMessages = async (mode: 'self' | 'sent' | 'everyone') => {
+    if (clearingThread) return;
+    setClearingThread(true);
+    setError('');
+    if (role === 'school_admin') {
+      const safeMode = mode === 'sent' ? 'sent' : 'self';
+      const res = await clearSchoolSupportMessages(safeMode);
+      if (res.ok && res.data) {
+        setSchoolChat(res.data.chat);
+        onUnreadCountChange?.(res.data.chat.unreadCount);
+        setShowClearMenu(false);
+        showNotice(
+          safeMode === 'sent'
+            ? `${res.data.deletedCount} pesan yang terkirim berhasil dihapus.`
+            : `${res.data.deletedCount} pesan berhasil dibersihkan dari kotak pesan Anda.`
+        );
+      } else {
+        setError(res.error || 'Gagal menghapus riwayat pesan.');
+      }
+    } else if (selectedSchoolId) {
+      const res = await clearSuperAdminSupportMessages(selectedSchoolId, mode);
+      if (res.ok && res.data) {
+        setInbox(res.data.inbox);
+        onUnreadCountChange?.(res.data.inbox.totalUnread);
+        setShowClearMenu(false);
+        showNotice(
+          mode === 'sent'
+            ? `${res.data.deletedCount} pesan yang terkirim berhasil dihapus.`
+            : mode === 'everyone'
+              ? `${res.data.deletedCount} pesan berhasil dihapus permanen untuk semua pihak.`
+              : `${res.data.deletedCount} pesan berhasil dibersihkan dari tampilan Anda.`
+        );
+      } else {
+        setError(res.error || 'Gagal menghapus riwayat pesan.');
+      }
+    }
+    setClearingThread(false);
+  };
+
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const text = draft.trim();
@@ -380,6 +485,63 @@ export function SupportChatPanel({
       e.preventDefault();
       void handleSend();
     }
+  };
+
+  const renderClearMessagesBar = () => {
+    if (!showClearMenu || activeMessages.length === 0) return null;
+    return (
+      <div
+        data-testid="clear-messages-panel"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-200 bg-rose-50/80 px-5 py-2.5 text-xs dark:border-rose-900/60 dark:bg-rose-950/30"
+      >
+        <div className="font-semibold text-rose-900 dark:text-rose-200">
+          Pilih aksi penghapusan pesan pada percakapan ini:
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {mySentMessageCount > 0 && (
+            <button
+              type="button"
+              data-testid="clear-sent-messages-btn"
+              disabled={clearingThread}
+              onClick={() => void handleClearMessages('sent')}
+              className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              <span>Hapus Pesan yang Terkirim ({mySentMessageCount})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="clear-self-messages-btn"
+            disabled={clearingThread}
+            onClick={() => void handleClearMessages('self')}
+            className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-300"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Hapus Semua Pesan (Untuk Saya)</span>
+          </button>
+          {role === 'super_admin' && (
+            <button
+              type="button"
+              data-testid="clear-everyone-messages-btn"
+              disabled={clearingThread}
+              onClick={() => void handleClearMessages('everyone')}
+              className="inline-flex items-center gap-1 rounded-lg border border-rose-400 bg-rose-100 px-2.5 py-1.5 text-[11px] font-semibold text-rose-900 transition hover:bg-rose-200 disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950 dark:text-rose-200"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Hapus Semua Permanen</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setShowClearMenu(false)}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+          >
+            Batal
+          </button>
+        </div>
+      </div>
+    );
   };
 
   const renderReceiptCard = (msgId: string, receipt: ProPaymentReceiptData) => {
@@ -557,12 +719,14 @@ export function SupportChatPanel({
           const isMine = msg.senderRole === role;
           const isReadByOther =
             role === 'school_admin' ? msg.readBySuperAdmin : msg.readBySchoolAdmin;
+          const isConfirmingDelete = confirmDeleteMsgId === msg.id;
+          const isDeletingThis = deletingMsgId === msg.id;
 
           return (
             <div
               key={msg.id}
               data-testid={`support-msg-${msg.senderRole}`}
-              className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+              className={`group flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
             >
               <div
                 className={`rounded-2xl px-4 py-2.5 shadow-2xs ${
@@ -573,20 +737,39 @@ export function SupportChatPanel({
                     : 'rounded-bl-sm border border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100'
                 }`}
               >
-                <div
-                  className={`mb-1 flex items-center gap-1.5 text-[11px] font-semibold ${
-                    isMine
-                      ? 'text-indigo-100'
-                      : 'text-indigo-600 dark:text-indigo-400'
-                  }`}
-                >
-                  {msg.senderRole === 'super_admin' ? (
-                    <Shield className="h-3 w-3 shrink-0" />
-                  ) : (
-                    <Building2 className="h-3 w-3 shrink-0" />
-                  )}
-                  <span>{msg.senderName}</span>
+                <div className="mb-1 flex items-center justify-between gap-3">
+                  <div
+                    className={`flex items-center gap-1.5 text-[11px] font-semibold ${
+                      isMine
+                        ? 'text-indigo-100'
+                        : 'text-indigo-600 dark:text-indigo-400'
+                    }`}
+                  >
+                    {msg.senderRole === 'super_admin' ? (
+                      <Shield className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Building2 className="h-3 w-3 shrink-0" />
+                    )}
+                    <span>{msg.senderName}</span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="delete-msg-btn"
+                    onClick={() =>
+                      setConfirmDeleteMsgId((curr) => (curr === msg.id ? null : msg.id))
+                    }
+                    title={isMine ? 'Hapus pesan yang terkirim' : 'Hapus pesan'}
+                    aria-label={isMine ? 'Hapus pesan yang terkirim' : 'Hapus pesan'}
+                    className={`rounded-md p-1 transition ${
+                      isMine
+                        ? 'text-indigo-200 hover:bg-indigo-500/60 hover:text-white'
+                        : 'text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/60 dark:hover:text-rose-400'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
+
                 <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
                   {msg.body}
                 </p>
@@ -607,6 +790,70 @@ export function SupportChatPanel({
                     ))}
                 </div>
               </div>
+
+              {isConfirmingDelete && (
+                <div
+                  data-testid="delete-msg-confirm-bar"
+                  className="mt-1.5 flex flex-wrap items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-2.5 py-1.5 text-[11px] shadow-xs dark:border-rose-900/60 dark:bg-slate-900"
+                >
+                  {isMine ? (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="confirm-delete-msg-everyone-btn"
+                        disabled={isDeletingThis}
+                        onClick={() => void handleDeleteMessage(msg, 'everyone')}
+                        className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        <Undo2 className="h-3 w-3" />
+                        <span>Hapus Pesan yang Terkirim</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="confirm-delete-msg-self-btn"
+                        disabled={isDeletingThis}
+                        onClick={() => void handleDeleteMessage(msg, 'self')}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-semibold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                      >
+                        <Trash2 className="h-3 w-3 text-rose-500" />
+                        <span>Hapus untuk Saya</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="confirm-delete-msg-self-btn"
+                        disabled={isDeletingThis}
+                        onClick={() => void handleDeleteMessage(msg, 'self')}
+                        className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 font-semibold text-white transition hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Hapus Pesan</span>
+                      </button>
+                      {role === 'super_admin' && (
+                        <button
+                          type="button"
+                          data-testid="confirm-delete-msg-everyone-btn"
+                          disabled={isDeletingThis}
+                          onClick={() => void handleDeleteMessage(msg, 'everyone')}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 font-semibold text-rose-700 transition hover:bg-rose-100 disabled:opacity-50 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Hapus Permanen (Semua)</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteMsgId(null)}
+                    className="rounded-md px-2 py-1 font-semibold text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                  >
+                    Batal
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
@@ -637,7 +884,22 @@ export function SupportChatPanel({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {activeMessages.length > 0 && (
+              <button
+                type="button"
+                data-testid="chat-clear-messages-btn"
+                onClick={() => setShowClearMenu((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  showClearMenu
+                    ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                    : 'border-slate-200 bg-white text-slate-700 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>Hapus Pesan</span>
+              </button>
+            )}
             <button
               type="button"
               data-testid="chat-sound-settings-btn"
@@ -667,6 +929,8 @@ export function SupportChatPanel({
           </div>
         </div>
 
+        {renderClearMessagesBar()}
+
         {showSoundPanel && (
           <div className="border-b border-slate-200 bg-white px-5 py-3.5 dark:border-slate-800 dark:bg-slate-900">
             <NotificationSoundSettingsCard
@@ -677,6 +941,15 @@ export function SupportChatPanel({
               onChange={handleSoundConfigChange}
               onResetToDefault={localSoundOverride ? handleResetSchoolSound : undefined}
             />
+          </div>
+        )}
+
+        {infoNotice && (
+          <div
+            data-testid="support-chat-notice"
+            className="border-b border-emerald-200 bg-emerald-50 px-5 py-2 text-xs font-medium text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-300"
+          >
+            {infoNotice}
           </div>
         )}
 
@@ -918,7 +1191,7 @@ export function SupportChatPanel({
 
         {selectedThread ? (
           <>
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3.5 dark:border-slate-800 dark:bg-slate-950/60 sm:px-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/80 px-4 py-3.5 dark:border-slate-800 dark:bg-slate-950/60 sm:px-5">
               <div className="flex min-w-0 items-center gap-3">
                 <button
                   type="button"
@@ -949,10 +1222,38 @@ export function SupportChatPanel({
                   </p>
                 </div>
               </div>
-              <div className="shrink-0 text-right text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                Realtime Aktif
+              <div className="flex shrink-0 items-center gap-2">
+                {activeMessages.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="chat-clear-messages-btn"
+                    onClick={() => setShowClearMenu((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      showClearMenu
+                        ? 'border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                        : 'border-slate-200 bg-white text-slate-700 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                    }`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Hapus Pesan</span>
+                  </button>
+                )}
+                <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  Realtime Aktif
+                </span>
               </div>
             </div>
+
+            {renderClearMessagesBar()}
+
+            {infoNotice && (
+              <div
+                data-testid="support-chat-notice"
+                className="border-b border-emerald-200 bg-emerald-50 px-5 py-2 text-xs font-medium text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-950/40 dark:text-emerald-300"
+              >
+                {infoNotice}
+              </div>
+            )}
 
             {error && (
               <div className="border-b border-rose-200 bg-rose-50 px-5 py-2 text-xs font-medium text-rose-700 dark:border-rose-900/50 dark:bg-rose-950/40 dark:text-rose-300">

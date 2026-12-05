@@ -91,6 +91,9 @@ export type IncomingMessageSoundPreset =
   | 'custom'
   | 'mute';
 
+export type SupportMessageDeleteMode = 'self' | 'everyone';
+export type SupportThreadClearMode = 'self' | 'sent' | 'everyone';
+
 export interface SupportChatMessage {
   id: string;
   schoolId: string;
@@ -102,6 +105,8 @@ export interface SupportChatMessage {
   createdAt: string;
   readBySuperAdmin: boolean;
   readBySchoolAdmin: boolean;
+  deletedForSchoolAdmin?: boolean;
+  deletedForSuperAdmin?: boolean;
   receipt?: ProPaymentReceiptData;
 }
 

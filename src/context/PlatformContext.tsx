@@ -143,6 +143,7 @@ interface PlatformContextValue {
     }
   ) => Promise<ApiResult<ManagedSchoolRecord>>;
   deleteSchool: (schoolId: string) => Promise<ApiResult>;
+  deleteProUpgradeRequest: (requestId: string) => Promise<ApiResult>;
   reviewProUpgradeRequest: (
     requestId: string,
     payload: {
@@ -175,12 +176,28 @@ interface PlatformContextValue {
     body: string
   ) => Promise<ApiResult<{ message: SupportChatMessage; chat: SchoolSupportChatPayload }>>;
   markSchoolSupportRead: () => Promise<ApiResult>;
+  deleteSchoolSupportMessage: (
+    messageId: string,
+    mode: 'self' | 'everyone'
+  ) => Promise<ApiResult<SchoolSupportChatPayload>>;
+  clearSchoolSupportMessages: (
+    mode: 'self' | 'sent'
+  ) => Promise<ApiResult<{ deletedCount: number; chat: SchoolSupportChatPayload }>>;
   fetchSuperAdminSupportInbox: () => Promise<ApiResult<SuperAdminSupportInboxPayload>>;
   sendSuperAdminSupportMessage: (
     schoolId: string,
     body: string
   ) => Promise<ApiResult<{ message: SupportChatMessage; inbox: SuperAdminSupportInboxPayload }>>;
   markSuperAdminSupportRead: (schoolId: string) => Promise<ApiResult>;
+  deleteSuperAdminSupportMessage: (
+    schoolId: string,
+    messageId: string,
+    mode: 'self' | 'everyone'
+  ) => Promise<ApiResult<SuperAdminSupportInboxPayload>>;
+  clearSuperAdminSupportMessages: (
+    schoolId: string,
+    mode: 'self' | 'sent' | 'everyone'
+  ) => Promise<ApiResult<{ deletedCount: number; inbox: SuperAdminSupportInboxPayload }>>;
 }
 
 const PlatformContext = createContext<PlatformContextValue | null>(null);
@@ -1143,13 +1160,39 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         if (!ok) {
           return { ok: false, error: String(json.error || 'Gagal menghapus data sekolah.') };
         }
+        notifyLocalPlatformTabs('school_deleted', 'platform_updated');
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
         await refreshPublicPlatform();
         return { ok: true };
       } catch {
         return { ok: false, error: 'Gagal menghubungi server pusat.' };
       }
     },
-    [refreshPublicPlatform, superAdminFetch]
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
+  );
+
+  const deleteProUpgradeRequest = useCallback(
+    async (requestId: string): Promise<ApiResult> => {
+      try {
+        const { ok, json } = await superAdminFetch(
+          `/api/platform/admin/pro-requests/${encodeURIComponent(requestId)}`,
+          { method: 'DELETE' }
+        );
+        if (!ok) {
+          return {
+            ok: false,
+            error: String(json.error || 'Gagal menghapus data pengajuan Mode Pro.'),
+          };
+        }
+        notifyLocalPlatformTabs('pro_request_deleted', 'platform_updated');
+        await refreshPublicPlatform();
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
   );
 
   const reviewProUpgradeRequest = useCallback(
@@ -1460,6 +1503,150 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     [notifyLocalPlatformTabs, superAdminFetch]
   );
 
+  const deleteSchoolSupportMessage = useCallback(
+    async (
+      messageId: string,
+      mode: 'self' | 'everyone'
+    ): Promise<ApiResult<SchoolSupportChatPayload>> => {
+      if (!schoolAdminSession?.token) {
+        return { ok: false, error: 'Sesi Admin Sekolah tidak aktif.' };
+      }
+      try {
+        const res = await fetch(
+          `/api/platform/school-admin/support-chat/messages/${encodeURIComponent(messageId)}?mode=${encodeURIComponent(mode)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${schoolAdminSession.token}`,
+            },
+            body: JSON.stringify({ mode }),
+            cache: 'no-store',
+          }
+        );
+        const { isJson, data: json } = await parseJsonSafe(res);
+        if (res.status === 401) {
+          setSchoolAdminSession(null);
+          setActiveSchoolAdminSchool(null);
+        }
+        if (!res.ok || !isJson || !json.ok || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal menghapus pesan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return { ok: true, data: json.data as SchoolSupportChatPayload };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, schoolAdminSession?.token]
+  );
+
+  const clearSchoolSupportMessages = useCallback(
+    async (
+      mode: 'self' | 'sent'
+    ): Promise<ApiResult<{ deletedCount: number; chat: SchoolSupportChatPayload }>> => {
+      if (!schoolAdminSession?.token) {
+        return { ok: false, error: 'Sesi Admin Sekolah tidak aktif.' };
+      }
+      try {
+        const res = await fetch(
+          `/api/platform/school-admin/support-chat/messages?mode=${encodeURIComponent(mode)}`,
+          {
+            method: 'DELETE',
+            headers: {
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${schoolAdminSession.token}`,
+            },
+            body: JSON.stringify({ mode }),
+            cache: 'no-store',
+          }
+        );
+        const { isJson, data: json } = await parseJsonSafe(res);
+        if (res.status === 401) {
+          setSchoolAdminSession(null);
+          setActiveSchoolAdminSchool(null);
+        }
+        if (!res.ok || !isJson || !json.ok || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal menghapus pesan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return {
+          ok: true,
+          data: {
+            deletedCount: Number(json.deletedCount || 0),
+            chat: json.data as SchoolSupportChatPayload,
+          },
+        };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, schoolAdminSession?.token]
+  );
+
+  const deleteSuperAdminSupportMessage = useCallback(
+    async (
+      schoolId: string,
+      messageId: string,
+      mode: 'self' | 'everyone'
+    ): Promise<ApiResult<SuperAdminSupportInboxPayload>> => {
+      try {
+        const { ok, json } = await superAdminFetch(
+          `/api/platform/admin/support-chat/${encodeURIComponent(schoolId)}/messages/${encodeURIComponent(messageId)}?mode=${encodeURIComponent(mode)}`,
+          {
+            method: 'DELETE',
+            body: JSON.stringify({ mode }),
+          }
+        );
+        if (!ok || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal menghapus pesan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return { ok: true, data: json.data as SuperAdminSupportInboxPayload };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, superAdminFetch]
+  );
+
+  const clearSuperAdminSupportMessages = useCallback(
+    async (
+      schoolId: string,
+      mode: 'self' | 'sent' | 'everyone'
+    ): Promise<ApiResult<{ deletedCount: number; inbox: SuperAdminSupportInboxPayload }>> => {
+      try {
+        const { ok, json } = await superAdminFetch(
+          `/api/platform/admin/support-chat/${encodeURIComponent(schoolId)}/messages?mode=${encodeURIComponent(mode)}`,
+          {
+            method: 'DELETE',
+            body: JSON.stringify({ mode }),
+          }
+        );
+        if (!ok || !json.data) {
+          return { ok: false, error: String(json.error || 'Gagal menghapus pesan.') };
+        }
+        notifyLocalPlatformTabs('support_chat_updated', 'support_chat_updated');
+        setSupportChatSyncTick((prev) => prev + 1);
+        return {
+          ok: true,
+          data: {
+            deletedCount: Number(json.deletedCount || 0),
+            inbox: json.data as SuperAdminSupportInboxPayload,
+          },
+        };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, superAdminFetch]
+  );
+
   return (
     <PlatformContext.Provider
       value={{
@@ -1493,6 +1680,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         updateSchoolDetails,
         resetSchoolAdminPassword,
         deleteSchool,
+        deleteProUpgradeRequest,
         reviewProUpgradeRequest,
         downloadPlatformBackup,
         updatePlatformSettings,
@@ -1500,9 +1688,13 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         fetchSchoolSupportChat,
         sendSchoolSupportMessage,
         markSchoolSupportRead,
+        deleteSchoolSupportMessage,
+        clearSchoolSupportMessages,
         fetchSuperAdminSupportInbox,
         sendSuperAdminSupportMessage,
         markSuperAdminSupportRead,
+        deleteSuperAdminSupportMessage,
+        clearSuperAdminSupportMessages,
       }}
     >
       {children}

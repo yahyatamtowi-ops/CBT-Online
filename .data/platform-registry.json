@@ -163,6 +163,42 @@
   "proRequests": [],
   "auditLogs": [
     {
+      "id": "paud-1796498331319-1b990e",
+      "timestamp": "2026-12-05T19:18:51.319Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796498242334-bb7ad4",
+      "timestamp": "2026-12-05T19:17:22.334Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796498199957-714e78",
+      "timestamp": "2026-12-05T19:16:39.957Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
+      "id": "paud-1796498095183-c0191d",
+      "timestamp": "2026-12-05T19:14:55.183Z",
+      "actorRole": "school_admin",
+      "actorName": "Admin Sekolah SMA Negeri 1 Kabun",
+      "action": "Login Admin Sekolah",
+      "detail": "Admin Sekolah (smansakabun) masuk mengelola SMA Negeri 1 Kabun.",
+      "schoolId": "school-sma-negeri-1-kabun"
+    },
+    {
       "id": "paud-1796496075928-e6c743",
       "timestamp": "2026-12-05T18:41:15.928Z",
       "actorRole": "school_admin",
@@ -326,6 +362,7 @@
   ],
   "supportMessages": [],
   "defaultSchoolDeleted": false,
+  "cleanedLegacySma2KabunPro": true,
   "revokedJtis": [
     {
       "jti": "5851eccc63445865b0e7f16e",
