@@ -46,6 +46,12 @@ import {
   type HybridCollectionName,
   type HybridMutationInput,
 } from './src/utils/hybridSync.ts';
+import {
+  collectPlatformDataMonitorSnapshot,
+  executeSelectiveDataCleanup,
+  runScheduledDataCleanupIfDue,
+} from './src/utils/dataMonitorServer.ts';
+import { sanitizeCleanupCategoryList } from './src/utils/dataMonitorLogic.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -802,6 +808,123 @@ async function startServer() {
     res.json({ ok: true, deletedCount: result.deletedCount, data: result.inbox });
   });
 
+  // ---------------------------------------------------------------------------
+  // Pantau Data (Quota & Storage Monitor: Firebase, Google Cloud SQL, Neon)
+  // + Reset Data Selektif + Pembersihan Berkala Otomatis (Super Admin Only)
+  // ---------------------------------------------------------------------------
+  app.get('/api/platform/admin/data-monitor', async (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const autoRan = await runScheduledDataCleanupIfDue(platformStore);
+      if (autoRan) {
+        emitPlatformLiveEvent('data_monitor_cleaned');
+      }
+      const snapshot = await collectPlatformDataMonitorSnapshot(platformStore, autoRan);
+      res.json({ ok: true, snapshot });
+    } catch (err) {
+      console.error('[data-monitor] GET error:', err instanceof Error ? err.message : err);
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal memuat statistik penggunaan kuota dan storage.',
+      });
+    }
+  });
+
+  app.post('/api/platform/admin/data-monitor/cleanup', async (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    res.setHeader('Cache-Control', 'no-store');
+    const categories = sanitizeCleanupCategoryList(req.body?.categories);
+    if (categories.length === 0) {
+      res.status(400).json({
+        ok: false,
+        error: 'Pilih minimal satu kategori data valid untuk dibersihkan.',
+      });
+      return;
+    }
+    const olderThanDays =
+      typeof req.body?.olderThanDays === 'number' && Number.isFinite(req.body.olderThanDays)
+        ? Math.max(0, Math.min(365, Math.round(req.body.olderThanDays)))
+        : 0;
+    try {
+      const result = await executeSelectiveDataCleanup(
+        platformStore,
+        {
+          categories,
+          olderThanDays,
+          trigger: 'manual',
+        },
+        session.displayName
+      );
+      // Keep in-memory live hub cache consistent after cleanup
+      if (
+        categories.includes('live_events_cache') ||
+        categories.includes('violation_logs') ||
+        categories.includes('toilet_requests')
+      ) {
+        for (const [hubId, hub] of schoolLiveHubs.entries()) {
+          if (categories.includes('live_events_cache')) {
+            hub.state.recentEvents = [];
+            hub.state.deletedAttemptIds = [];
+            hub.state.deletedAttemptKeys = {};
+          }
+          if (hubId !== PLATFORM_LIVE_CHANNEL_ID) {
+            if (categories.includes('violation_logs') && olderThanDays <= 0) {
+              hub.state.violations = [];
+            }
+            if (categories.includes('toilet_requests') && olderThanDays <= 0) {
+              hub.state.toiletRequests = [];
+            }
+          }
+          hub.state.updatedAt = Date.now();
+        }
+      }
+      emitPlatformLiveEvent('data_monitor_cleaned');
+      res.json({ ok: true, result });
+    } catch (err) {
+      console.error('[data-monitor] cleanup error:', err instanceof Error ? err.message : err);
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menjalankan pembersihan data terpilih.',
+      });
+    }
+  });
+
+  app.put('/api/platform/admin/data-monitor/policy', async (req, res) => {
+    const session = requireSuperAdmin(req, res);
+    if (!session) return;
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const retentionPolicy =
+        req.body?.retentionPolicy && typeof req.body.retentionPolicy === 'object'
+          ? req.body.retentionPolicy
+          : undefined;
+      const limits =
+        req.body?.limits && typeof req.body.limits === 'object'
+          ? req.body.limits
+          : undefined;
+      if (!retentionPolicy && !limits) {
+        res.status(400).json({
+          ok: false,
+          error: 'Tidak ada perubahan kebijakan atau batas kuota yang dikirim.',
+        });
+        return;
+      }
+      platformStore.updateDataMonitorConfig({ retentionPolicy, limits }, session.displayName);
+      emitPlatformLiveEvent('platform_settings_updated');
+      const snapshot = await collectPlatformDataMonitorSnapshot(platformStore);
+      res.json({ ok: true, snapshot });
+    } catch (err) {
+      console.error('[data-monitor] policy update error:', err instanceof Error ? err.message : err);
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menyimpan kebijakan pembersihan & batas kuota.',
+      });
+    }
+  });
+
   app.get('/api/live-events', (req, res) => {
     const schoolId = normalizeLiveSchoolId(req.query.schoolId);
     const hub = getSchoolLiveHub(schoolId);
@@ -1313,6 +1436,28 @@ async function startServer() {
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  }
+
+  // Periodic background check (every 15 minutes) for optional scheduled data cleanup
+  const cleanupTimer = setInterval(() => {
+    void runScheduledDataCleanupIfDue(platformStore)
+      .then((ran) => {
+        if (ran) {
+          console.log(
+            `[data-monitor] Scheduled cleanup completed: ${ran.totalDeletedItems} items (${ran.freedBytes} bytes)`
+          );
+          emitPlatformLiveEvent('data_monitor_cleaned');
+        }
+      })
+      .catch((err) => {
+        console.error(
+          '[data-monitor] Scheduled cleanup failed:',
+          err instanceof Error ? err.message : err
+        );
+      });
+  }, 15 * 60 * 1000);
+  if (typeof cleanupTimer.unref === 'function') {
+    cleanupTimer.unref();
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

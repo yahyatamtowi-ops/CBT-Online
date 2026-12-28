@@ -6,6 +6,11 @@ import React, {
   useState,
 } from 'react';
 import type {
+  DataCleanupRequestPayload,
+  DataCleanupResultPayload,
+  DataMonitorQuotaLimits,
+  DataMonitorSnapshot,
+  DataRetentionPolicy,
   ManagedSchoolRecord,
   PlatformPublicStatus,
   PlatformRoute,
@@ -198,6 +203,15 @@ interface PlatformContextValue {
     schoolId: string,
     mode: 'self' | 'sent' | 'everyone'
   ) => Promise<ApiResult<{ deletedCount: number; inbox: SuperAdminSupportInboxPayload }>>;
+  // Super Admin Pantau Data (Quota & Storage Monitor + Selective Reset + Auto Cleanup Policy)
+  fetchDataMonitorSnapshot: () => Promise<ApiResult<DataMonitorSnapshot>>;
+  runSelectiveDataCleanup: (
+    payload: DataCleanupRequestPayload
+  ) => Promise<ApiResult<DataCleanupResultPayload>>;
+  updateDataMonitorPolicy: (payload: {
+    retentionPolicy?: Partial<DataRetentionPolicy>;
+    limits?: Partial<DataMonitorQuotaLimits>;
+  }) => Promise<ApiResult<DataMonitorSnapshot>>;
 }
 
 const PlatformContext = createContext<PlatformContextValue | null>(null);
@@ -1647,6 +1661,74 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     [notifyLocalPlatformTabs, superAdminFetch]
   );
 
+  const fetchDataMonitorSnapshot = useCallback(async (): Promise<
+    ApiResult<DataMonitorSnapshot>
+  > => {
+    try {
+      const { ok, json } = await superAdminFetch('/api/platform/admin/data-monitor');
+      if (!ok || !json.snapshot) {
+        return {
+          ok: false,
+          error: String(json.error || 'Gagal memuat statistik kuota dan penggunaan data.'),
+        };
+      }
+      return { ok: true, data: json.snapshot as DataMonitorSnapshot };
+    } catch {
+      return { ok: false, error: 'Gagal menghubungi server pusat.' };
+    }
+  }, [superAdminFetch]);
+
+  const runSelectiveDataCleanup = useCallback(
+    async (
+      payload: DataCleanupRequestPayload
+    ): Promise<ApiResult<DataCleanupResultPayload>> => {
+      try {
+        const { ok, json } = await superAdminFetch('/api/platform/admin/data-monitor/cleanup', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        if (!ok || !json.result) {
+          return {
+            ok: false,
+            error: String(json.error || 'Gagal menjalankan pembersihan data terpilih.'),
+          };
+        }
+        notifyLocalPlatformTabs('data_monitor_cleaned', 'platform_updated');
+        void refreshPublicPlatform();
+        return { ok: true, data: json.result as DataCleanupResultPayload };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
+  );
+
+  const updateDataMonitorPolicy = useCallback(
+    async (payload: {
+      retentionPolicy?: Partial<DataRetentionPolicy>;
+      limits?: Partial<DataMonitorQuotaLimits>;
+    }): Promise<ApiResult<DataMonitorSnapshot>> => {
+      try {
+        const { ok, json } = await superAdminFetch('/api/platform/admin/data-monitor/policy', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+        if (!ok || !json.snapshot) {
+          return {
+            ok: false,
+            error: String(json.error || 'Gagal menyimpan kebijakan pembersihan data.'),
+          };
+        }
+        notifyLocalPlatformTabs('platform_settings_updated', 'platform_updated');
+        void refreshPublicPlatform();
+        return { ok: true, data: json.snapshot as DataMonitorSnapshot };
+      } catch {
+        return { ok: false, error: 'Gagal menghubungi server pusat.' };
+      }
+    },
+    [notifyLocalPlatformTabs, refreshPublicPlatform, superAdminFetch]
+  );
+
   return (
     <PlatformContext.Provider
       value={{
@@ -1695,6 +1777,9 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
         markSuperAdminSupportRead,
         deleteSuperAdminSupportMessage,
         clearSuperAdminSupportMessages,
+        fetchDataMonitorSnapshot,
+        runSelectiveDataCleanup,
+        updateDataMonitorPolicy,
       }}
     >
       {children}

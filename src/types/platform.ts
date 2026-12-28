@@ -290,6 +290,9 @@ export interface PlatformSettings {
   incomingMessageSoundPreset?: IncomingMessageSoundPreset;
   incomingMessageSoundDataUrl?: string;
   incomingMessageSoundName?: string;
+  // Pengaturan Pantau Data, Batas Kuota Cloud & Pembersihan Berkala Opsional
+  dataRetentionPolicy?: DataRetentionPolicy;
+  dataMonitorLimits?: DataMonitorQuotaLimits;
 }
 
 export interface PlatformAuditEntry {
@@ -423,4 +426,137 @@ export interface SchoolAdminAuthSession {
   username: string;
   displayName: string;
   token: string;
+}
+
+// =============================================================================
+// Pantau Data (Firebase, Google Cloud, Neon) & Pembersihan Data Selektif/Berkala
+// =============================================================================
+
+export type DataCleanupCategoryId =
+  | 'audit_logs'
+  | 'violation_logs'
+  | 'toilet_requests'
+  | 'live_events_cache'
+  | 'hybrid_tombstones'
+  | 'inactive_sessions'
+  | 'support_messages'
+  | 'pro_payment_proofs'
+  | 'completed_attempts';
+
+export type QuotaHealthStatus = 'healthy' | 'warning' | 'critical';
+
+export interface DataCleanupCategoryDefinition {
+  id: DataCleanupCategoryId;
+  label: string;
+  description: string;
+  risk: 'safe' | 'caution';
+  defaultScheduled: boolean;
+  affectsProviders: Array<'Firebase' | 'Google Cloud' | 'Neon'>;
+}
+
+export interface DataMonitorQuotaLimits {
+  firebaseStorageLimitMb: number;
+  firebaseDailyReadLimit: number;
+  firebaseDailyWriteLimit: number;
+  firebaseDailyRealtimeLimit: number;
+  googleCloudStorageLimitMb: number;
+  neonStorageLimitMb: number;
+  neonComputeHoursLimit: number;
+  warningThresholdPercent: number;
+  criticalThresholdPercent: number;
+}
+
+export interface DataCleanupRunSummary {
+  executedAt: string;
+  trigger: 'manual' | 'scheduled';
+  totalDeletedItems: number;
+  freedBytes: number;
+  breakdown: Record<string, number>;
+}
+
+export interface DataRetentionPolicy {
+  enabled: boolean;
+  intervalDays: number;
+  retentionDays: number;
+  categories: DataCleanupCategoryId[];
+  lastRunAt?: string;
+  nextRunAt?: string;
+  lastRunSummary?: DataCleanupRunSummary;
+}
+
+export interface PostgresTableMetric {
+  tableName: string;
+  rowCount: number;
+  deadOrDeletedRows: number;
+  totalBytes: number;
+}
+
+export type CloudProviderConnectionStatus =
+  | 'connected_live'
+  | 'local_fallback'
+  | 'not_configured'
+  | 'error';
+
+export interface ProviderStorageSnapshot {
+  provider: 'firebase' | 'google_cloud' | 'neon';
+  displayName: string;
+  subtitle: string;
+  status: CloudProviderConnectionStatus;
+  statusLabel: string;
+  hostOrProjectLabel: string;
+  usedBytes: number;
+  limitBytes: number;
+  usagePercent: number;
+  health: QuotaHealthStatus;
+  activeConnections?: number;
+  tables?: PostgresTableMetric[];
+  details: Array<{ label: string; value: string }>;
+  consoleUrl?: string;
+  errorMessage?: string;
+}
+
+export interface DataCategoryUsageStat {
+  id: DataCleanupCategoryId;
+  label: string;
+  description: string;
+  risk: 'safe' | 'caution';
+  affectsProviders: Array<'Firebase' | 'Google Cloud' | 'Neon'>;
+  itemCount: number;
+  bytes: number;
+}
+
+export interface DataMonitorSnapshot {
+  generatedAt: string;
+  runtimeEnvironment: 'netlify' | 'local_server';
+  primaryStorageBackend: 'google_cloud_sql' | 'neon_postgres' | 'local_or_blobs';
+  totalManagedBytes: number;
+  totalSchoolsCount: number;
+  schoolSnapshotsCount: number;
+  overallHealth: QuotaHealthStatus;
+  providers: {
+    firebase: ProviderStorageSnapshot;
+    googleCloud: ProviderStorageSnapshot;
+    neon: ProviderStorageSnapshot;
+  };
+  categories: DataCategoryUsageStat[];
+  limits: DataMonitorQuotaLimits;
+  retentionPolicy: DataRetentionPolicy;
+  autoCleanupJustRan?: DataCleanupRunSummary | null;
+}
+
+export interface DataCleanupRequestPayload {
+  categories: DataCleanupCategoryId[];
+  olderThanDays?: number;
+  trigger?: 'manual' | 'scheduled';
+}
+
+export interface DataCleanupResultPayload {
+  executedAt: string;
+  trigger: 'manual' | 'scheduled';
+  categoriesRequested: DataCleanupCategoryId[];
+  olderThanDays: number;
+  totalDeletedItems: number;
+  freedBytes: number;
+  breakdown: Record<string, number>;
+  snapshot: DataMonitorSnapshot;
 }

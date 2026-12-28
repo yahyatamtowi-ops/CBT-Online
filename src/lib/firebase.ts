@@ -12,10 +12,12 @@ import {
 import {
   CACHE_SIZE_UNLIMITED,
   doc,
-  enableIndexedDbPersistence,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -37,60 +39,78 @@ export type FirestorePersistenceStatus =
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
+const canUseIndexedDb =
+  typeof window !== 'undefined' && typeof indexedDB !== 'undefined';
+
+let persistenceStatus: FirestorePersistenceStatus = canUseIndexedDb
+  ? 'pending'
+  : 'unavailable';
+
 function createFirestoreInstance(): Firestore {
+  if (canUseIndexedDb) {
+    try {
+      const db = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+            cacheSizeBytes: CACHE_SIZE_UNLIMITED,
+          }),
+          experimentalAutoDetectLongPolling: true,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+      persistenceStatus = 'enabled';
+      return db;
+    } catch {
+      try {
+        const db = initializeFirestore(
+          app,
+          {
+            localCache: memoryLocalCache(),
+            experimentalAutoDetectLongPolling: true,
+          },
+          firebaseConfig.firestoreDatabaseId
+        );
+        persistenceStatus = 'unimplemented';
+        return db;
+      } catch {
+        persistenceStatus = 'unavailable';
+        return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      }
+    }
+  }
+
   try {
-    return initializeFirestore(
+    const db = initializeFirestore(
       app,
       {
-        cacheSizeBytes: CACHE_SIZE_UNLIMITED,
+        localCache: memoryLocalCache(),
         experimentalAutoDetectLongPolling: true,
       },
       firebaseConfig.firestoreDatabaseId
     );
+    persistenceStatus = 'unavailable';
+    return db;
   } catch {
+    persistenceStatus = 'unavailable';
     return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
 }
 
 export const firestoreDb = createFirestoreInstance();
 
-let persistenceStatus: FirestorePersistenceStatus =
-  typeof window !== 'undefined' && typeof indexedDB !== 'undefined'
-    ? 'pending'
-    : 'unavailable';
-
 export function getFirestorePersistenceStatus(): FirestorePersistenceStatus {
   return persistenceStatus;
 }
 
 /**
- * Enables Firestore IndexedDB offline persistence before any read/write operation
- * so large student rosters (up to 999+ students) remain cached locally between sessions.
+ * Resolves with the active Firestore cache persistence status.
+ * Uses the modern `localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })`
+ * API configured at initialization time (no deprecated `enableIndexedDbPersistence()` calls).
  */
 export const firestorePersistenceReady: Promise<FirestorePersistenceStatus> =
-  typeof window !== 'undefined' && typeof indexedDB !== 'undefined'
-    ? enableIndexedDbPersistence(firestoreDb)
-        .then(() => {
-          persistenceStatus = 'enabled';
-          return persistenceStatus;
-        })
-        .catch((err: { code?: string } | unknown) => {
-          const code =
-            err && typeof err === 'object' && 'code' in err
-              ? String((err as { code?: unknown }).code)
-              : '';
-          if (code === 'failed-precondition') {
-            // Multiple tabs open; persistence can only be enabled in one tab at a time.
-            persistenceStatus = 'failed-precondition';
-          } else if (code === 'unimplemented') {
-            // Current browser environment does not support IndexedDB persistence.
-            persistenceStatus = 'unimplemented';
-          } else {
-            persistenceStatus = 'unavailable';
-          }
-          return persistenceStatus;
-        })
-    : Promise.resolve('unavailable');
+  Promise.resolve(persistenceStatus);
 
 export const firebaseAuth = getAuth(app);
 if (typeof window !== 'undefined') {
@@ -294,12 +314,12 @@ export async function googleSignOut(): Promise<void> {
   await signOut(firebaseAuth);
 }
 
-// Startup Firestore connectivity validation (runs after IndexedDB persistence is initialized)
+// Startup Firestore connectivity validation (uses the allowed sync_signals/global path)
 async function testConnection() {
   if (typeof window === 'undefined') return;
   await firestorePersistenceReady;
   try {
-    await getDocFromServer(doc(firestoreDb, 'test', 'connection'));
+    await getDocFromServer(doc(firestoreDb, 'sync_signals', 'global'));
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');

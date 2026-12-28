@@ -23,6 +23,7 @@ import {
   type HybridSyncMutationResponse,
   type SyncSignalDocument,
 } from '../utils/hybridSync';
+import { trackFirebaseOperation } from '../utils/firebaseQuotaTracker';
 
 export const GLOBAL_SYNC_SIGNAL_COLLECTION = 'sync_signals';
 export const GLOBAL_SYNC_SIGNAL_DOC_ID = 'global';
@@ -54,6 +55,7 @@ export async function emitFirestoreSyncSignal(
       },
       { merge: false }
     );
+    trackFirebaseOperation('write', 1);
     return true;
   } catch (error) {
     const code =
@@ -107,6 +109,7 @@ export function subscribeToGlobalSyncSignal(
       signalRef,
       (snap) => {
         if (disposed) return;
+        trackFirebaseOperation('realtime', 1);
         if (!snap.exists()) {
           if (!initialized) {
             initialized = true;

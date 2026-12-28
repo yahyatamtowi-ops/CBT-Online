@@ -456,3 +456,20 @@ export function writeLiveHubStateToFile(state: LiveHubPersistedState): boolean {
     return false;
   }
 }
+
+export function listAllLiveHubStatesFromFiles(): LiveHubPersistedState[] {
+  const out: LiveHubPersistedState[] = [];
+  try {
+    const dir = getLiveEventsDir();
+    if (!fs.existsSync(dir)) return out;
+    const files = fs.readdirSync(dir);
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const schoolId = file.slice(0, -5);
+      out.push(readLiveHubStateFromFile(schoolId));
+    }
+  } catch {
+    // Ignore unreadable cache dir
+  }
+  return out;
+}

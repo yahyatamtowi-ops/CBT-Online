@@ -18,6 +18,12 @@ import {
   sanitizeLiveHubState,
   writeLiveHubStateToFile,
 } from '../../src/utils/liveHubStore.ts';
+import {
+  collectPlatformDataMonitorSnapshot,
+  executeSelectiveDataCleanup,
+  runScheduledDataCleanupIfDue,
+} from '../../src/utils/dataMonitorServer.ts';
+import { sanitizeCleanupCategoryList } from '../../src/utils/dataMonitorLogic.ts';
 
 const PLATFORM_BLOB_STORE_NAME = 'cerdasexam-platform-registry-v1';
 const PLATFORM_BLOB_KEY = 'registry_v1';
@@ -679,6 +685,93 @@ export default async function handler(req: Request): Promise<Response> {
       await persistPlatformStoreToBlobs('support_chat_updated');
     }
     return jsonResponse({ ok: true });
+  }
+
+  if (method === 'GET' && subpath === '/admin/data-monitor') {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    try {
+      const autoRan = await runScheduledDataCleanupIfDue(store);
+      if (autoRan) {
+        await persistPlatformStoreToBlobs('data_monitor_cleaned');
+      }
+      const snapshot = await collectPlatformDataMonitorSnapshot(store, autoRan);
+      return jsonResponse({ ok: true, snapshot });
+    } catch (err) {
+      console.error('[platform-api] data-monitor GET error:', err instanceof Error ? err.message : err);
+      return jsonResponse(
+        { ok: false, error: 'Gagal memuat statistik penggunaan kuota dan storage.' },
+        500
+      );
+    }
+  }
+
+  if (method === 'POST' && subpath === '/admin/data-monitor/cleanup') {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const body = await readJsonBody(req);
+    const categories = sanitizeCleanupCategoryList(body.categories);
+    if (categories.length === 0) {
+      return jsonResponse(
+        { ok: false, error: 'Pilih minimal satu kategori data valid untuk dibersihkan.' },
+        400
+      );
+    }
+    const olderThanDays =
+      typeof body.olderThanDays === 'number' && Number.isFinite(body.olderThanDays)
+        ? Math.max(0, Math.min(365, Math.round(body.olderThanDays)))
+        : 0;
+    try {
+      const result = await executeSelectiveDataCleanup(
+        store,
+        {
+          categories,
+          olderThanDays,
+          trigger: 'manual',
+        },
+        session.displayName
+      );
+      await persistPlatformStoreToBlobs('data_monitor_cleaned');
+      return jsonResponse({ ok: true, result });
+    } catch (err) {
+      console.error('[platform-api] data-monitor cleanup error:', err instanceof Error ? err.message : err);
+      return jsonResponse(
+        { ok: false, error: 'Gagal menjalankan pembersihan data terpilih.' },
+        500
+      );
+    }
+  }
+
+  if (method === 'PUT' && subpath === '/admin/data-monitor/policy') {
+    const session = requireSuperAdmin(req);
+    if (session instanceof Response) return session;
+    const body = await readJsonBody(req);
+    const retentionPolicy =
+      body.retentionPolicy && typeof body.retentionPolicy === 'object'
+        ? (body.retentionPolicy as Record<string, unknown>)
+        : undefined;
+    const limits =
+      body.limits && typeof body.limits === 'object'
+        ? (body.limits as Record<string, unknown>)
+        : undefined;
+    if (!retentionPolicy && !limits) {
+      return jsonResponse(
+        { ok: false, error: 'Tidak ada perubahan kebijakan atau batas kuota yang dikirim.' },
+        400
+      );
+    }
+    try {
+      store.updateDataMonitorConfig({ retentionPolicy, limits }, session.displayName);
+      await persistPlatformStoreToBlobs('platform_settings_updated');
+      const snapshot = await collectPlatformDataMonitorSnapshot(store);
+      return jsonResponse({ ok: true, snapshot });
+    } catch (err) {
+      console.error('[platform-api] data-monitor policy error:', err instanceof Error ? err.message : err);
+      return jsonResponse(
+        { ok: false, error: 'Gagal menyimpan kebijakan pembersihan & batas kuota.' },
+        500
+      );
+    }
   }
 
   if (method === 'PATCH' && subpath === '/admin/settings') {

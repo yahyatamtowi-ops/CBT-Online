@@ -15,6 +15,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   LayoutDashboard,
@@ -88,6 +89,7 @@ import { SupportMailBar } from '../support/SupportMailBar';
 import { ThemeFontSelector } from '../ThemeFontSelector';
 import { PlatformBrandLogo } from './PlatformBrandLogo';
 import { ProProofPreviewModal } from './ProProofPreviewModal';
+import { SuperAdminDataMonitorPanel } from './SuperAdminDataMonitorPanel';
 import { SuperAdminNotificationBar } from './SuperAdminNotificationBar';
 import { SuperAdminProPricingPromoSection } from './SuperAdminProPricingPromoSection';
 
@@ -97,6 +99,7 @@ type SuperAdminTab =
   | 'schools'
   | 'pro'
   | 'support'
+  | 'data_monitor'
   | 'audit_backup'
   | 'settings';
 
@@ -1003,6 +1006,12 @@ export function SuperAdminPortal() {
       shortLabel: 'Pengaduan',
       icon: MessageSquare,
       badge: supportUnreadCount > 0 ? supportUnreadCount : undefined,
+    },
+    {
+      id: 'data_monitor',
+      label: 'Pantau Data',
+      shortLabel: 'Data',
+      icon: HardDrive,
     },
     {
       id: 'audit_backup',
@@ -2600,6 +2609,16 @@ export function SuperAdminPortal() {
                 role="super_admin"
                 initialSchoolId={selectedSupportSchoolId}
                 onUnreadCountChange={setSupportUnreadCount}
+              />
+            )}
+
+            {/* TAB 4C: PANTAU DATA (Kuota Cloud, Reset Data Selektif & Pembersihan Berkala) */}
+            {activeTab === 'data_monitor' && (
+              <SuperAdminDataMonitorPanel
+                onNotify={showToast}
+                onDataMutated={() => {
+                  void loadOverview();
+                }}
               />
             )}
 

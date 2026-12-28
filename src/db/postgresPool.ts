@@ -15,6 +15,9 @@ import {
  * NEVER import this module from frontend/browser code.
  */
 
+import type { DataCleanupCategoryId, PostgresTableMetric } from '../types/platform.ts';
+import { estimateJsonByteSize, isOlderThanRetentionDays } from '../utils/dataMonitorLogic.ts';
+
 interface ResolvedDbEnv {
   host: string;
   port: number;
@@ -22,25 +25,98 @@ interface ResolvedDbEnv {
   password: string;
   database: string;
   useSsl: boolean;
+  provider: 'google_cloud' | 'neon';
 }
 
-export function resolvePostgresEnv(env: NodeJS.ProcessEnv = process.env): ResolvedDbEnv | null {
+function isNeonHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  return lower.includes('neon.tech') || lower.includes('.neon.');
+}
+
+function parsePostgresConnectionUrl(
+  rawUrl: string | undefined,
+  forcedProvider?: 'google_cloud' | 'neon'
+): ResolvedDbEnv | null {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || (!trimmed.startsWith('postgres://') && !trimmed.startsWith('postgresql://'))) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.trim();
+    const user = decodeURIComponent(parsed.username || '').trim();
+    const password = decodeURIComponent(parsed.password || '');
+    const database = parsed.pathname.replace(/^\/+/, '').trim();
+    const portNum = parsed.port ? Number(parsed.port) : 5432;
+    const port = Number.isFinite(portNum) && portNum > 0 && portNum <= 65535 ? Math.floor(portNum) : 5432;
+    if (!host || !user || !database) return null;
+    const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
+    const useSsl = sslMode !== 'disable';
+    const provider: 'google_cloud' | 'neon' =
+      forcedProvider || (isNeonHost(host) ? 'neon' : 'google_cloud');
+    return { host, port, user, password, database, useSsl, provider };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveProviderPostgresEnv(
+  target: 'google_cloud' | 'neon',
+  env: NodeJS.ProcessEnv = process.env
+): ResolvedDbEnv | null {
   const host = (env.DB_HOST || env.SQL_HOST || '').trim();
   const user = (env.DB_USER || env.SQL_USER || '').trim();
   const password = env.DB_PASSWORD ?? env.SQL_PASSWORD ?? '';
   const database = (env.DB_NAME || env.SQL_DB_NAME || '').trim();
   const portRaw = Number(env.DB_PORT || env.SQL_PORT || '5432');
   const port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? Math.floor(portRaw) : 5432;
-
-  if (!host || !user || !database) {
-    return null;
-  }
-
   const sslRaw = String(env.DB_SSL ?? 'true').trim().toLowerCase();
   const isUnixSocket = host.startsWith('/');
   const useSsl = !isUnixSocket && sslRaw !== 'false' && sslRaw !== '0';
 
-  return { host, port, user, password, database, useSsl };
+  const fromDiscrete =
+    host && user && database
+      ? ({
+          host,
+          port,
+          user,
+          password,
+          database,
+          useSsl,
+          provider: isNeonHost(host) ? 'neon' : 'google_cloud',
+        } as ResolvedDbEnv)
+      : null;
+
+  if (target === 'neon') {
+    const fromNeonUrl = parsePostgresConnectionUrl(env.NEON_DATABASE_URL, 'neon');
+    if (fromNeonUrl) return fromNeonUrl;
+    const fromGenericUrl = parsePostgresConnectionUrl(env.DATABASE_URL);
+    if (fromGenericUrl && fromGenericUrl.provider === 'neon') return fromGenericUrl;
+    if (fromDiscrete && fromDiscrete.provider === 'neon') return fromDiscrete;
+    return null;
+  }
+
+  // target === 'google_cloud'
+  if (fromDiscrete && fromDiscrete.provider === 'google_cloud') return fromDiscrete;
+  const fromCloudSqlUrl = parsePostgresConnectionUrl(env.CLOUD_SQL_DATABASE_URL, 'google_cloud');
+  if (fromCloudSqlUrl) return fromCloudSqlUrl;
+  const fromGenericUrl = parsePostgresConnectionUrl(env.DATABASE_URL);
+  if (fromGenericUrl && fromGenericUrl.provider === 'google_cloud') return fromGenericUrl;
+  return null;
+}
+
+export function resolvePostgresEnv(env: NodeJS.ProcessEnv = process.env): ResolvedDbEnv | null {
+  return (
+    resolveProviderPostgresEnv('google_cloud', env) ||
+    resolveProviderPostgresEnv('neon', env)
+  );
+}
+
+export function detectPrimaryPostgresProvider(
+  env: NodeJS.ProcessEnv = process.env
+): 'google_cloud' | 'neon' | null {
+  const resolved = resolvePostgresEnv(env);
+  return resolved ? resolved.provider : null;
 }
 
 export function buildPostgresPoolConfig(resolved: ResolvedDbEnv): PoolConfig {
@@ -653,4 +729,398 @@ export async function writePlatformRegistryToPostgres(
     [registryKey, JSON.stringify(payload)]
   );
   return true;
+}
+
+// =============================================================================
+// Data Monitor Inspection & Selective Purge Helpers (Cloud SQL, Neon, Fallback)
+// =============================================================================
+
+const globalForProviderPools = globalThis as unknown as {
+  __cerdasExamProviderPools?: Partial<Record<'google_cloud' | 'neon', Pool>>;
+};
+
+function getProviderPool(target: 'google_cloud' | 'neon'): { pool: Pool; env: ResolvedDbEnv } | null {
+  const resolved = resolveProviderPostgresEnv(target);
+  if (!resolved) return null;
+
+  const primary = resolvePostgresEnv();
+  if (primary && primary.provider === target && primary.host === resolved.host && primary.database === resolved.database) {
+    const primaryPool = getPostgresPool();
+    if (primaryPool) return { pool: primaryPool, env: resolved };
+  }
+
+  if (!globalForProviderPools.__cerdasExamProviderPools) {
+    globalForProviderPools.__cerdasExamProviderPools = {};
+  }
+  if (!globalForProviderPools.__cerdasExamProviderPools[target]) {
+    const pool = new Pool({
+      ...buildPostgresPoolConfig(resolved),
+      max: 4,
+    });
+    pool.on('error', (err) => {
+      console.error(`[${target} Pool] Unexpected idle client error:`, err.message);
+    });
+    globalForProviderPools.__cerdasExamProviderPools[target] = pool;
+  }
+  return { pool: globalForProviderPools.__cerdasExamProviderPools[target]!, env: resolved };
+}
+
+function redactHostLabel(host: string, database: string): string {
+  const cleanHost = host.trim();
+  const maskedHost =
+    cleanHost.length > 36
+      ? `${cleanHost.slice(0, 18)}…${cleanHost.slice(-14)}`
+      : cleanHost;
+  return `${maskedHost} / ${database}`;
+}
+
+export interface PostgresProviderInspectionResult {
+  configured: boolean;
+  connected: boolean;
+  hostLabel: string;
+  databaseName: string;
+  databaseBytes: number;
+  activeConnections: number;
+  tables: PostgresTableMetric[];
+  tombstoneRows: number;
+  tombstoneBytes: number;
+  errorMessage?: string;
+}
+
+export async function inspectPostgresProviderStats(
+  target: 'google_cloud' | 'neon'
+): Promise<PostgresProviderInspectionResult> {
+  const entry = getProviderPool(target);
+  if (!entry) {
+    return {
+      configured: false,
+      connected: false,
+      hostLabel: target === 'neon' ? 'NEON_DATABASE_URL belum diatur' : 'DB_HOST / Cloud SQL belum diatur',
+      databaseName: '-',
+      databaseBytes: 0,
+      activeConnections: 0,
+      tables: [],
+      tombstoneRows: 0,
+      tombstoneBytes: 0,
+    };
+  }
+
+  const { pool, env } = entry;
+  const hostLabel = redactHostLabel(env.host, env.database);
+
+  try {
+    const dbMetaRes = await pool.query(
+      `SELECT pg_database_size(current_database())::bigint AS db_bytes, current_database() AS db_name`
+    );
+    const databaseBytes = Number(dbMetaRes.rows[0]?.db_bytes || 0);
+    const databaseName = String(dbMetaRes.rows[0]?.db_name || env.database);
+
+    let activeConnections = 0;
+    try {
+      const connRes = await pool.query(
+        `SELECT count(*)::int AS active_conns FROM pg_stat_activity WHERE datname = current_database()`
+      );
+      activeConnections = Number(connRes.rows[0]?.active_conns || 0);
+    } catch {
+      activeConnections = 1;
+    }
+
+    const tables: PostgresTableMetric[] = [];
+    let tombstoneRows = 0;
+    let tombstoneBytes = 0;
+
+    // Inspect strictly allowlisted application tables (no dynamic user table names)
+    const regCheck = await pool.query(
+      `SELECT
+        to_regclass('public.cbt_records') AS has_cbt_records,
+        to_regclass('public.cbt_school_snapshots') AS has_snapshots,
+        to_regclass('public.platform_registry_state') AS has_registry`
+    );
+    const flags = regCheck.rows[0] || {};
+
+    if (flags.has_cbt_records) {
+      const stat = await pool.query(
+        `SELECT
+          count(*)::int AS total_rows,
+          count(*) FILTER (WHERE deleted = TRUE)::int AS deleted_rows,
+          pg_total_relation_size('public.cbt_records')::bigint AS total_bytes,
+          COALESCE(SUM(octet_length(payload::text)) FILTER (WHERE deleted = TRUE), 0)::bigint AS deleted_bytes
+         FROM cbt_records`
+      );
+      const r = stat.rows[0] || {};
+      tombstoneRows = Number(r.deleted_rows || 0);
+      tombstoneBytes = Number(r.deleted_bytes || 0) + tombstoneRows * 96;
+      tables.push({
+        tableName: 'cbt_records',
+        rowCount: Number(r.total_rows || 0),
+        deadOrDeletedRows: tombstoneRows,
+        totalBytes: Number(r.total_bytes || 0),
+      });
+    }
+
+    if (flags.has_snapshots) {
+      const stat = await pool.query(
+        `SELECT
+          count(*)::int AS total_rows,
+          pg_total_relation_size('public.cbt_school_snapshots')::bigint AS total_bytes
+         FROM cbt_school_snapshots`
+      );
+      const r = stat.rows[0] || {};
+      tables.push({
+        tableName: 'cbt_school_snapshots',
+        rowCount: Number(r.total_rows || 0),
+        deadOrDeletedRows: 0,
+        totalBytes: Number(r.total_bytes || 0),
+      });
+    }
+
+    if (flags.has_registry) {
+      const stat = await pool.query(
+        `SELECT
+          count(*)::int AS total_rows,
+          pg_total_relation_size('public.platform_registry_state')::bigint AS total_bytes
+         FROM platform_registry_state`
+      );
+      const r = stat.rows[0] || {};
+      tables.push({
+        tableName: 'platform_registry_state',
+        rowCount: Number(r.total_rows || 0),
+        deadOrDeletedRows: 0,
+        totalBytes: Number(r.total_bytes || 0),
+      });
+    }
+
+    return {
+      configured: true,
+      connected: true,
+      hostLabel,
+      databaseName,
+      databaseBytes,
+      activeConnections,
+      tables,
+      tombstoneRows,
+      tombstoneBytes,
+    };
+  } catch (err) {
+    return {
+      configured: true,
+      connected: false,
+      hostLabel,
+      databaseName: env.database,
+      databaseBytes: 0,
+      activeConnections: 0,
+      tables: [],
+      tombstoneRows: 0,
+      tombstoneBytes: 0,
+      errorMessage: err instanceof Error ? err.message : 'Gagal membaca statistik PostgreSQL.',
+    };
+  }
+}
+
+export interface LocalHybridFallbackStats {
+  schoolFilesCount: number;
+  totalBytes: number;
+  totalRows: number;
+  tombstoneRows: number;
+  tombstoneBytes: number;
+  byCollection: Record<string, { count: number; bytes: number }>;
+}
+
+export function inspectLocalHybridFallbackStats(): LocalHybridFallbackStats {
+  const byCollection: Record<string, { count: number; bytes: number }> = {};
+  let schoolFilesCount = 0;
+  let totalBytes = 0;
+  let totalRows = 0;
+  let tombstoneRows = 0;
+  let tombstoneBytes = 0;
+
+  const schoolIds = new Set<string>(fallbackMemoryStore.keys());
+  try {
+    const dir = getFallbackDir();
+    if (fs.existsSync(dir)) {
+      for (const file of fs.readdirSync(dir)) {
+        if (file.endsWith('.json')) {
+          schoolIds.add(file.slice(0, -5));
+        }
+      }
+    }
+  } catch {
+    // Use memory keys only
+  }
+
+  for (const schoolId of schoolIds) {
+    const store = readFallbackSchool(schoolId);
+    const rows = Object.values(store.records || {});
+    if (rows.length === 0) continue;
+    schoolFilesCount += 1;
+    totalBytes += estimateJsonByteSize(store);
+    for (const row of rows) {
+      totalRows += 1;
+      const rowBytes = estimateJsonByteSize(row);
+      if (row.deleted) {
+        tombstoneRows += 1;
+        tombstoneBytes += rowBytes;
+      } else {
+        const entry = byCollection[row.collection] || { count: 0, bytes: 0 };
+        entry.count += 1;
+        entry.bytes += rowBytes;
+        byCollection[row.collection] = entry;
+      }
+    }
+  }
+
+  return {
+    schoolFilesCount,
+    totalBytes,
+    totalRows,
+    tombstoneRows,
+    tombstoneBytes,
+    byCollection,
+  };
+}
+
+export async function purgeHybridDataByCategories(
+  categories: DataCleanupCategoryId[],
+  olderThanDays: number
+): Promise<{ deletedByCategory: Record<string, number>; freedBytes: number }> {
+  const deletedByCategory: Record<string, number> = {};
+  let freedBytes = 0;
+  const catSet = new Set<DataCleanupCategoryId>(categories);
+  const hasCutoff = Number.isFinite(olderThanDays) && olderThanDays > 0;
+  const cutoffIso = hasCutoff
+    ? new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000).toISOString()
+    : null;
+
+  // 1. Purge configured PostgreSQL providers (Cloud SQL and/or Neon)
+  for (const target of ['google_cloud', 'neon'] as const) {
+    const entry = getProviderPool(target);
+    if (!entry) continue;
+    try {
+      const regCheck = await entry.pool.query(
+        `SELECT to_regclass('public.cbt_records') AS has_cbt_records`
+      );
+      if (!regCheck.rows[0]?.has_cbt_records) continue;
+
+      if (catSet.has('hybrid_tombstones')) {
+        const res = cutoffIso
+          ? await entry.pool.query(
+              `DELETE FROM cbt_records WHERE deleted = TRUE AND updated_at < $1::timestamptz RETURNING octet_length(payload::text) AS sz`,
+              [cutoffIso]
+            )
+          : await entry.pool.query(
+              `DELETE FROM cbt_records WHERE deleted = TRUE RETURNING octet_length(payload::text) AS sz`
+            );
+        const count = res.rowCount || 0;
+        deletedByCategory.hybrid_tombstones = (deletedByCategory.hybrid_tombstones || 0) + count;
+        freedBytes += res.rows.reduce((acc, r) => acc + Number(r.sz || 0) + 96, 0);
+      }
+
+      const collectionPairs: Array<{ cat: DataCleanupCategoryId; col: HybridCollectionName }> = [
+        { cat: 'audit_logs', col: 'audit_logs' },
+        { cat: 'violation_logs', col: 'violations' },
+        { cat: 'toilet_requests', col: 'toilet_requests' },
+      ];
+      for (const pair of collectionPairs) {
+        if (!catSet.has(pair.cat)) continue;
+        const res = cutoffIso
+          ? await entry.pool.query(
+              `DELETE FROM cbt_records WHERE collection_name = $1 AND updated_at < $2::timestamptz RETURNING octet_length(payload::text) AS sz`,
+              [pair.col, cutoffIso]
+            )
+          : await entry.pool.query(
+              `DELETE FROM cbt_records WHERE collection_name = $1 RETURNING octet_length(payload::text) AS sz`,
+              [pair.col]
+            );
+        const count = res.rowCount || 0;
+        deletedByCategory[pair.cat] = (deletedByCategory[pair.cat] || 0) + count;
+        freedBytes += res.rows.reduce((acc, r) => acc + Number(r.sz || 0) + 96, 0);
+      }
+
+      if (catSet.has('completed_attempts')) {
+        const res = cutoffIso
+          ? await entry.pool.query(
+              `DELETE FROM cbt_records WHERE collection_name = 'attempts' AND payload->>'status' IN ('submitted', 'locked') AND updated_at < $1::timestamptz RETURNING octet_length(payload::text) AS sz`,
+              [cutoffIso]
+            )
+          : await entry.pool.query(
+              `DELETE FROM cbt_records WHERE collection_name = 'attempts' AND payload->>'status' IN ('submitted', 'locked') RETURNING octet_length(payload::text) AS sz`
+            );
+        const count = res.rowCount || 0;
+        deletedByCategory.completed_attempts = (deletedByCategory.completed_attempts || 0) + count;
+        freedBytes += res.rows.reduce((acc, r) => acc + Number(r.sz || 0) + 96, 0);
+      }
+    } catch (err) {
+      console.error(`[${target}] Selective purge error:`, err instanceof Error ? err.message : err);
+    }
+  }
+
+  // 2. Purge local hybrid fallback files (used in preview/dev)
+  const schoolIds = new Set<string>(fallbackMemoryStore.keys());
+  try {
+    const dir = getFallbackDir();
+    if (fs.existsSync(dir)) {
+      for (const file of fs.readdirSync(dir)) {
+        if (file.endsWith('.json')) schoolIds.add(file.slice(0, -5));
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  for (const schoolId of schoolIds) {
+    const store = readFallbackSchool(schoolId);
+    let mutated = false;
+    for (const [key, row] of Object.entries(store.records || {})) {
+      const rowBytes = estimateJsonByteSize(row);
+      const isOldEnough = isOlderThanRetentionDays(row.updatedAt, olderThanDays);
+
+      if (row.deleted && catSet.has('hybrid_tombstones') && isOldEnough) {
+        delete store.records[key];
+        deletedByCategory.hybrid_tombstones = (deletedByCategory.hybrid_tombstones || 0) + 1;
+        freedBytes += rowBytes;
+        mutated = true;
+        continue;
+      }
+      if (!row.deleted && row.collection === 'audit_logs' && catSet.has('audit_logs') && isOldEnough) {
+        delete store.records[key];
+        deletedByCategory.audit_logs = (deletedByCategory.audit_logs || 0) + 1;
+        freedBytes += rowBytes;
+        mutated = true;
+        continue;
+      }
+      if (!row.deleted && row.collection === 'violations' && catSet.has('violation_logs') && isOldEnough) {
+        delete store.records[key];
+        deletedByCategory.violation_logs = (deletedByCategory.violation_logs || 0) + 1;
+        freedBytes += rowBytes;
+        mutated = true;
+        continue;
+      }
+      if (!row.deleted && row.collection === 'toilet_requests' && catSet.has('toilet_requests') && isOldEnough) {
+        delete store.records[key];
+        deletedByCategory.toilet_requests = (deletedByCategory.toilet_requests || 0) + 1;
+        freedBytes += rowBytes;
+        mutated = true;
+        continue;
+      }
+      if (
+        !row.deleted &&
+        row.collection === 'attempts' &&
+        catSet.has('completed_attempts') &&
+        isOldEnough
+      ) {
+        const status = String((row.payload as Record<string, unknown> | undefined)?.status || '');
+        if (status === 'submitted' || status === 'locked') {
+          delete store.records[key];
+          deletedByCategory.completed_attempts = (deletedByCategory.completed_attempts || 0) + 1;
+          freedBytes += rowBytes;
+          mutated = true;
+        }
+      }
+    }
+    if (mutated) {
+      writeFallbackSchool(schoolId, store);
+    }
+  }
+
+  return { deletedByCategory, freedBytes };
 }

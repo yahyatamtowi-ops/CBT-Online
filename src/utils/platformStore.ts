@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  DataCleanupCategoryId,
+  DataCleanupRunSummary,
+  DataMonitorQuotaLimits,
+  DataRetentionPolicy,
   IncomingMessageSoundPreset,
   ManagedSchoolRecord,
   PlatformAuditEntry,
@@ -60,6 +64,15 @@ import {
   getAuthorizedSuperAdminEmails,
   getFirebaseProjectId,
 } from './googleIdTokenVerifier.ts';
+import {
+  computeNextScheduledRunAt,
+  DEFAULT_DATA_MONITOR_LIMITS,
+  DEFAULT_DATA_RETENTION_POLICY,
+  estimateJsonByteSize,
+  isOlderThanRetentionDays,
+  sanitizeDataMonitorLimits,
+  sanitizeDataRetentionPolicy,
+} from './dataMonitorLogic.ts';
 
 const DEFAULT_SCHOOL_LOGO = '/assets/aistudio/LOGO_SMANSA_3D_d5e941c9.png';
 
@@ -223,6 +236,11 @@ function createInitialRegistry(): PlatformRegistryFile {
       incomingMessageSoundPreset: 'chime',
       incomingMessageSoundDataUrl: '',
       incomingMessageSoundName: '',
+      dataRetentionPolicy: {
+        ...DEFAULT_DATA_RETENTION_POLICY,
+        categories: [...DEFAULT_DATA_RETENTION_POLICY.categories],
+      },
+      dataMonitorLimits: { ...DEFAULT_DATA_MONITOR_LIMITS },
     },
     schools: [
       {
@@ -461,6 +479,8 @@ function sanitizeRegistryFile(raw: unknown): PlatformRegistryFile | null {
     ...mergedSettingsRaw,
     proQuotaTiers: sanitizeProQuotaTiers(parsed.settings?.proQuotaTiers, mergedSettingsRaw),
     proPromos: sanitizeProPromos(parsed.settings?.proPromos),
+    dataRetentionPolicy: sanitizeDataRetentionPolicy(parsed.settings?.dataRetentionPolicy, now),
+    dataMonitorLimits: sanitizeDataMonitorLimits(parsed.settings?.dataMonitorLimits),
   };
   const resolvedSchools =
     parsed.schools.length > 0
@@ -2708,5 +2728,261 @@ export class PlatformRegistryStore {
 
     if (deletedCount > 0) this.persist();
     return { ok: true, deletedCount, inbox: this.getSuperAdminSupportInbox() };
+  }
+
+  // ===========================================================================
+  // Pantau Data: Policy, Limits, Footprint Inspection & Selective Platform Purge
+  // ===========================================================================
+
+  public getDataMonitorConfig(): {
+    retentionPolicy: DataRetentionPolicy;
+    limits: DataMonitorQuotaLimits;
+  } {
+    const retentionPolicy = sanitizeDataRetentionPolicy(this.data.settings.dataRetentionPolicy);
+    const limits = sanitizeDataMonitorLimits(this.data.settings.dataMonitorLimits);
+    return { retentionPolicy, limits };
+  }
+
+  public updateDataMonitorConfig(
+    patch: {
+      retentionPolicy?: Partial<DataRetentionPolicy>;
+      limits?: Partial<DataMonitorQuotaLimits>;
+    },
+    actorName: string
+  ): {
+    retentionPolicy: DataRetentionPolicy;
+    limits: DataMonitorQuotaLimits;
+  } {
+    const current = this.getDataMonitorConfig();
+    const now = Date.now();
+
+    let nextPolicy = current.retentionPolicy;
+    if (patch.retentionPolicy && typeof patch.retentionPolicy === 'object') {
+      const mergedRaw: DataRetentionPolicy = {
+        ...current.retentionPolicy,
+        ...patch.retentionPolicy,
+      };
+      // When enabling or changing intervalDays without an explicit nextRunAt, recalculate nextRunAt cleanly
+      const explicitNextRunAt =
+        typeof patch.retentionPolicy.nextRunAt === 'string' &&
+        Number.isFinite(Date.parse(patch.retentionPolicy.nextRunAt));
+      const intervalChanged =
+        typeof patch.retentionPolicy.intervalDays === 'number' &&
+        patch.retentionPolicy.intervalDays !== current.retentionPolicy.intervalDays;
+      const turnedOn = Boolean(patch.retentionPolicy.enabled) && !current.retentionPolicy.enabled;
+      if (mergedRaw.enabled && !explicitNextRunAt && (intervalChanged || turnedOn || !mergedRaw.nextRunAt)) {
+        mergedRaw.nextRunAt = computeNextScheduledRunAt(
+          mergedRaw.lastRunAt,
+          mergedRaw.intervalDays,
+          now
+        );
+      }
+      if (!mergedRaw.enabled) {
+        delete mergedRaw.nextRunAt;
+      }
+      nextPolicy = sanitizeDataRetentionPolicy(mergedRaw, now);
+    }
+
+    let nextLimits = current.limits;
+    if (patch.limits && typeof patch.limits === 'object') {
+      nextLimits = sanitizeDataMonitorLimits({
+        ...current.limits,
+        ...patch.limits,
+      });
+    }
+
+    this.data.settings = {
+      ...this.data.settings,
+      dataRetentionPolicy: nextPolicy,
+      dataMonitorLimits: nextLimits,
+    };
+
+    this.addAudit(
+      'super_admin',
+      actorName,
+      'Perbarui Kebijakan Pantau Data',
+      nextPolicy.enabled
+        ? `Pembersihan berkala AKTIF setiap ${nextPolicy.intervalDays} hari (retensi >${nextPolicy.retentionDays} hari, ${nextPolicy.categories.length} kategori).`
+        : 'Pengaturan batas kuota Pantau Data diperbarui (pembersihan berkala nonaktif).'
+    );
+    this.persist();
+    return { retentionPolicy: nextPolicy, limits: nextLimits };
+  }
+
+  public recordDataCleanupRun(summary: DataCleanupRunSummary, updateScheduleClock: boolean): void {
+    const current = this.getDataMonitorConfig();
+    const nowMs = Date.parse(summary.executedAt) || Date.now();
+    const nextPolicy: DataRetentionPolicy = {
+      ...current.retentionPolicy,
+      lastRunSummary: summary,
+      ...(updateScheduleClock
+        ? {
+            lastRunAt: summary.executedAt,
+            ...(current.retentionPolicy.enabled
+              ? {
+                  nextRunAt: computeNextScheduledRunAt(
+                    summary.executedAt,
+                    current.retentionPolicy.intervalDays,
+                    nowMs
+                  ),
+                }
+              : {}),
+          }
+        : {}),
+    };
+    this.data.settings = {
+      ...this.data.settings,
+      dataRetentionPolicy: sanitizeDataRetentionPolicy(nextPolicy, nowMs),
+    };
+    this.persist();
+  }
+
+  public inspectPlatformDataFootprint(): {
+    totalRegistryBytes: number;
+    totalSchoolsCount: number;
+    schoolIds: string[];
+    auditLogsCount: number;
+    auditLogsBytes: number;
+    supportMessagesCount: number;
+    supportMessagesBytes: number;
+    completedProProofsCount: number;
+    completedProProofsBytes: number;
+    inactiveSessionsCount: number;
+    inactiveSessionsBytes: number;
+  } {
+    const now = Date.now();
+    const totalRegistryBytes = estimateJsonByteSize(this.data);
+    const auditLogs = this.data.auditLogs || [];
+    const supportMessages = this.data.supportMessages || [];
+    const completedProProofs = (this.data.proRequests || []).filter(
+      (r) => r.status !== 'pending' && Boolean(r.proof?.dataUrl)
+    );
+    const expiredRevoked = (this.data.revokedJtis || []).filter((r) => r.exp <= now);
+    const activeRevoked = (this.data.revokedJtis || []).filter((r) => r.exp > now);
+    const inactiveSessionsCount = expiredRevoked.length + activeRevoked.length;
+    const inactiveSessionsBytes = estimateJsonByteSize(this.data.revokedJtis || []);
+
+    return {
+      totalRegistryBytes,
+      totalSchoolsCount: this.data.schools.length,
+      schoolIds: this.data.schools.map((s) => s.id),
+      auditLogsCount: auditLogs.length,
+      auditLogsBytes: estimateJsonByteSize(auditLogs),
+      supportMessagesCount: supportMessages.length,
+      supportMessagesBytes: estimateJsonByteSize(supportMessages),
+      completedProProofsCount: completedProProofs.length,
+      completedProProofsBytes: completedProProofs.reduce(
+        (acc, r) => acc + estimateJsonByteSize(r.proof?.dataUrl || ''),
+        0
+      ),
+      inactiveSessionsCount,
+      inactiveSessionsBytes,
+    };
+  }
+
+  public purgePlatformRegistryCategories(
+    categories: DataCleanupCategoryId[],
+    olderThanDays: number,
+    actorName: string,
+    trigger: 'manual' | 'scheduled'
+  ): { deletedByCategory: Record<string, number>; freedBytes: number } {
+    const catSet = new Set<DataCleanupCategoryId>(categories);
+    const deletedByCategory: Record<string, number> = {};
+    let freedBytes = 0;
+    const nowMs = Date.now();
+    let mutated = false;
+
+    if (catSet.has('audit_logs')) {
+      const prev = this.data.auditLogs || [];
+      const kept: PlatformAuditEntry[] = [];
+      let removed = 0;
+      for (const entry of prev) {
+        if (isOlderThanRetentionDays(entry.timestamp, olderThanDays, nowMs)) {
+          removed += 1;
+          freedBytes += estimateJsonByteSize(entry);
+        } else {
+          kept.push(entry);
+        }
+      }
+      if (removed > 0) {
+        this.data.auditLogs = kept;
+        deletedByCategory.audit_logs = removed;
+        mutated = true;
+      }
+    }
+
+    if (catSet.has('support_messages')) {
+      const prev = this.data.supportMessages || [];
+      const kept: SupportChatMessage[] = [];
+      let removed = 0;
+      for (const msg of prev) {
+        if (isOlderThanRetentionDays(msg.createdAt, olderThanDays, nowMs)) {
+          removed += 1;
+          freedBytes += estimateJsonByteSize(msg);
+        } else {
+          kept.push(msg);
+        }
+      }
+      if (removed > 0) {
+        this.data.supportMessages = kept;
+        deletedByCategory.support_messages = removed;
+        mutated = true;
+      }
+    }
+
+    if (catSet.has('pro_payment_proofs')) {
+      let removed = 0;
+      for (const req of this.data.proRequests || []) {
+        if (req.status === 'pending') continue;
+        if (!req.proof || !req.proof.dataUrl) continue;
+        const ts = req.reviewedAt || req.cancelledAt || req.submittedAt;
+        if (isOlderThanRetentionDays(ts, olderThanDays, nowMs)) {
+          freedBytes += estimateJsonByteSize(req.proof.dataUrl);
+          req.proof = {
+            ...req.proof,
+            dataUrl: '',
+            sizeBytes: 0,
+          };
+          removed += 1;
+          mutated = true;
+        }
+      }
+      if (removed > 0) {
+        deletedByCategory.pro_payment_proofs = removed;
+      }
+    }
+
+    if (catSet.has('inactive_sessions')) {
+      const prevRevoked = this.data.revokedJtis || [];
+      let removed = 0;
+      const kept: RevokedSessionRecord[] = [];
+      for (const item of prevRevoked) {
+        if (item.exp <= nowMs || olderThanDays <= 0) {
+          removed += 1;
+          freedBytes += estimateJsonByteSize(item);
+          this.revokedJtis.delete(item.jti);
+        } else {
+          kept.push(item);
+        }
+      }
+      if (removed > 0) {
+        this.data.revokedJtis = kept;
+        deletedByCategory.inactive_sessions = removed;
+        mutated = true;
+      }
+    }
+
+    const totalRemoved = Object.values(deletedByCategory).reduce((a, b) => a + b, 0);
+    if (mutated || totalRemoved > 0) {
+      this.addAudit(
+        'super_admin',
+        actorName,
+        trigger === 'scheduled' ? 'Pembersihan Data Berkala Otomatis' : 'Reset Data Selektif',
+        `Membersihkan ${totalRemoved} item pada registry pusat (${categories.join(', ')}).`
+      );
+      this.persist();
+    }
+
+    return { deletedByCategory, freedBytes };
   }
 }

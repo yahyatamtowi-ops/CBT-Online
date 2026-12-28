@@ -147,3 +147,27 @@ export function deleteSchoolCBTSnapshot(rawSchoolId: string): boolean {
     return false;
   }
 }
+
+export function listAllSchoolCBTSnapshots(): SchoolCBTServerSnapshot[] {
+  const byId = new Map<string, SchoolCBTServerSnapshot>();
+  for (const [id, snap] of memoryFallback.entries()) {
+    byId.set(id, snap);
+  }
+  try {
+    const dir = getStorageDir();
+    if (fs.existsSync(dir)) {
+      const files = fs.readdirSync(dir);
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        const schoolId = file.slice(0, -5);
+        const snap = readSchoolCBTSnapshot(schoolId);
+        if (snap) {
+          byId.set(snap.schoolId, snap);
+        }
+      }
+    }
+  } catch {
+    // Return memory copies if directory read fails
+  }
+  return Array.from(byId.values());
+}
