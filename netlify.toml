@@ -3,12 +3,23 @@
   publish = "dist"
   functions = "netlify/functions"
 
+[build.environment]
+  NODE_VERSION = "22"
+
 [functions]
   node_bundler = "esbuild"
+  external_node_modules = ["pg", "@google/genai", "@netlify/blobs"]
+  included_files = ["firebase-applet-config.json"]
 
 [[redirects]]
   from = "/api/platform/*"
   to = "/.netlify/functions/platform-api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/school-cbt"
+  to = "/.netlify/functions/school-cbt"
   status = 200
   force = true
 
