@@ -170,9 +170,9 @@ function parsePostgresConnectionUrl(
     const port = Number.isFinite(portNum) && portNum > 0 && portNum <= 65535 ? Math.floor(portNum) : 5432;
     if (!host || !user || !database) return null;
     const sslMode = (parsed.searchParams.get('sslmode') || '').toLowerCase();
-    const useSsl = sslMode !== 'disable';
     const provider: 'google_cloud' | 'neon' =
       forcedProvider || (isNeonHost(host) ? 'neon' : 'google_cloud');
+    const useSsl = provider === 'neon' || isNeonHost(host) ? true : sslMode !== 'disable';
     return { host, port, user, password, database, useSsl, provider, source: 'url' };
   } catch {
     return null;
@@ -183,15 +183,21 @@ export function resolveProviderPostgresEnv(
   target: 'google_cloud' | 'neon',
   env: NodeJS.ProcessEnv = process.env
 ): ResolvedDbEnv | null {
-  const host = stripWrappingQuotes(env.DB_HOST || env.SQL_HOST || '');
-  const user = stripWrappingQuotes(env.DB_USER || env.SQL_USER || '');
-  const password = stripWrappingQuotes(env.DB_PASSWORD ?? env.SQL_PASSWORD ?? '', false);
-  const database = stripWrappingQuotes(env.DB_NAME || env.SQL_DB_NAME || '');
-  const portRaw = Number(stripWrappingQuotes(env.DB_PORT || env.SQL_PORT || '5432'));
+  const host = stripWrappingQuotes(env.DB_HOST || env.SQL_HOST || env.PGHOST || '');
+  const user = stripWrappingQuotes(env.DB_USER || env.SQL_USER || env.PGUSER || '');
+  const password = stripWrappingQuotes(
+    env.DB_PASSWORD ?? env.SQL_PASSWORD ?? env.PGPASSWORD ?? '',
+    false
+  );
+  const database = stripWrappingQuotes(env.DB_NAME || env.SQL_DB_NAME || env.PGDATABASE || '');
+  const portRaw = Number(stripWrappingQuotes(env.DB_PORT || env.SQL_PORT || env.PGPORT || '5432'));
   const port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? Math.floor(portRaw) : 5432;
-  const sslRaw = stripWrappingQuotes(String(env.DB_SSL ?? 'true')).toLowerCase();
+  const sslRaw = stripWrappingQuotes(String(env.DB_SSL ?? env.PGSSLMODE ?? 'true')).toLowerCase();
   const isUnixSocket = host.startsWith('/');
-  const useSsl = !isUnixSocket && sslRaw !== 'false' && sslRaw !== '0';
+  const neonDiscrete = isNeonHost(host);
+  const useSsl = neonDiscrete
+    ? true
+    : !isUnixSocket && sslRaw !== 'false' && sslRaw !== '0' && sslRaw !== 'disable';
 
   const fromDiscrete =
     host && user && database
@@ -202,27 +208,36 @@ export function resolveProviderPostgresEnv(
           password,
           database,
           useSsl,
-          provider: isNeonHost(host) ? 'neon' : 'google_cloud',
+          provider: neonDiscrete ? 'neon' : 'google_cloud',
           source: 'discrete',
         } as ResolvedDbEnv)
       : null;
 
   if (target === 'neon') {
-    const fromNeonUrl = parsePostgresConnectionUrl(env.NEON_DATABASE_URL, 'neon');
-    if (fromNeonUrl) return fromNeonUrl;
-    const fromGenericUrl = parsePostgresConnectionUrl(env.DATABASE_URL);
-    if (fromGenericUrl && fromGenericUrl.provider === 'neon') return fromGenericUrl;
-    if (fromDiscrete && fromDiscrete.provider === 'neon') return fromDiscrete;
-    return null;
+    const candidates: Array<ResolvedDbEnv | null> = [
+      parsePostgresConnectionUrl(env.NEON_DATABASE_URL, 'neon'),
+      parsePostgresConnectionUrl(env.NETLIFY_DATABASE_URL, 'neon'),
+      parsePostgresConnectionUrl(env.NETLIFY_DATABASE_URL_UNPOOLED, 'neon'),
+      parsePostgresConnectionUrl(env.DATABASE_URL_UNPOOLED),
+      parsePostgresConnectionUrl(env.POSTGRES_URL),
+      parsePostgresConnectionUrl(env.DATABASE_URL),
+      fromDiscrete,
+    ].filter((entry) => entry !== null && entry.provider === 'neon');
+
+    const validMatch = candidates.find((entry) => entry && validateResolvedPostgresEnv(entry) === null);
+    return validMatch || candidates[0] || null;
   }
 
   // target === 'google_cloud'
-  if (fromDiscrete && fromDiscrete.provider === 'google_cloud') return fromDiscrete;
-  const fromCloudSqlUrl = parsePostgresConnectionUrl(env.CLOUD_SQL_DATABASE_URL, 'google_cloud');
-  if (fromCloudSqlUrl) return fromCloudSqlUrl;
-  const fromGenericUrl = parsePostgresConnectionUrl(env.DATABASE_URL);
-  if (fromGenericUrl && fromGenericUrl.provider === 'google_cloud') return fromGenericUrl;
-  return null;
+  const gcpCandidates: Array<ResolvedDbEnv | null> = [
+    fromDiscrete,
+    parsePostgresConnectionUrl(env.CLOUD_SQL_DATABASE_URL, 'google_cloud'),
+    parsePostgresConnectionUrl(env.POSTGRES_URL),
+    parsePostgresConnectionUrl(env.DATABASE_URL),
+  ].filter((entry) => entry !== null && entry.provider === 'google_cloud');
+
+  const validGcpMatch = gcpCandidates.find((entry) => entry && validateResolvedPostgresEnv(entry) === null);
+  return validGcpMatch || gcpCandidates[0] || null;
 }
 
 export function resolvePostgresEnv(env: NodeJS.ProcessEnv = process.env): ResolvedDbEnv | null {

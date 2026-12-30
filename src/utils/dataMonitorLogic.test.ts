@@ -230,6 +230,39 @@ describe('Data Monitor Logic (Quota, Retention & Formatting)', () => {
     assert.match(authErrRealUser, /NEON_DATABASE_URL/);
     assert.doesNotMatch(authErrRealUser, /real_secret/);
   });
+
+  it('auto-detects Netlify Neon integration URLs and standard PG* vars with forced SSL', () => {
+    const netlifyNeonEnv = {
+      NEON_DATABASE_URL: 'postgresql://DB_USER:DB_PASSWORD@ep-placeholder.aws.neon.tech/DB_NAME',
+      NETLIFY_DATABASE_URL:
+        'postgresql://neondb_owner:real_tok@ep-netlify-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=disable',
+      DB_USER: 'DB_USER',
+      DB_NAME: 'DB_NAME',
+    } as unknown as NodeJS.ProcessEnv;
+
+    const resolvedNetlify = resolveProviderPostgresEnv('neon', netlifyNeonEnv);
+    assert.ok(resolvedNetlify);
+    assert.equal(resolvedNetlify.provider, 'neon');
+    assert.equal(resolvedNetlify.user, 'neondb_owner');
+    assert.equal(resolvedNetlify.database, 'neondb');
+    assert.equal(resolvedNetlify.useSsl, true);
+    assert.equal(isPostgresConfigured(netlifyNeonEnv), true);
+
+    const pgEnv = {
+      PGHOST: 'ep-direct-123.us-east-2.aws.neon.tech',
+      PGUSER: 'neondb_owner',
+      PGPASSWORD: 'real_pg_password',
+      PGDATABASE: 'neondb',
+      DB_SSL: 'false',
+    } as unknown as NodeJS.ProcessEnv;
+
+    const resolvedPg = resolveProviderPostgresEnv('neon', pgEnv);
+    assert.ok(resolvedPg);
+    assert.equal(resolvedPg.provider, 'neon');
+    assert.equal(resolvedPg.host, 'ep-direct-123.us-east-2.aws.neon.tech');
+    assert.equal(resolvedPg.useSsl, true);
+    assert.equal(detectPrimaryPostgresProvider(pgEnv), 'neon');
+  });
 });
 
 describe('Data Monitor Server: Snapshot, Selective Reset & Scheduled Auto-Cleanup', () => {

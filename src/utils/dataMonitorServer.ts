@@ -297,7 +297,7 @@ export async function collectPlatformDataMonitorSnapshot(
       : [
           { label: 'Kuota Storage Default', value: `${limits.neonStorageLimitMb} MB (Free Tier)` },
           { label: 'Kuota Compute Default', value: `${limits.neonComputeHoursLimit} CU-jam / bulan` },
-          { label: 'Variabel Env Netlify', value: 'NEON_DATABASE_URL atau DATABASE_URL' },
+          { label: 'Variabel Env Netlify', value: 'NEON_DATABASE_URL / NETLIFY_DATABASE_URL / DATABASE_URL' },
           { label: 'Status Koneksi', value: 'Siap otomatis saat env Neon diisi' },
         ],
     consoleUrl: 'https://console.neon.tech',
