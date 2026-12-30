@@ -17,7 +17,13 @@ import {
 } from './dataMonitorLogic.ts';
 import {
   detectPrimaryPostgresProvider,
+  formatPostgresErrorMessage,
+  isPlaceholderDbValue,
+  isPostgresConfigured,
+  resolvePostgresEnv,
   resolveProviderPostgresEnv,
+  stripWrappingQuotes,
+  validateResolvedPostgresEnv,
 } from '../db/postgresPool.ts';
 import { PlatformRegistryStore } from './platformStore.ts';
 import {
@@ -163,6 +169,66 @@ describe('Data Monitor Logic (Quota, Retention & Formatting)', () => {
     assert.equal(resolveProviderPostgresEnv('google_cloud', dualEnv)?.provider, 'google_cloud');
     assert.equal(resolveProviderPostgresEnv('neon', dualEnv)?.provider, 'neon');
     assert.equal(detectPrimaryPostgresProvider(dualEnv), 'google_cloud');
+  });
+
+  it('strips accidental wrapping quotes and flags literal placeholder env values', () => {
+    assert.equal(stripWrappingQuotes('"neondb_owner"'), 'neondb_owner');
+    assert.equal(stripWrappingQuotes(" 'neondb' "), 'neondb');
+    assert.equal(stripWrappingQuotes('"my secret "', false), 'my secret ');
+    assert.equal(stripWrappingQuotes('pa"ss', false), 'pa"ss');
+
+    assert.equal(isPlaceholderDbValue('DB_USER'), true);
+    assert.equal(isPlaceholderDbValue('"DB_NAME"'), true);
+    assert.equal(isPlaceholderDbValue('DB_PASSWORD'), true);
+    assert.equal(isPlaceholderDbValue('<user>'), true);
+    assert.equal(isPlaceholderDbValue('${DB_USER}'), true);
+    assert.equal(isPlaceholderDbValue('neondb_owner'), false);
+    assert.equal(isPlaceholderDbValue('neondb'), false);
+    assert.equal(isPlaceholderDbValue('postgres'), false);
+
+    const placeholderNeonEnv = {
+      DB_HOST: 'ep-sample-123.ap-southeast-1.aws.neon.tech',
+      DB_USER: 'DB_USER',
+      DB_PASSWORD: 'DB_PASSWORD',
+      DB_NAME: 'DB_NAME',
+    } as unknown as NodeJS.ProcessEnv;
+    const resolvedPlaceholder = resolveProviderPostgresEnv('neon', placeholderNeonEnv);
+    assert.ok(resolvedPlaceholder);
+    const validationError = validateResolvedPostgresEnv(resolvedPlaceholder);
+    assert.ok(validationError);
+    assert.match(validationError, /DB_USER/);
+    assert.match(validationError, /DB_NAME/);
+    assert.match(validationError, /NEON_DATABASE_URL/);
+    assert.equal(isPostgresConfigured(placeholderNeonEnv), false);
+
+    // Valid NEON_DATABASE_URL with quotes must override placeholder discrete DB_* vars
+    const mixedEnv = {
+      ...placeholderNeonEnv,
+      DB_HOST: 'DB_HOST',
+      NEON_DATABASE_URL:
+        '"postgresql://neondb_owner:real_secret@ep-sample-123.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"',
+    } as unknown as NodeJS.ProcessEnv;
+    assert.equal(isPostgresConfigured(mixedEnv), true);
+    assert.equal(resolvePostgresEnv(mixedEnv)?.provider, 'neon');
+    assert.equal(resolvePostgresEnv(mixedEnv)?.user, 'neondb_owner');
+    assert.equal(resolvePostgresEnv(mixedEnv)?.database, 'neondb');
+
+    const authErrPlaceholder = formatPostgresErrorMessage(
+      Object.assign(new Error("password authentication failed for user 'DB_USER'"), { code: '28P01' }),
+      'neon',
+      'DB_USER'
+    );
+    assert.match(authErrPlaceholder, /placeholder/i);
+    assert.match(authErrPlaceholder, /NEON_DATABASE_URL/);
+
+    const authErrRealUser = formatPostgresErrorMessage(
+      Object.assign(new Error("password authentication failed for user 'neondb_owner'"), { code: '28P01' }),
+      'neon',
+      'neondb_owner'
+    );
+    assert.match(authErrRealUser, /neondb_owner/);
+    assert.match(authErrRealUser, /NEON_DATABASE_URL/);
+    assert.doesNotMatch(authErrRealUser, /real_secret/);
   });
 });
 

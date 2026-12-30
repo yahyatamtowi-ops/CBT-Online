@@ -26,6 +26,125 @@ interface ResolvedDbEnv {
   database: string;
   useSsl: boolean;
   provider: 'google_cloud' | 'neon';
+  source?: 'url' | 'discrete';
+}
+
+const PLACEHOLDER_DB_TOKENS = new Set([
+  'db_host',
+  'db_port',
+  'db_user',
+  'db_password',
+  'db_pass',
+  'db_name',
+  'db_database',
+  'sql_host',
+  'sql_port',
+  'sql_user',
+  'sql_password',
+  'sql_db_name',
+  'neon_database_url',
+  'cloud_sql_database_url',
+  'database_url',
+  'your_host',
+  'your_user',
+  'your_username',
+  'your_password',
+  'your_db_name',
+  'your_database',
+  'change_me',
+  'changeme',
+  'placeholder',
+  'nama_user',
+  'nama_database',
+  'kata_sandi',
+]);
+
+export function stripWrappingQuotes(raw: string, trimInner = true): string {
+  const outer = String(raw ?? '').trim();
+  if (outer.length >= 2) {
+    const first = outer[0];
+    const last = outer[outer.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      const inner = outer.slice(1, -1);
+      return trimInner ? inner.trim() : inner;
+    }
+  }
+  return trimInner ? outer : String(raw ?? '');
+}
+
+export function isPlaceholderDbValue(raw: string | undefined): boolean {
+  const normalized = stripWrappingQuotes(String(raw ?? '')).toLowerCase();
+  if (!normalized) return false;
+  if (PLACEHOLDER_DB_TOKENS.has(normalized)) return true;
+  if (/^<[^<>]+>$/.test(normalized)) return true;
+  if (/^\$\{[a-z0-9_]+\}$/i.test(normalized)) return true;
+  return false;
+}
+
+export function findPlaceholderDbFields(resolved: ResolvedDbEnv): string[] {
+  const badFields: string[] = [];
+  const discrete = resolved.source === 'discrete';
+  if (isPlaceholderDbValue(resolved.host)) {
+    badFields.push(discrete ? 'DB_HOST' : 'host URL');
+  }
+  if (isPlaceholderDbValue(resolved.user)) {
+    badFields.push(discrete ? 'DB_USER' : 'username URL');
+  }
+  if (isPlaceholderDbValue(resolved.password)) {
+    badFields.push(discrete ? 'DB_PASSWORD' : 'password URL');
+  }
+  if (isPlaceholderDbValue(resolved.database)) {
+    badFields.push(discrete ? 'DB_NAME' : 'nama database URL');
+  }
+  return badFields;
+}
+
+export function validateResolvedPostgresEnv(resolved: ResolvedDbEnv): string | null {
+  const badFields = findPlaceholderDbFields(resolved);
+  if (badFields.length === 0) return null;
+
+  const providerLabel = resolved.provider === 'neon' ? 'Neon' : 'Cloud SQL';
+  const hint =
+    resolved.provider === 'neon'
+      ? 'Isi NEON_DATABASE_URL (salin Connection string lengkap dari Neon Console → Connect) atau ganti nilai tersebut dengan kredensial asli Neon tanpa tanda kutip, lalu redeploy di Netlify.'
+      : 'Isi CLOUD_SQL_DATABASE_URL atau ganti nilai tersebut dengan kredensial asli Cloud SQL tanpa tanda kutip, lalu redeploy di Netlify.';
+
+  return `Nilai variabel lingkungan (${badFields.join(', ')}) di Netlify masih berisi teks nama variabel/placeholder, bukan kredensial asli ${providerLabel}. ${hint}`;
+}
+
+export function formatPostgresErrorMessage(
+  err: unknown,
+  target: 'google_cloud' | 'neon',
+  userLabel?: string
+): string {
+  const rawMessage = err instanceof Error ? err.message : '';
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const providerLabel = target === 'neon' ? 'Neon' : 'Cloud SQL';
+  const preferredUrlVar = target === 'neon' ? 'NEON_DATABASE_URL' : 'CLOUD_SQL_DATABASE_URL';
+
+  if (code === '28P01' || /password authentication failed/i.test(rawMessage)) {
+    const safeUser = userLabel ? stripWrappingQuotes(userLabel) : '';
+    if (safeUser && isPlaceholderDbValue(safeUser)) {
+      return `Autentikasi gagal untuk user '${safeUser}'. Variabel DB_USER di Netlify masih berisi teks placeholder '${safeUser}', bukan username asli ${providerLabel}. Isi ${preferredUrlVar} dengan Connection string lengkap dari konsol ${providerLabel} (atau ganti DB_USER, DB_PASSWORD, dan DB_NAME dengan nilai asli tanpa tanda kutip), lalu redeploy.`;
+    }
+    const userPart = safeUser ? ` untuk user '${safeUser}'` : '';
+    return `Autentikasi password gagal${userPart} di ${providerLabel}. Periksa kembali ${preferredUrlVar} atau pasangan DB_USER & DB_PASSWORD di Environment Variables Netlify (pastikan tidak ada tanda kutip/spasi tambahan atau reset password di konsol ${providerLabel}), lalu redeploy.`;
+  }
+
+  if (code === '3D000' || /database .* does not exist/i.test(rawMessage)) {
+    return `Database ${providerLabel} tidak ditemukan. Pastikan DB_NAME atau nama database pada ${preferredUrlVar} sudah benar${target === 'neon' ? ' (biasanya neondb)' : ''}.`;
+  }
+
+  if (code === 'ENOTFOUND') {
+    return `Host ${providerLabel} tidak ditemukan (DNS gagal). Periksa kembali DB_HOST atau hostname pada ${preferredUrlVar} di Environment Variables Netlify.`;
+  }
+
+  if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT') {
+    return `Koneksi ke server ${providerLabel} ditolak atau melewati batas waktu. Pastikan instance aktif, host/port benar, dan SSL diaktifkan.`;
+  }
+
+  return rawMessage || 'Gagal membaca statistik PostgreSQL.';
 }
 
 function isNeonHost(host: string): boolean {
@@ -37,7 +156,7 @@ function parsePostgresConnectionUrl(
   rawUrl: string | undefined,
   forcedProvider?: 'google_cloud' | 'neon'
 ): ResolvedDbEnv | null {
-  const trimmed = String(rawUrl || '').trim();
+  const trimmed = stripWrappingQuotes(String(rawUrl || ''));
   if (!trimmed || (!trimmed.startsWith('postgres://') && !trimmed.startsWith('postgresql://'))) {
     return null;
   }
@@ -54,7 +173,7 @@ function parsePostgresConnectionUrl(
     const useSsl = sslMode !== 'disable';
     const provider: 'google_cloud' | 'neon' =
       forcedProvider || (isNeonHost(host) ? 'neon' : 'google_cloud');
-    return { host, port, user, password, database, useSsl, provider };
+    return { host, port, user, password, database, useSsl, provider, source: 'url' };
   } catch {
     return null;
   }
@@ -64,13 +183,13 @@ export function resolveProviderPostgresEnv(
   target: 'google_cloud' | 'neon',
   env: NodeJS.ProcessEnv = process.env
 ): ResolvedDbEnv | null {
-  const host = (env.DB_HOST || env.SQL_HOST || '').trim();
-  const user = (env.DB_USER || env.SQL_USER || '').trim();
-  const password = env.DB_PASSWORD ?? env.SQL_PASSWORD ?? '';
-  const database = (env.DB_NAME || env.SQL_DB_NAME || '').trim();
-  const portRaw = Number(env.DB_PORT || env.SQL_PORT || '5432');
+  const host = stripWrappingQuotes(env.DB_HOST || env.SQL_HOST || '');
+  const user = stripWrappingQuotes(env.DB_USER || env.SQL_USER || '');
+  const password = stripWrappingQuotes(env.DB_PASSWORD ?? env.SQL_PASSWORD ?? '', false);
+  const database = stripWrappingQuotes(env.DB_NAME || env.SQL_DB_NAME || '');
+  const portRaw = Number(stripWrappingQuotes(env.DB_PORT || env.SQL_PORT || '5432'));
   const port = Number.isFinite(portRaw) && portRaw > 0 && portRaw <= 65535 ? Math.floor(portRaw) : 5432;
-  const sslRaw = String(env.DB_SSL ?? 'true').trim().toLowerCase();
+  const sslRaw = stripWrappingQuotes(String(env.DB_SSL ?? 'true')).toLowerCase();
   const isUnixSocket = host.startsWith('/');
   const useSsl = !isUnixSocket && sslRaw !== 'false' && sslRaw !== '0';
 
@@ -84,6 +203,7 @@ export function resolveProviderPostgresEnv(
           database,
           useSsl,
           provider: isNeonHost(host) ? 'neon' : 'google_cloud',
+          source: 'discrete',
         } as ResolvedDbEnv)
       : null;
 
@@ -106,10 +226,11 @@ export function resolveProviderPostgresEnv(
 }
 
 export function resolvePostgresEnv(env: NodeJS.ProcessEnv = process.env): ResolvedDbEnv | null {
-  return (
-    resolveProviderPostgresEnv('google_cloud', env) ||
-    resolveProviderPostgresEnv('neon', env)
-  );
+  const gcp = resolveProviderPostgresEnv('google_cloud', env);
+  const neon = resolveProviderPostgresEnv('neon', env);
+  if (gcp && validateResolvedPostgresEnv(gcp) === null) return gcp;
+  if (neon && validateResolvedPostgresEnv(neon) === null) return neon;
+  return gcp || neon;
 }
 
 export function detectPrimaryPostgresProvider(
@@ -141,7 +262,9 @@ export function buildPostgresPoolConfig(resolved: ResolvedDbEnv): PoolConfig {
 }
 
 export function isPostgresConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
-  return resolvePostgresEnv(env) !== null;
+  const resolved = resolvePostgresEnv(env);
+  if (!resolved) return false;
+  return validateResolvedPostgresEnv(resolved) === null;
 }
 
 const globalForPg = globalThis as unknown as {
@@ -151,7 +274,7 @@ const globalForPg = globalThis as unknown as {
 
 export function getPostgresPool(): Pool | null {
   const resolved = resolvePostgresEnv();
-  if (!resolved) return null;
+  if (!resolved || validateResolvedPostgresEnv(resolved) !== null) return null;
 
   if (!globalForPg.__cerdasExamPgPool) {
     const pool = new Pool(buildPostgresPoolConfig(resolved));
@@ -741,7 +864,7 @@ const globalForProviderPools = globalThis as unknown as {
 
 function getProviderPool(target: 'google_cloud' | 'neon'): { pool: Pool; env: ResolvedDbEnv } | null {
   const resolved = resolveProviderPostgresEnv(target);
-  if (!resolved) return null;
+  if (!resolved || validateResolvedPostgresEnv(resolved) !== null) return null;
 
   const primary = resolvePostgresEnv();
   if (primary && primary.provider === target && primary.host === resolved.host && primary.database === resolved.database) {
@@ -790,8 +913,8 @@ export interface PostgresProviderInspectionResult {
 export async function inspectPostgresProviderStats(
   target: 'google_cloud' | 'neon'
 ): Promise<PostgresProviderInspectionResult> {
-  const entry = getProviderPool(target);
-  if (!entry) {
+  const resolved = resolveProviderPostgresEnv(target);
+  if (!resolved) {
     return {
       configured: false,
       connected: false,
@@ -805,8 +928,39 @@ export async function inspectPostgresProviderStats(
     };
   }
 
+  const hostLabel = redactHostLabel(resolved.host, resolved.database);
+  const configValidationError = validateResolvedPostgresEnv(resolved);
+  if (configValidationError) {
+    return {
+      configured: true,
+      connected: false,
+      hostLabel,
+      databaseName: resolved.database,
+      databaseBytes: 0,
+      activeConnections: 0,
+      tables: [],
+      tombstoneRows: 0,
+      tombstoneBytes: 0,
+      errorMessage: configValidationError,
+    };
+  }
+
+  const entry = getProviderPool(target);
+  if (!entry) {
+    return {
+      configured: false,
+      connected: false,
+      hostLabel,
+      databaseName: resolved.database,
+      databaseBytes: 0,
+      activeConnections: 0,
+      tables: [],
+      tombstoneRows: 0,
+      tombstoneBytes: 0,
+    };
+  }
+
   const { pool, env } = entry;
-  const hostLabel = redactHostLabel(env.host, env.database);
 
   try {
     const dbMetaRes = await pool.query(
@@ -912,7 +1066,7 @@ export async function inspectPostgresProviderStats(
       tables: [],
       tombstoneRows: 0,
       tombstoneBytes: 0,
-      errorMessage: err instanceof Error ? err.message : 'Gagal membaca statistik PostgreSQL.',
+      errorMessage: formatPostgresErrorMessage(err, target, env.user),
     };
   }
 }
